@@ -248,6 +248,9 @@ print_value(FILE *out, size_t pad, struct lh_table *seen,
 	if (ucv_is_constant(uv))
 		fprintf(out, "; constant");
 
+	if (ucv_object_is_dict(uv))
+		fprintf(out, "; dict");
+
 	fprintf(out, "\n");
 
 	for (j = 0; j < pad + 1; j++)
@@ -1283,6 +1286,10 @@ uc_getinfo_upvals(uc_vm_t *vm, uc_closure_t *closure)
  * Indicates whether the value is constant (immutable). Only applicable to
  * `array` and `object` values.
  *
+ * @property {boolean} [dict]
+ * Indicates whether the object is a dictionary exposing arbitrary value keys.
+ * Only applicable to `object` values.
+ *
  * @property {*} [prototype]
  * The associated prototype value, if any. Only applicable to `array`, `object`
  * and `prototype` values.
@@ -1434,6 +1441,7 @@ uc_getinfo(uc_vm_t *vm, size_t nargs)
 		ucv_object_add(rv, "count", ucv_uint64_new(uvobj->count));
 
 		ucv_object_add(rv, "constant", ucv_boolean_new(uv->ext_flag));
+		ucv_object_add(rv, "dict", ucv_boolean_new(uvobj->dict));
 		ucv_object_add(rv, "prototype", ucv_get(uvobj->proto));
 
 		break;
