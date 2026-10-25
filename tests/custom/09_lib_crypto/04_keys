@@ -1,0 +1,54 @@
+Key objects support generation, PEM export/import, public-key derivation,
+equality checks and signing/verification with RSA, EC and Ed25519 keys.
+
+-- Args --
+-R
+-- End --
+
+-- Testcase --
+import * as crypto from 'crypto';
+
+let pair = crypto.generateKeyPair('ec', { namedCurve: 'prime256v1' });
+print("types: ", pair.privateKey.type(), " ", pair.publicKey.type(), " bits: ", pair.privateKey.details().bits, "\n");
+
+let privPem = pair.privateKey.export({ type: 'pem' });
+let pubPem = pair.publicKey.export({ type: 'pem' });
+let priv2 = crypto.createPrivateKey(privPem);
+let pub2 = crypto.createPublicKey(pubPem);
+print("equals priv: ", priv2.equals(pair.privateKey), " pub: ", pub2.equals(pair.publicKey), "\n");
+print("public from private equals: ", crypto.createPublicKey(pair.privateKey).equals(pair.publicKey), "\n");
+
+let s = crypto.createSign('sha256');
+s.update('message');
+let sig = s.sign(pair.privateKey, 'hex');
+let v = crypto.createVerify('sha256');
+v.update('message');
+print("ec verify: ", v.verify(pair.publicKey, sig), "\n");
+
+let ed = crypto.generateKeyPair('ed25519');
+let es = crypto.createSign(null);
+es.update('message');
+let esig = es.sign(ed.privateKey, 'hex');
+let ev = crypto.createVerify(null);
+ev.update('message');
+print("ed verify: ", ev.verify(ed.publicKey, esig), "\n");
+
+let rsa = crypto.generateKeyPair('rsa', { modulusLength: 2048 });
+let rs = crypto.createSign('sha256');
+rs.update('message');
+let rsig = rs.sign(rsa.privateKey, 'hex');
+let rv = crypto.createVerify('sha256');
+rv.update('message');
+print("rsa verify: ", rv.verify(rsa.publicKey, rsig), "\n");
+print("rsa sig len: ", length(rsig), "\n");
+-- End --
+
+-- Expect stdout --
+types: private public bits: 256
+equals priv: true pub: true
+public from private equals: true
+ec verify: true
+ed verify: true
+rsa verify: true
+rsa sig len: 512
+-- End --

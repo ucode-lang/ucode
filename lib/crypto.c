@@ -1,0 +1,5096 @@
+/*
+ * Copyright (C) 2026 The ucode authors
+ *
+ * Permission to use, copy, modify, and/or distribute this software for any
+ * purpose with or without fee is hereby granted, provided that the above
+ * copyright notice and this permission notice appear in all copies.
+ *
+ * THE SOFTWARE IS PROVIDED "AS IS" AND THE AUTHOR DISCLAIMS ALL WARRANTIES
+ * WITH REGARD TO THIS SOFTWARE INCLUDING ALL IMPLIED WARRANTIES OF
+ * MERCHANTABILITY AND FITNESS. IN NO EVENT SHALL THE AUTHOR BE LIABLE FOR
+ * ANY SPECIAL, DIRECT, INDIRECT, OR CONSEQUENTIAL DAMAGES OR ANY DAMAGES
+ * WHATSOEVER RESULTING FROM LOSS OF USE, DATA OR PROFITS, WHETHER IN AN
+ * ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING OUT OF
+ * OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
+ */
+
+/**
+ * # Crypto Module
+ *
+ * The `crypto` module exposes cryptographic primitives and TLS facilities
+ * backed by OpenSSL.  Its API deliberately follows the shape of the `crypto`
+ * and `tls` modules of Node.js, with conveniences familiar from Python's
+ * `hashlib`/`ssl` and PHP's `openssl_*` functions.
+ *
+ * The module is organised around resource objects:
+ *
+ *   - `Hash` and `Hmac` for streaming message digests and keyed digests
+ *   - `Cipher` and `Decipher` for symmetric encryption, including AEAD modes
+ *   - `Sign` and `Verify` for asymmetric signatures
+ *   - `Key` for public/private keys, and `Certificate` for X.509 certificates
+ *   - `TLSContext` and `TLSSocket` for TLS client and server connections
+ *
+ * One-shot helpers are provided for the common cases:
+ *
+ *   ```javascript
+ *   import * as crypto from 'crypto';
+ *
+ *   let h = crypto.createHash('sha256');
+ *   h.update('hello ');
+ *   h.update('world');
+ *   printf('%s\n', h.digest('hex'));
+ *
+ *   let random = crypto.random(32);
+ *   let key = crypto.pbkdf2('correct horse', 'salt', 100000, 32, 'sha256');
+ *   ```
+ *
+ * @module crypto
+ */
+
+#include <errno.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <strings.h>
+#include <unistd.h>
+#include <fcntl.h>
+#include <sys/socket.h>
+#include <netdb.h>
+#include <arpa/inet.h>
+
+#include <openssl/bio.h>
+#include <openssl/core_names.h>
+#include <openssl/crypto.h>
+#include <openssl/ec.h>
+#include <openssl/err.h>
+#include <openssl/evp.h>
+#include <openssl/kdf.h>
+#include <openssl/objects.h>
+#include <openssl/pem.h>
+#include <openssl/rand.h>
+#include <openssl/rsa.h>
+#include <openssl/ssl.h>
+#include <openssl/x509.h>
+#include <openssl/x509v3.h>
+
+#include "ucode/module.h"
+
+static uc_resource_type_t *hash_type;
+static uc_resource_type_t *hmac_type;
+static uc_resource_type_t *cipher_type;
+static uc_resource_type_t *decipher_type;
+static uc_resource_type_t *sign_type;
+static uc_resource_type_t *verify_type;
+static uc_resource_type_t *key_type;
+static uc_resource_type_t *cert_type;
+static uc_resource_type_t *tlsctx_type;
+static uc_resource_type_t *tlssock_type;
+
+#define crypto_raise(vm, ...) do { \
+	uc_vm_raise_exception((vm), EXCEPTION_RUNTIME, __VA_ARGS__); \
+	return NULL; \
+} while (0)
+
+#define crypto_type_raise(vm, ...) do { \
+	uc_vm_raise_exception((vm), EXCEPTION_TYPE, __VA_ARGS__); \
+	return NULL; \
+} while (0)
+
+static void
+uc_crypto_raise_openssl(uc_vm_t *vm, const char *what)
+{
+	unsigned long err = ERR_get_error();
+	char buf[256];
+
+	if (err) {
+		ERR_error_string_n(err, buf, sizeof(buf));
+		uc_vm_raise_exception(vm, EXCEPTION_RUNTIME, "%s: %s", what, buf);
+	}
+	else {
+		uc_vm_raise_exception(vm, EXCEPTION_RUNTIME, "%s failed", what);
+	}
+
+	ERR_clear_error();
+}
+
+static bool
+uc_crypto_is_encoding(const char *enc, const char *name)
+{
+	return enc && !strcasecmp(enc, name);
+}
+
+static int
+uc_crypto_hexval(char c)
+{
+	if (c >= '0' && c <= '9')
+		return c - '0';
+
+	if (c >= 'a' && c <= 'f')
+		return c - 'a' + 10;
+
+	if (c >= 'A' && c <= 'F')
+		return c - 'A' + 10;
+
+	return -1;
+}
+
+static unsigned char *
+uc_crypto_hex_decode(const char *in, size_t inlen, size_t *outlen)
+{
+	unsigned char *out;
+	size_t i;
+
+	if (inlen % 2 != 0)
+		return NULL;
+
+	out = xalloc(inlen / 2 + 1);
+
+	for (i = 0; i < inlen; i += 2) {
+		int hi = uc_crypto_hexval(in[i]);
+		int lo = uc_crypto_hexval(in[i + 1]);
+
+		if (hi < 0 || lo < 0) {
+			free(out);
+			return NULL;
+		}
+
+		out[i / 2] = (unsigned char)((hi << 4) | lo);
+	}
+
+	*outlen = inlen / 2;
+
+	return out;
+}
+
+static int
+uc_crypto_b64val(char c)
+{
+	if (c >= 'A' && c <= 'Z')
+		return c - 'A';
+
+	if (c >= 'a' && c <= 'z')
+		return c - 'a' + 26;
+
+	if (c >= '0' && c <= '9')
+		return c - '0' + 52;
+
+	if (c == '+' || c == '-')
+		return 62;
+
+	if (c == '/' || c == '_')
+		return 63;
+
+	return -1;
+}
+
+static unsigned char *
+uc_crypto_b64_decode(const char *in, size_t inlen, size_t *outlen)
+{
+	unsigned char *out = xalloc((inlen * 3) / 4 + 4);
+	size_t i = 0, o = 0;
+	int quad[4], qn = 0;
+
+	while (i < inlen) {
+		char c = in[i++];
+
+		if (c == ' ' || c == '\t' || c == '\r' || c == '\n')
+			continue;
+
+		if (c == '=')
+			break;
+
+		int v = uc_crypto_b64val(c);
+
+		if (v < 0) {
+			free(out);
+			return NULL;
+		}
+
+		quad[qn++] = v;
+
+		if (qn == 4) {
+			out[o++] = (unsigned char)((quad[0] << 2) | (quad[1] >> 4));
+			out[o++] = (unsigned char)(((quad[1] & 0x0f) << 4) | (quad[2] >> 2));
+			out[o++] = (unsigned char)(((quad[2] & 0x03) << 6) | quad[3]);
+			qn = 0;
+		}
+	}
+
+	if (qn == 2) {
+		out[o++] = (unsigned char)((quad[0] << 2) | (quad[1] >> 4));
+	}
+	else if (qn == 3) {
+		out[o++] = (unsigned char)((quad[0] << 2) | (quad[1] >> 4));
+		out[o++] = (unsigned char)(((quad[1] & 0x0f) << 4) | (quad[2] >> 2));
+	}
+	else if (qn != 0) {
+		free(out);
+		return NULL;
+	}
+
+	*outlen = o;
+
+	return out;
+}
+
+static uc_value_t *
+uc_crypto_hex_encode(const unsigned char *buf, size_t len)
+{
+	static const char hex[] = "0123456789abcdef";
+	char *out = xalloc(len * 2 + 1);
+	size_t i;
+
+	for (i = 0; i < len; i++) {
+		out[i * 2] = hex[buf[i] >> 4];
+		out[i * 2 + 1] = hex[buf[i] & 0x0f];
+	}
+
+	out[len * 2] = '\0';
+
+	uc_value_t *rv = ucv_string_new_length(out, len * 2);
+
+	free(out);
+
+	return rv;
+}
+
+static uc_value_t *
+uc_crypto_b64_encode(const unsigned char *buf, size_t len, bool url)
+{
+	size_t olen = 4 * ((len + 2) / 3);
+	unsigned char *out = xalloc(olen + 1);
+	int n = EVP_EncodeBlock(out, buf, (int)len);
+	size_t i;
+
+	out[n] = '\0';
+
+	if (url) {
+		for (i = 0; i < (size_t)n; i++) {
+			if (out[i] == '+')
+				out[i] = '-';
+			else if (out[i] == '/')
+				out[i] = '_';
+		}
+
+		while (n > 0 && out[n - 1] == '=')
+			n--;
+	}
+
+	uc_value_t *rv = ucv_string_new_length((char *)out, (size_t)n);
+
+	free(out);
+
+	return rv;
+}
+
+static uc_value_t *
+uc_crypto_encode(uc_vm_t *vm, const unsigned char *buf, size_t len,
+                 uc_value_t *encval, const char *defenc)
+{
+	const char *enc = defenc;
+
+	if (encval) {
+		if (ucv_type(encval) != UC_STRING)
+			crypto_type_raise(vm, "Encoding must be a string");
+
+		enc = ucv_string_get(encval);
+	}
+
+	if (uc_crypto_is_encoding(enc, "binary") ||
+	    uc_crypto_is_encoding(enc, "buffer") ||
+	    uc_crypto_is_encoding(enc, "raw") ||
+	    uc_crypto_is_encoding(enc, "latin1") ||
+	    uc_crypto_is_encoding(enc, "utf8") ||
+	    uc_crypto_is_encoding(enc, "utf-8"))
+		return ucv_string_new_length((const char *)buf, len);
+
+	if (uc_crypto_is_encoding(enc, "hex"))
+		return uc_crypto_hex_encode(buf, len);
+
+	if (uc_crypto_is_encoding(enc, "base64"))
+		return uc_crypto_b64_encode(buf, len, false);
+
+	if (uc_crypto_is_encoding(enc, "base64url"))
+		return uc_crypto_b64_encode(buf, len, true);
+
+	crypto_raise(vm, "Unsupported encoding '%s'", enc);
+}
+
+static bool
+uc_crypto_decode(uc_vm_t *vm, uc_value_t *val, uc_value_t *encval,
+                 const char *defenc, const unsigned char **buf,
+                 size_t *len, unsigned char **tofree)
+{
+	const char *enc = defenc;
+	unsigned char *tmp;
+
+	*tofree = NULL;
+
+	if (ucv_type(val) != UC_STRING) {
+		uc_vm_raise_exception(vm, EXCEPTION_TYPE, "Data must be a string");
+		return false;
+	}
+
+	if (encval) {
+		if (ucv_type(encval) != UC_STRING) {
+			uc_vm_raise_exception(vm, EXCEPTION_TYPE, "Encoding must be a string");
+			return false;
+		}
+
+		enc = ucv_string_get(encval);
+	}
+
+	if (uc_crypto_is_encoding(enc, "binary") ||
+	    uc_crypto_is_encoding(enc, "buffer") ||
+	    uc_crypto_is_encoding(enc, "raw") ||
+	    uc_crypto_is_encoding(enc, "latin1") ||
+	    uc_crypto_is_encoding(enc, "utf8") ||
+	    uc_crypto_is_encoding(enc, "utf-8")) {
+		const char *src = ucv_string_get(val);
+
+		*len = ucv_string_length(val);
+		tmp = xalloc(*len + 1);
+		memcpy(tmp, src, *len);
+		tmp[*len] = '\0';
+
+		*buf = tmp;
+		*tofree = tmp;
+
+		return true;
+	}
+
+	if (uc_crypto_is_encoding(enc, "hex")) {
+		tmp = uc_crypto_hex_decode(ucv_string_get(val), ucv_string_length(val), len);
+
+		if (!tmp) {
+			uc_vm_raise_exception(vm, EXCEPTION_RUNTIME, "Invalid hexadecimal data");
+			return false;
+		}
+
+		*buf = tmp;
+		*tofree = tmp;
+
+		return true;
+	}
+
+	if (uc_crypto_is_encoding(enc, "base64") ||
+	    uc_crypto_is_encoding(enc, "base64url")) {
+		tmp = uc_crypto_b64_decode(ucv_string_get(val), ucv_string_length(val), len);
+
+		if (!tmp) {
+			uc_vm_raise_exception(vm, EXCEPTION_RUNTIME, "Invalid base64 data");
+			return false;
+		}
+
+		*buf = tmp;
+		*tofree = tmp;
+
+		return true;
+	}
+
+	uc_vm_raise_exception(vm, EXCEPTION_RUNTIME, "Unsupported encoding '%s'", enc);
+
+	return false;
+}
+
+static const EVP_MD *
+uc_crypto_digest(const char *name)
+{
+	const EVP_MD *md = EVP_get_digestbyname(name);
+	char buf[64];
+	size_t i;
+
+	if (md)
+		return md;
+
+	if (strlen(name) >= sizeof(buf))
+		return NULL;
+
+	for (i = 0; name[i]; i++)
+		buf[i] = (char)((name[i] >= 'a' && name[i] <= 'z') ? name[i] - 32 : name[i]);
+
+	buf[i] = '\0';
+
+	md = EVP_get_digestbyname(buf);
+
+	if (md)
+		return md;
+
+	char collapsed[64];
+	size_t j = 0;
+
+	for (i = 0; buf[i]; i++)
+		if (buf[i] != '-' && buf[i] != '_')
+			collapsed[j++] = buf[i];
+
+	collapsed[j] = '\0';
+
+	/* Removing all separators would also collapse names like SHA3-256 into
+	 * SHA3256, which OpenSSL does not know.  Only try the collapsed form for
+	 * the classic SHA-1/SHA-2 spellings. */
+	if (!strcmp(collapsed, "SHA256") || !strcmp(collapsed, "SHA1") ||
+	    !strcmp(collapsed, "SHA512") || !strcmp(collapsed, "SHA384") ||
+	    !strcmp(collapsed, "SHA224"))
+		return EVP_get_digestbyname(collapsed);
+
+	return NULL;
+}
+
+static const EVP_CIPHER *
+uc_crypto_cipher(const char *name)
+{
+	const EVP_CIPHER *cipher = EVP_get_cipherbyname(name);
+	char buf[64];
+	size_t i;
+
+	if (cipher)
+		return cipher;
+
+	if (strlen(name) >= sizeof(buf))
+		return NULL;
+
+	for (i = 0; name[i]; i++)
+		buf[i] = (char)((name[i] >= 'a' && name[i] <= 'z') ? name[i] - 32 : name[i]);
+
+	buf[i] = '\0';
+
+	return EVP_get_cipherbyname(buf);
+}
+
+static const char *
+uc_crypto_key_type_name(const char *type)
+{
+	if (!strcasecmp(type, "rsa"))
+		return "RSA";
+
+	if (!strcasecmp(type, "ec") || !strcasecmp(type, "ecdsa"))
+		return "EC";
+
+	if (!strcasecmp(type, "ed25519"))
+		return "ED25519";
+
+	if (!strcasecmp(type, "ed448"))
+		return "ED448";
+
+	if (!strcasecmp(type, "x25519"))
+		return "X25519";
+
+	if (!strcasecmp(type, "x448"))
+		return "X448";
+
+	if (!strcasecmp(type, "dsa"))
+		return "DSA";
+
+	if (!strcasecmp(type, "dh"))
+		return "DH";
+
+	return NULL;
+}
+
+static bool
+uc_crypto_is_aead(const EVP_CIPHER *cipher)
+{
+	return (EVP_CIPHER_get_flags(cipher) & EVP_CIPH_FLAG_AEAD_CIPHER) != 0;
+}
+
+static bool
+uc_crypto_get_bool(uc_value_t *obj, const char *name, bool def)
+{
+	uc_value_t *v = ucv_object_get(obj, name, NULL);
+
+	return (ucv_type(v) == UC_BOOLEAN) ? ucv_boolean_get(v) : def;
+}
+
+static uc_value_t *
+uc_crypto_get_string(uc_value_t *obj, const char *name)
+{
+	uc_value_t *v = ucv_object_get(obj, name, NULL);
+
+	return (ucv_type(v) == UC_STRING) ? v : NULL;
+}
+
+/* === SECTION MARKER === */
+
+/* -------------------------------------------------------------------------
+ * Streaming hash (Node.js crypto.createHash / Python hashlib)
+ * ---------------------------------------------------------------------- */
+
+/**
+ * Represents a streaming message digest.
+ *
+ * @class module:crypto.Hash
+ * @hideconstructor
+ */
+typedef struct {
+	EVP_MD_CTX *ctx;
+	const EVP_MD *md;
+	bool finalized;
+} uc_hash_t;
+
+static void
+uc_crypto_hash_destroy(void *ud)
+{
+	uc_hash_t *h = ud;
+
+	if (h) {
+		EVP_MD_CTX_free(h->ctx);
+		free(h);
+	}
+}
+
+/**
+ * Updates the hash with the given data.
+ *
+ * The optional encoding may be `binary` (the default), `hex` or `base64`.
+ *
+ * @function module:crypto.Hash#update
+ *
+ * @param {string} data
+ * The data to hash.
+ *
+ * @param {string} [encoding]
+ * The encoding of `data`.
+ *
+ * @returns {module:crypto.Hash}
+ * The hash object itself, for chaining.
+ */
+static uc_value_t *
+uc_crypto_hash_update(uc_vm_t *vm, size_t nargs)
+{
+	uc_hash_t *h = uc_fn_thisval("crypto.Hash");
+	const unsigned char *buf;
+	unsigned char *tofree;
+	size_t len;
+
+	if (!h)
+		crypto_raise(vm, "Invalid hash object");
+
+	if (h->finalized)
+		crypto_raise(vm, "Hash has already been finalized");
+
+	if (!uc_crypto_decode(vm, uc_fn_arg(0), uc_fn_arg(1), "binary",
+	                      &buf, &len, &tofree))
+		return NULL;
+
+	if (!EVP_DigestUpdate(h->ctx, buf, len)) {
+		free(tofree);
+		uc_crypto_raise_openssl(vm, "EVP_DigestUpdate");
+		return NULL;
+	}
+
+	free(tofree);
+
+	return ucv_get(_uc_fn_this_res(vm));
+}
+
+/**
+ * Finalises the hash and returns the digest.
+ *
+ * The optional encoding may be `hex` (the default), `binary` or `base64`.
+ *
+ * @function module:crypto.Hash#digest
+ *
+ * @param {string} [encoding]
+ * The output encoding.
+ *
+ * @returns {string}
+ * The message digest.
+ */
+static uc_value_t *
+uc_crypto_hash_digest(uc_vm_t *vm, size_t nargs)
+{
+	uc_hash_t *h = uc_fn_thisval("crypto.Hash");
+	unsigned char out[EVP_MAX_MD_SIZE];
+	unsigned int outlen = 0;
+
+	if (!h)
+		crypto_raise(vm, "Invalid hash object");
+
+	if (h->finalized)
+		crypto_raise(vm, "Hash has already been finalized");
+
+	if (!EVP_DigestFinal_ex(h->ctx, out, &outlen)) {
+		uc_crypto_raise_openssl(vm, "EVP_DigestFinal_ex");
+		return NULL;
+	}
+
+	h->finalized = true;
+
+	return uc_crypto_encode(vm, out, outlen, uc_fn_arg(0), "hex");
+}
+
+/**
+ * Returns an independent copy of the current hash state.
+ *
+ * @function module:crypto.Hash#copy
+ *
+ * @returns {module:crypto.Hash}
+ * The copied hash object.
+ */
+static uc_value_t *
+uc_crypto_hash_copy(uc_vm_t *vm, size_t nargs)
+{
+	uc_hash_t *h = uc_fn_thisval("crypto.Hash");
+	uc_hash_t *copy;
+
+	if (!h)
+		crypto_raise(vm, "Invalid hash object");
+
+	copy = xalloc(sizeof(*copy));
+	copy->md = h->md;
+	copy->finalized = h->finalized;
+	copy->ctx = EVP_MD_CTX_new();
+
+	if (!copy->ctx || !EVP_MD_CTX_copy_ex(copy->ctx, h->ctx)) {
+		EVP_MD_CTX_free(copy->ctx);
+		free(copy);
+		uc_crypto_raise_openssl(vm, "EVP_MD_CTX_copy_ex");
+		return NULL;
+	}
+
+	return ucv_resource_new(hash_type, copy);
+}
+
+/**
+ * Resets the hash to its initial state.
+ *
+ * @function module:crypto.Hash#reset
+ *
+ * @returns {module:crypto.Hash}
+ * The hash object itself.
+ */
+static uc_value_t *
+uc_crypto_hash_reset(uc_vm_t *vm, size_t nargs)
+{
+	uc_hash_t *h = uc_fn_thisval("crypto.Hash");
+
+	if (!h)
+		crypto_raise(vm, "Invalid hash object");
+
+	if (!EVP_DigestInit_ex(h->ctx, h->md, NULL)) {
+		uc_crypto_raise_openssl(vm, "EVP_DigestInit_ex");
+		return NULL;
+	}
+
+	h->finalized = false;
+
+	return ucv_get(_uc_fn_this_res(vm));
+}
+
+/**
+ * Returns the name of the digest algorithm.
+ *
+ * @function module:crypto.Hash#algorithm
+ *
+ * @returns {string}
+ * The OpenSSL digest name.
+ */
+static uc_value_t *
+uc_crypto_hash_algorithm(uc_vm_t *vm, size_t nargs)
+{
+	uc_hash_t *h = uc_fn_thisval("crypto.Hash");
+
+	if (!h)
+		crypto_raise(vm, "Invalid hash object");
+
+	return ucv_string_new(EVP_MD_get0_name(h->md));
+}
+
+static const uc_function_list_t hash_fns[] = {
+	{ "update",		uc_crypto_hash_update },
+	{ "digest",		uc_crypto_hash_digest },
+	{ "copy",		uc_crypto_hash_copy },
+	{ "reset",		uc_crypto_hash_reset },
+	{ "algorithm",	uc_crypto_hash_algorithm },
+};
+
+/**
+ * Creates a streaming hash object for the given digest algorithm.
+ *
+ * The algorithm name is resolved through OpenSSL and accepts the usual
+ * spellings (`sha256`, `sha-256`, `SHA3-256`, `md5`, …).
+ *
+ * @function module:crypto#createHash
+ *
+ * @param {string} algorithm
+ * The digest algorithm name.
+ *
+ * @returns {module:crypto.Hash}
+ * A new hash object.
+ *
+ * @example
+ * let h = crypto.createHash('sha256');
+ * h.update('hello world');
+ * h.digest('hex');
+ */
+static uc_value_t *
+uc_crypto_create_hash(uc_vm_t *vm, size_t nargs)
+{
+	uc_value_t *alg = uc_fn_arg(0);
+	const EVP_MD *md;
+	uc_hash_t *h;
+
+	if (ucv_type(alg) != UC_STRING)
+		crypto_type_raise(vm, "Digest algorithm must be a string");
+
+	md = uc_crypto_digest(ucv_string_get(alg));
+
+	if (!md)
+		crypto_raise(vm, "Unknown digest algorithm '%s'", ucv_string_get(alg));
+
+	h = xalloc(sizeof(*h));
+	h->md = md;
+	h->finalized = false;
+	h->ctx = EVP_MD_CTX_new();
+
+	if (!h->ctx || !EVP_DigestInit_ex(h->ctx, md, NULL)) {
+		EVP_MD_CTX_free(h->ctx);
+		free(h);
+		uc_crypto_raise_openssl(vm, "EVP_DigestInit_ex");
+		return NULL;
+	}
+
+	return ucv_resource_new(hash_type, h);
+}
+
+/* === SECTION MARKER === */
+
+/* -------------------------------------------------------------------------
+ * Streaming HMAC (Node.js crypto.createHmac / Python hmac)
+ * ---------------------------------------------------------------------- */
+
+/**
+ * Represents a streaming HMAC.
+ *
+ * @class module:crypto.Hmac
+ * @hideconstructor
+ */
+typedef struct {
+	EVP_MAC *mac;
+	EVP_MAC_CTX *ctx;
+	const EVP_MD *md;
+	bool finalized;
+} uc_hmac_t;
+
+static void
+uc_crypto_hmac_destroy(void *ud)
+{
+	uc_hmac_t *h = ud;
+
+	if (h) {
+		EVP_MAC_CTX_free(h->ctx);
+		EVP_MAC_free(h->mac);
+		free(h);
+	}
+}
+
+/**
+ * Updates the HMAC with the given data.
+ *
+ * @function module:crypto.Hmac#update
+ *
+ * @param {string} data
+ * The data to authenticate.
+ *
+ * @param {string} [encoding]
+ * The encoding of `data` (`binary` by default, `hex` or `base64`).
+ *
+ * @returns {module:crypto.Hmac}
+ * The HMAC object itself, for chaining.
+ */
+static uc_value_t *
+uc_crypto_hmac_update(uc_vm_t *vm, size_t nargs)
+{
+	uc_hmac_t *h = uc_fn_thisval("crypto.Hmac");
+	const unsigned char *buf;
+	unsigned char *tofree;
+	size_t len;
+
+	if (!h)
+		crypto_raise(vm, "Invalid HMAC object");
+
+	if (h->finalized)
+		crypto_raise(vm, "HMAC has already been finalized");
+
+	if (!uc_crypto_decode(vm, uc_fn_arg(0), uc_fn_arg(1), "binary",
+	                      &buf, &len, &tofree))
+		return NULL;
+
+	if (!EVP_MAC_update(h->ctx, buf, len)) {
+		free(tofree);
+		uc_crypto_raise_openssl(vm, "EVP_MAC_update");
+		return NULL;
+	}
+
+	free(tofree);
+
+	return ucv_get(_uc_fn_this_res(vm));
+}
+
+/**
+ * Finalises the HMAC and returns the authentication code.
+ *
+ * @function module:crypto.Hmac#digest
+ *
+ * @param {string} [encoding]
+ * The output encoding (`hex` by default, `binary` or `base64`).
+ *
+ * @returns {string}
+ * The HMAC value.
+ */
+static uc_value_t *
+uc_crypto_hmac_digest(uc_vm_t *vm, size_t nargs)
+{
+	uc_hmac_t *h = uc_fn_thisval("crypto.Hmac");
+	unsigned char out[EVP_MAX_MD_SIZE];
+	size_t outlen = sizeof(out);
+
+	if (!h)
+		crypto_raise(vm, "Invalid HMAC object");
+
+	if (h->finalized)
+		crypto_raise(vm, "HMAC has already been finalized");
+
+	if (!EVP_MAC_final(h->ctx, out, &outlen, sizeof(out))) {
+		uc_crypto_raise_openssl(vm, "EVP_MAC_final");
+		return NULL;
+	}
+
+	h->finalized = true;
+
+	return uc_crypto_encode(vm, out, outlen, uc_fn_arg(0), "hex");
+}
+
+/**
+ * Returns an independent copy of the current HMAC state.
+ *
+ * @function module:crypto.Hmac#copy
+ *
+ * @returns {module:crypto.Hmac}
+ * The copied HMAC object.
+ */
+static uc_value_t *
+uc_crypto_hmac_copy(uc_vm_t *vm, size_t nargs)
+{
+	uc_hmac_t *h = uc_fn_thisval("crypto.Hmac");
+	uc_hmac_t *copy;
+
+	if (!h)
+		crypto_raise(vm, "Invalid HMAC object");
+
+	copy = xalloc(sizeof(*copy));
+	copy->mac = NULL;
+	copy->md = h->md;
+	copy->finalized = h->finalized;
+	copy->ctx = EVP_MAC_CTX_dup(h->ctx);
+
+	if (!copy->ctx) {
+		free(copy);
+		uc_crypto_raise_openssl(vm, "EVP_MAC_CTX_dup");
+		return NULL;
+	}
+
+	return ucv_resource_new(hmac_type, copy);
+}
+
+/**
+ * Resets the HMAC to its initial state.
+ *
+ * @function module:crypto.Hmac#reset
+ *
+ * @returns {module:crypto.Hmac}
+ * The HMAC object itself.
+ */
+static uc_value_t *
+uc_crypto_hmac_reset(uc_vm_t *vm, size_t nargs)
+{
+	uc_hmac_t *h = uc_fn_thisval("crypto.Hmac");
+
+	if (!h)
+		crypto_raise(vm, "Invalid HMAC object");
+
+	/* EVP_MAC_init() without a key reuses the key supplied to the original
+	 * initialisation. */
+	if (!EVP_MAC_init(h->ctx, NULL, 0, NULL)) {
+		uc_crypto_raise_openssl(vm, "EVP_MAC_init");
+		return NULL;
+	}
+
+	h->finalized = false;
+
+	return ucv_get(_uc_fn_this_res(vm));
+}
+
+/**
+ * Returns the name of the underlying digest algorithm.
+ *
+ * @function module:crypto.Hmac#algorithm
+ *
+ * @returns {string}
+ * The OpenSSL digest name.
+ */
+static uc_value_t *
+uc_crypto_hmac_algorithm(uc_vm_t *vm, size_t nargs)
+{
+	uc_hmac_t *h = uc_fn_thisval("crypto.Hmac");
+
+	if (!h)
+		crypto_raise(vm, "Invalid HMAC object");
+
+	return ucv_string_new(EVP_MD_get0_name(h->md));
+}
+
+static const uc_function_list_t hmac_fns[] = {
+	{ "update",		uc_crypto_hmac_update },
+	{ "digest",		uc_crypto_hmac_digest },
+	{ "copy",		uc_crypto_hmac_copy },
+	{ "reset",		uc_crypto_hmac_reset },
+	{ "algorithm",	uc_crypto_hmac_algorithm },
+};
+
+/**
+ * Creates a streaming HMAC object.
+ *
+ * @function module:crypto#createHmac
+ *
+ * @param {string} algorithm
+ * The digest algorithm used inside the HMAC.
+ *
+ * @param {string} key
+ * The secret key.
+ *
+ * @param {string} [encoding]
+ * The encoding of `key` (`binary` by default, `hex` or `base64`).
+ *
+ * @returns {module:crypto.Hmac}
+ * A new HMAC object.
+ *
+ * @example
+ * let h = crypto.createHmac('sha256', 'secret');
+ * h.update('message');
+ * h.digest('hex');
+ */
+static uc_value_t *
+uc_crypto_create_hmac(uc_vm_t *vm, size_t nargs)
+{
+	uc_value_t *alg = uc_fn_arg(0);
+	uc_value_t *key = uc_fn_arg(1);
+	const EVP_MD *md;
+	const unsigned char *keybuf;
+	unsigned char *tofree;
+	size_t keylen;
+	uc_hmac_t *h;
+	OSSL_PARAM params[2];
+
+	if (ucv_type(alg) != UC_STRING)
+		crypto_type_raise(vm, "Digest algorithm must be a string");
+
+	if (!uc_crypto_decode(vm, key, uc_fn_arg(2), "binary",
+	                      &keybuf, &keylen, &tofree))
+		return NULL;
+
+	md = uc_crypto_digest(ucv_string_get(alg));
+
+	if (!md) {
+		free(tofree);
+		crypto_raise(vm, "Unknown digest algorithm '%s'", ucv_string_get(alg));
+	}
+
+	h = xalloc(sizeof(*h));
+	h->md = md;
+	h->finalized = false;
+	h->mac = EVP_MAC_fetch(NULL, "HMAC", NULL);
+	h->ctx = h->mac ? EVP_MAC_CTX_new(h->mac) : NULL;
+
+	if (!h->ctx) {
+		EVP_MAC_free(h->mac);
+		free(h);
+		free(tofree);
+		uc_crypto_raise_openssl(vm, "EVP_MAC_CTX_new");
+		return NULL;
+	}
+
+	params[0] = OSSL_PARAM_construct_utf8_string(
+		OSSL_MAC_PARAM_DIGEST, (char *)EVP_MD_get0_name(md), 0);
+	params[1] = OSSL_PARAM_construct_end();
+
+	if (!EVP_MAC_init(h->ctx, keybuf, keylen, params)) {
+		EVP_MAC_CTX_free(h->ctx);
+		EVP_MAC_free(h->mac);
+		free(h);
+		free(tofree);
+		uc_crypto_raise_openssl(vm, "EVP_MAC_init");
+		return NULL;
+	}
+
+	free(tofree);
+
+	return ucv_resource_new(hmac_type, h);
+}
+
+/* === SECTION MARKER === */
+
+/* -------------------------------------------------------------------------
+ * Symmetric ciphers (Node.js createCipheriv/createDecipheriv, PHP openssl_*)
+ * ---------------------------------------------------------------------- */
+
+/**
+ * Represents a symmetric cipher or decipher operation.
+ *
+ * @class module:crypto.Cipher
+ * @hideconstructor
+ */
+typedef struct {
+	EVP_CIPHER_CTX *ctx;
+	const EVP_CIPHER *cipher;
+	bool encrypt;
+	bool aead;
+	bool finalized;
+	int tag_len;
+} uc_cipher_t;
+
+static void
+uc_crypto_cipher_destroy(void *ud)
+{
+	uc_cipher_t *c = ud;
+
+	if (c) {
+		EVP_CIPHER_CTX_free(c->ctx);
+		free(c);
+	}
+}
+
+/**
+ * Updates the cipher with data and returns the produced output.
+ *
+ * For AEAD ciphers the authentication tag is only validated by `final()`;
+ * use `setAAD()` before the first `update()` on the decrypt side.
+ *
+ * @function module:crypto.Cipher#update
+ *
+ * @param {string} data
+ * The input data.
+ *
+ * @param {string} [inputEncoding]
+ * The encoding of `data` (`binary` by default, `hex` or `base64`).
+ *
+ * @param {string} [outputEncoding]
+ * The encoding of the returned data (`hex` by default).
+ *
+ * @returns {string}
+ * The processed data.
+ */
+static uc_value_t *
+uc_crypto_cipher_update(uc_vm_t *vm, size_t nargs)
+{
+	uc_cipher_t *c = uc_fn_thisval("crypto.Cipher");
+	uc_cipher_t *d = uc_fn_thisval("crypto.Decipher");
+	const unsigned char *buf;
+	unsigned char *tofree, *out;
+	size_t len;
+	int outlen = 0, block_size;
+
+	if (!c)
+		c = d;
+
+	if (!c)
+		crypto_raise(vm, "Invalid cipher object");
+
+	if (c->finalized)
+		crypto_raise(vm, "Cipher has already been finalized");
+
+	if (!uc_crypto_decode(vm, uc_fn_arg(0), uc_fn_arg(1), "binary",
+	                      &buf, &len, &tofree))
+		return NULL;
+
+	block_size = EVP_CIPHER_get_block_size(c->cipher);
+	out = xalloc(len + (size_t)block_size + 1);
+
+	if (!EVP_CipherUpdate(c->ctx, out, &outlen, buf, (int)len)) {
+		free(out);
+		free(tofree);
+		uc_crypto_raise_openssl(vm, "EVP_CipherUpdate");
+		return NULL;
+	}
+
+	free(tofree);
+
+	uc_value_t *rv = uc_crypto_encode(vm, out, (size_t)outlen,
+	                                  uc_fn_arg(2), "hex");
+
+	free(out);
+
+	return rv;
+}
+
+/**
+ * Finalises the cipher operation and returns any remaining output.
+ *
+ * For AEAD decryption this is where the authentication tag is checked.
+ *
+ * @function module:crypto.Cipher#final
+ *
+ * @param {string} [encoding]
+ * The output encoding (`hex` by default, `binary` or `base64`).
+ *
+ * @returns {string}
+ * The remaining cipher output.
+ */
+static uc_value_t *
+uc_crypto_cipher_final(uc_vm_t *vm, size_t nargs)
+{
+	uc_cipher_t *c = uc_fn_thisval("crypto.Cipher");
+	uc_cipher_t *d = uc_fn_thisval("crypto.Decipher");
+	unsigned char *out;
+	int outlen = 0, block_size;
+
+	if (!c)
+		c = d;
+
+	if (!c)
+		crypto_raise(vm, "Invalid cipher object");
+
+	if (c->finalized)
+		crypto_raise(vm, "Cipher has already been finalized");
+
+	block_size = EVP_CIPHER_get_block_size(c->cipher);
+	out = xalloc((size_t)block_size + 1);
+
+	if (!EVP_CipherFinal_ex(c->ctx, out, &outlen)) {
+		free(out);
+		uc_crypto_raise_openssl(vm, "EVP_CipherFinal_ex");
+		return NULL;
+	}
+
+	c->finalized = true;
+
+	uc_value_t *rv = uc_crypto_encode(vm, out, (size_t)outlen,
+	                                  uc_fn_arg(0), "hex");
+
+	free(out);
+
+	return rv;
+}
+
+/**
+ * Supplies additional authenticated data to an AEAD cipher.
+ *
+ * This must be called before the first `update()`.
+ *
+ * @function module:crypto.Cipher#setAAD
+ *
+ * @param {string} data
+ * The additional authenticated data.
+ *
+ * @param {string} [encoding]
+ * The encoding of `data` (`binary` by default, `hex` or `base64`).
+ *
+ * @returns {module:crypto.Cipher}
+ * The cipher object itself.
+ */
+static uc_value_t *
+uc_crypto_cipher_set_aad(uc_vm_t *vm, size_t nargs)
+{
+	uc_cipher_t *c = uc_fn_thisval("crypto.Cipher");
+	uc_cipher_t *d = uc_fn_thisval("crypto.Decipher");
+	const unsigned char *buf;
+	unsigned char *tofree;
+	size_t len;
+	int outlen = 0;
+
+	if (!c)
+		c = d;
+
+	if (!c)
+		crypto_raise(vm, "Invalid cipher object");
+
+	if (!c->aead)
+		crypto_raise(vm, "setAAD() requires an AEAD cipher");
+
+	if (c->finalized)
+		crypto_raise(vm, "Cipher has already been finalized");
+
+	if (!uc_crypto_decode(vm, uc_fn_arg(0), uc_fn_arg(1), "binary",
+	                      &buf, &len, &tofree))
+		return NULL;
+
+	if (!EVP_CipherUpdate(c->ctx, NULL, &outlen, buf, (int)len)) {
+		free(tofree);
+		uc_crypto_raise_openssl(vm, "EVP_CipherUpdate");
+		return NULL;
+	}
+
+	free(tofree);
+
+	return ucv_get(_uc_fn_this_res(vm));
+}
+
+/**
+ * Returns the authentication tag produced by an AEAD encryption.
+ *
+ * This must be called after `final()`.
+ *
+ * @function module:crypto.Cipher#getAuthTag
+ *
+ * @param {string} [encoding]
+ * The output encoding (`hex` by default, `binary` or `base64`).
+ *
+ * @returns {string}
+ * The authentication tag.
+ */
+static uc_value_t *
+uc_crypto_cipher_get_tag(uc_vm_t *vm, size_t nargs)
+{
+	uc_cipher_t *c = uc_fn_thisval("crypto.Cipher");
+	unsigned char tag[16];
+
+	if (!c)
+		crypto_raise(vm, "Invalid cipher object");
+
+	if (!c->encrypt || !c->aead)
+		crypto_raise(vm, "getAuthTag() requires an AEAD encryption cipher");
+
+	if (!c->finalized)
+		crypto_raise(vm, "getAuthTag() must be called after final()");
+
+	if (!EVP_CIPHER_CTX_ctrl(c->ctx, EVP_CTRL_AEAD_GET_TAG,
+	                         c->tag_len, tag)) {
+		uc_crypto_raise_openssl(vm, "EVP_CTRL_AEAD_GET_TAG");
+		return NULL;
+	}
+
+	return uc_crypto_encode(vm, tag, (size_t)c->tag_len,
+	                        uc_fn_arg(0), "hex");
+}
+
+/**
+ * Sets the authentication tag expected by an AEAD decryption.
+ *
+ * This must be called before `final()`.
+ *
+ * @function module:crypto.Decipher#setAuthTag
+ *
+ * @param {string} tag
+ * The authentication tag.
+ *
+ * @param {string} [encoding]
+ * The encoding of `tag` (`hex` by default, `binary` or `base64`).
+ *
+ * @returns {module:crypto.Decipher}
+ * The decipher object itself.
+ */
+static uc_value_t *
+uc_crypto_cipher_set_tag(uc_vm_t *vm, size_t nargs)
+{
+	uc_cipher_t *d = uc_fn_thisval("crypto.Decipher");
+	const unsigned char *buf;
+	unsigned char *tofree;
+	size_t len;
+
+	if (!d)
+		crypto_raise(vm, "Invalid decipher object");
+
+	if (d->encrypt || !d->aead)
+		crypto_raise(vm, "setAuthTag() requires an AEAD decipher");
+
+	if (d->finalized)
+		crypto_raise(vm, "Cipher has already been finalized");
+
+	if (!uc_crypto_decode(vm, uc_fn_arg(0), uc_fn_arg(1), "hex",
+	                      &buf, &len, &tofree))
+		return NULL;
+
+	if (len < 1 || len > 16) {
+		free(tofree);
+		crypto_raise(vm, "Authentication tag length must be between 1 and 16");
+	}
+
+	if (!EVP_CIPHER_CTX_ctrl(d->ctx, EVP_CTRL_AEAD_SET_TAG,
+	                         (int)len, (void *)buf)) {
+		free(tofree);
+		uc_crypto_raise_openssl(vm, "EVP_CTRL_AEAD_SET_TAG");
+		return NULL;
+	}
+
+	free(tofree);
+
+	return ucv_get(_uc_fn_this_res(vm));
+}
+
+/**
+ * Returns the name of the cipher algorithm.
+ *
+ * @function module:crypto.Cipher#algorithm
+ *
+ * @returns {string}
+ * The OpenSSL cipher name.
+ */
+static uc_value_t *
+uc_crypto_cipher_algorithm(uc_vm_t *vm, size_t nargs)
+{
+	uc_cipher_t *c = uc_fn_thisval("crypto.Cipher");
+	uc_cipher_t *d = uc_fn_thisval("crypto.Decipher");
+
+	if (!c)
+		c = d;
+
+	if (!c)
+		crypto_raise(vm, "Invalid cipher object");
+
+	return ucv_string_new(EVP_CIPHER_get0_name(c->cipher));
+}
+
+static const uc_function_list_t cipher_fns[] = {
+	{ "update",		uc_crypto_cipher_update },
+	{ "final",		uc_crypto_cipher_final },
+	{ "setAAD",		uc_crypto_cipher_set_aad },
+	{ "getAuthTag",	uc_crypto_cipher_get_tag },
+	{ "algorithm",	uc_crypto_cipher_algorithm },
+};
+
+static const uc_function_list_t decipher_fns[] = {
+	{ "update",		uc_crypto_cipher_update },
+	{ "final",		uc_crypto_cipher_final },
+	{ "setAAD",		uc_crypto_cipher_set_aad },
+	{ "setAuthTag",	uc_crypto_cipher_set_tag },
+	{ "algorithm",	uc_crypto_cipher_algorithm },
+};
+
+static uc_value_t *
+uc_crypto_cipher_create(uc_vm_t *vm, size_t nargs, bool encrypt)
+{
+	uc_value_t *alg = uc_fn_arg(0);
+	uc_value_t *key = uc_fn_arg(1);
+	uc_value_t *iv = uc_fn_arg(2);
+	uc_value_t *options = uc_fn_arg(3);
+	const EVP_CIPHER *cipher;
+	const unsigned char *keybuf, *ivbuf = NULL;
+	unsigned char *key_tofree = NULL, *iv_tofree = NULL;
+	size_t keylen, ivlen = 0;
+	uc_cipher_t *c;
+	int expected_key_len, expected_iv_len, tag_len = 16;
+	bool padding = true;
+
+	if (ucv_type(alg) != UC_STRING)
+		crypto_type_raise(vm, "Cipher algorithm must be a string");
+
+	if (!uc_crypto_decode(vm, key, NULL, "binary", &keybuf, &keylen, &key_tofree))
+		return NULL;
+
+	if (ucv_type(iv) == UC_STRING) {
+		if (!uc_crypto_decode(vm, iv, NULL, "binary", &ivbuf, &ivlen, &iv_tofree)) {
+			free(key_tofree);
+			return NULL;
+		}
+	}
+	else if (iv != NULL && ucv_type(iv) != UC_NULL) {
+		free(key_tofree);
+		crypto_type_raise(vm, "Initialisation vector must be a string or null");
+	}
+
+	cipher = uc_crypto_cipher(ucv_string_get(alg));
+
+	if (!cipher) {
+		free(key_tofree);
+		free(iv_tofree);
+		crypto_raise(vm, "Unknown cipher algorithm '%s'", ucv_string_get(alg));
+	}
+
+	expected_key_len = EVP_CIPHER_get_key_length(cipher);
+
+	if ((int)keylen != expected_key_len) {
+		free(key_tofree);
+		free(iv_tofree);
+		crypto_raise(vm, "Cipher '%s' requires a %d byte key, got %zu",
+		             ucv_string_get(alg), expected_key_len, keylen);
+	}
+
+	expected_iv_len = EVP_CIPHER_get_iv_length(cipher);
+
+	if (expected_iv_len > 0 && (!ivbuf || ivlen == 0)) {
+		free(key_tofree);
+		free(iv_tofree);
+		crypto_raise(vm, "Cipher '%s' requires an IV", ucv_string_get(alg));
+	}
+
+	if (expected_iv_len > 0 && ivbuf && (int)ivlen != expected_iv_len &&
+	    !uc_crypto_is_aead(cipher)) {
+		free(key_tofree);
+		free(iv_tofree);
+		crypto_raise(vm, "Cipher '%s' requires a %d byte IV, got %zu",
+		             ucv_string_get(alg), expected_iv_len, ivlen);
+	}
+
+	if (ucv_type(options) == UC_OBJECT) {
+		uc_value_t *pad = ucv_object_get(options, "padding", NULL);
+		uc_value_t *tag = ucv_object_get(options, "authTagLength", NULL);
+
+		if (ucv_type(pad) == UC_BOOLEAN)
+			padding = ucv_boolean_get(pad);
+
+		if (ucv_type(tag) == UC_INTEGER)
+			tag_len = (int)ucv_int64_get(tag);
+	}
+
+	if (tag_len < 1 || tag_len > 16)
+		crypto_raise(vm, "Authentication tag length must be between 1 and 16");
+
+	c = xalloc(sizeof(*c));
+	c->cipher = cipher;
+	c->encrypt = encrypt;
+	c->aead = uc_crypto_is_aead(cipher);
+	c->finalized = false;
+	c->tag_len = tag_len;
+	c->ctx = EVP_CIPHER_CTX_new();
+
+	if (!c->ctx) {
+		free(c);
+		free(key_tofree);
+		free(iv_tofree);
+		uc_crypto_raise_openssl(vm, "EVP_CIPHER_CTX_new");
+		return NULL;
+	}
+
+	if (c->aead) {
+		if (!(encrypt ? EVP_EncryptInit_ex(c->ctx, cipher, NULL, NULL, NULL)
+		              : EVP_DecryptInit_ex(c->ctx, cipher, NULL, NULL, NULL))) {
+			EVP_CIPHER_CTX_free(c->ctx);
+			free(c);
+			free(key_tofree);
+			free(iv_tofree);
+			uc_crypto_raise_openssl(vm, "EVP_CipherInit_ex");
+			return NULL;
+		}
+
+		int set_ivlen = ivbuf ? (int)ivlen : expected_iv_len;
+
+		if (set_ivlen <= 0)
+			set_ivlen = 12;
+
+		if (!EVP_CIPHER_CTX_ctrl(c->ctx, EVP_CTRL_AEAD_SET_IVLEN,
+		                         set_ivlen, NULL)) {
+			EVP_CIPHER_CTX_free(c->ctx);
+			free(c);
+			free(key_tofree);
+			free(iv_tofree);
+			uc_crypto_raise_openssl(vm, "EVP_CTRL_AEAD_SET_IVLEN");
+			return NULL;
+		}
+	}
+
+	if (!(encrypt ? EVP_EncryptInit_ex(c->ctx, cipher, NULL, keybuf, ivbuf)
+	              : EVP_DecryptInit_ex(c->ctx, cipher, NULL, keybuf, ivbuf)) ||
+	    (!padding && !EVP_CIPHER_CTX_set_padding(c->ctx, 0))) {
+		EVP_CIPHER_CTX_free(c->ctx);
+		free(c);
+		free(key_tofree);
+		free(iv_tofree);
+		uc_crypto_raise_openssl(vm, "EVP_CipherInit_ex");
+		return NULL;
+	}
+
+	free(key_tofree);
+	free(iv_tofree);
+
+	return ucv_resource_new(encrypt ? cipher_type : decipher_type, c);
+}
+
+/**
+ * Creates a symmetric encryption object.
+ *
+ * The algorithm name follows OpenSSL (`aes-256-cbc`, `aes-128-gcm`, …).
+ * The key and IV are raw binary strings.  The optional `options` object
+ * supports `padding` (default `true`) and `authTagLength` (default `16`).
+ *
+ * @function module:crypto#createCipheriv
+ *
+ * @param {string} algorithm
+ * The cipher algorithm.
+ *
+ * @param {string} key
+ * The raw key.
+ *
+ * @param {?string} iv
+ * The raw initialisation vector, or `null` for ECB mode.
+ *
+ * @param {object} [options]
+ * Cipher options.
+ *
+ * @returns {module:crypto.Cipher}
+ * A new cipher object.
+ *
+ * @example
+ * let key = crypto.random(32);
+ * let iv = crypto.random(16);
+ * let c = crypto.createCipheriv('aes-256-cbc', key, iv);
+ * let out = c.update('secret') + c.final();
+ */
+static uc_value_t *
+uc_crypto_create_cipher(uc_vm_t *vm, size_t nargs)
+{
+	return uc_crypto_cipher_create(vm, nargs, true);
+}
+
+/**
+ * Creates a symmetric decryption object.
+ *
+ * @function module:crypto#createDecipheriv
+ *
+ * @param {string} algorithm
+ * The cipher algorithm.
+ *
+ * @param {string} key
+ * The raw key.
+ *
+ * @param {?string} iv
+ * The raw initialisation vector, or `null` for ECB mode.
+ *
+ * @param {object} [options]
+ * Cipher options.
+ *
+ * @returns {module:crypto.Decipher}
+ * A new decipher object.
+ */
+static uc_value_t *
+uc_crypto_create_decipher(uc_vm_t *vm, size_t nargs)
+{
+	return uc_crypto_cipher_create(vm, nargs, false);
+}
+
+/* === SECTION MARKER === */
+
+/* -------------------------------------------------------------------------
+ * Keys (Node.js KeyObject / Python cryptography keys)
+ * ---------------------------------------------------------------------- */
+
+/**
+ * Represents an X.509 certificate.
+ *
+ * @class module:crypto.Certificate
+ * @hideconstructor
+ */
+typedef struct {
+	X509 *cert;
+} uc_cert_t;
+
+/**
+ * Represents a public or private key.
+ *
+ * @class module:crypto.Key
+ * @hideconstructor
+ */
+typedef struct {
+	EVP_PKEY *pkey;
+	bool is_private;
+} uc_key_t;
+
+static void
+uc_crypto_key_destroy(void *ud)
+{
+	uc_key_t *k = ud;
+
+	if (k) {
+		EVP_PKEY_free(k->pkey);
+		free(k);
+	}
+}
+
+static int
+uc_crypto_pem_pass_cb(char *buf, int size, int rwflag, void *u)
+{
+	const char *pass = u;
+	size_t len;
+
+	if (!pass)
+		return 0;
+
+	len = strlen(pass);
+
+	if (len > (size_t)size)
+		len = (size_t)size;
+
+	memcpy(buf, pass, len);
+
+	return (int)len;
+}
+
+static EVP_PKEY *
+uc_crypto_parse_pkey_der(const unsigned char *der, size_t len, bool private_first)
+{
+	const unsigned char *p = der;
+	EVP_PKEY *pkey = NULL;
+
+	if (private_first) {
+		pkey = d2i_AutoPrivateKey(NULL, &p, (long)len);
+
+		if (!pkey) {
+			ERR_clear_error();
+			p = der;
+			pkey = d2i_PUBKEY(NULL, &p, (long)len);
+		}
+	}
+	else {
+		pkey = d2i_PUBKEY(NULL, &p, (long)len);
+
+		if (!pkey) {
+			ERR_clear_error();
+			p = der;
+			pkey = d2i_AutoPrivateKey(NULL, &p, (long)len);
+		}
+	}
+
+	return pkey;
+}
+
+static EVP_PKEY *
+uc_crypto_parse_pkey(const char *pem, size_t len, bool private_first,
+                     const char *passphrase)
+{
+	BIO *bio = BIO_new_mem_buf(pem, (int)len);
+	EVP_PKEY *pkey = NULL;
+
+	if (!bio)
+		return NULL;
+
+	if (private_first) {
+		pkey = PEM_read_bio_PrivateKey(bio, NULL,
+		                               uc_crypto_pem_pass_cb,
+		                               (void *)passphrase);
+
+		if (!pkey) {
+			ERR_clear_error();
+			BIO_free(bio);
+			bio = BIO_new_mem_buf(pem, (int)len);
+
+			if (!bio)
+				return NULL;
+
+			pkey = PEM_read_bio_PUBKEY(bio, NULL, NULL, NULL);
+		}
+	}
+	else {
+		pkey = PEM_read_bio_PUBKEY(bio, NULL, NULL, NULL);
+
+		if (!pkey) {
+			ERR_clear_error();
+			BIO_free(bio);
+			bio = BIO_new_mem_buf(pem, (int)len);
+
+			if (!bio)
+				return NULL;
+
+			pkey = PEM_read_bio_PrivateKey(bio, NULL,
+			                               uc_crypto_pem_pass_cb,
+			                               (void *)passphrase);
+		}
+	}
+
+	BIO_free(bio);
+
+	return pkey;
+}
+
+static uc_value_t *
+uc_crypto_object_pem(uc_value_t *obj, size_t *len)
+{
+	uc_value_t *v = ucv_object_get(obj, "key", NULL);
+
+	if (ucv_type(v) != UC_STRING)
+		v = ucv_object_get(obj, "pem", NULL);
+
+	if (ucv_type(v) != UC_STRING)
+		return NULL;
+
+	*len = ucv_string_length(v);
+
+	return v;
+}
+
+static uc_value_t *
+uc_crypto_object_passphrase(uc_value_t *obj)
+{
+	uc_value_t *v = ucv_object_get(obj, "passphrase", NULL);
+
+	return (ucv_type(v) == UC_STRING) ? v : NULL;
+}
+
+static bool
+uc_crypto_get_pkey(uc_vm_t *vm, uc_value_t *val, bool private_first,
+                   EVP_PKEY **pkey, bool *owned)
+{
+	*pkey = NULL;
+	*owned = false;
+
+	if (ucv_type(val) == UC_RESOURCE) {
+		uc_key_t *k = ucv_resource_data(val, "crypto.Key");
+
+		if (k) {
+			*pkey = k->pkey;
+			return true;
+		}
+
+		uc_cert_t *cert = ucv_resource_data(val, "crypto.Certificate");
+
+		if (cert) {
+			*pkey = X509_get0_pubkey(cert->cert);
+
+			if (!*pkey) {
+				uc_crypto_raise_openssl(vm, "X509_get0_pubkey");
+				return false;
+			}
+
+			return true;
+		}
+
+		uc_vm_raise_exception(vm, EXCEPTION_TYPE, "Argument is not a key or certificate");
+		return false;
+	}
+
+	if (ucv_type(val) == UC_STRING) {
+		*pkey = uc_crypto_parse_pkey(ucv_string_get(val),
+		                             ucv_string_length(val),
+		                             private_first, NULL);
+
+		if (!*pkey) {
+			uc_crypto_raise_openssl(vm, "Unable to parse PEM key");
+			return false;
+		}
+
+		*owned = true;
+		return true;
+	}
+
+	if (ucv_type(val) == UC_OBJECT) {
+		uc_value_t *pemval;
+		uc_value_t *passval;
+		uc_value_t *formatval;
+		const char *pem, *pass = NULL, *format = NULL;
+		size_t len;
+
+		pemval = uc_crypto_object_pem(val, &len);
+
+		if (!pemval) {
+			uc_vm_raise_exception(vm, EXCEPTION_TYPE,
+			                      "Key object requires a 'key' or 'pem' string");
+			return false;
+		}
+
+		pem = ucv_string_get(pemval);
+		passval = uc_crypto_object_passphrase(val);
+
+		if (passval)
+			pass = ucv_string_get(passval);
+
+		formatval = uc_crypto_get_string(val, "format");
+
+		if (!formatval)
+			formatval = uc_crypto_get_string(val, "type");
+
+		if (formatval)
+			format = ucv_string_get(formatval);
+
+		if (format && !strcasecmp(format, "der"))
+			*pkey = uc_crypto_parse_pkey_der((const unsigned char *)pem, len,
+			                                 private_first);
+		else
+			*pkey = uc_crypto_parse_pkey(pem, len, private_first, pass);
+
+		if (!*pkey) {
+			uc_crypto_raise_openssl(vm, "Unable to parse key");
+			return false;
+		}
+
+		*owned = true;
+		return true;
+	}
+
+	uc_vm_raise_exception(vm, EXCEPTION_TYPE,
+	                      "Key must be a Key resource, PEM string or options object");
+
+	return false;
+}
+
+static uc_value_t *
+uc_crypto_key_wrap(uc_vm_t *vm, EVP_PKEY *pkey, bool is_private)
+{
+	uc_key_t *k = xalloc(sizeof(*k));
+
+	k->pkey = pkey;
+	k->is_private = is_private;
+
+	return ucv_resource_new(key_type, k);
+}
+
+/**
+ * Returns the key type, either `private` or `public`.
+ *
+ * @function module:crypto.Key#type
+ *
+ * @returns {string}
+ * The key type.
+ */
+static uc_value_t *
+uc_crypto_key_type(uc_vm_t *vm, size_t nargs)
+{
+	uc_key_t *k = uc_fn_thisval("crypto.Key");
+
+	if (!k)
+		crypto_raise(vm, "Invalid key object");
+
+	return ucv_string_new(k->is_private ? "private" : "public");
+}
+
+/**
+ * Exports the key as PEM or DER.
+ *
+ * The optional options argument may be a format string (`pem` or `der`) or
+ * an object with `type` (`pem` or `der`).
+ *
+ * @function module:crypto.Key#export
+ *
+ * @param {?(string|object)} [options]
+ * Export options.
+ *
+ * @returns {string}
+ * The encoded key.
+ */
+static uc_value_t *
+uc_crypto_key_export(uc_vm_t *vm, size_t nargs)
+{
+	uc_key_t *k = uc_fn_thisval("crypto.Key");
+	uc_value_t *options = uc_fn_arg(0);
+	uc_value_t *typeval = NULL;
+	const char *type = "pem";
+	uc_value_t *rv = NULL;
+	BIO *bio;
+	int ok;
+
+	if (!k)
+		crypto_raise(vm, "Invalid key object");
+
+	if (ucv_type(options) == UC_STRING) {
+		type = ucv_string_get(options);
+	}
+	else if (ucv_type(options) == UC_OBJECT) {
+		typeval = uc_crypto_get_string(options, "type");
+		type = typeval ? ucv_string_get(typeval) : "pem";
+	}
+
+	if (!strcasecmp(type, "der")) {
+		unsigned char *der = NULL;
+		int len;
+
+		if (k->is_private)
+			len = i2d_PrivateKey(k->pkey, &der);
+		else
+			len = i2d_PUBKEY(k->pkey, &der);
+
+		if (len <= 0) {
+			uc_crypto_raise_openssl(vm, "i2d key");
+			return NULL;
+		}
+
+		rv = ucv_string_new_length((char *)der, (size_t)len);
+		OPENSSL_free(der);
+
+		return rv;
+	}
+
+	if (strcasecmp(type, "pem"))
+		crypto_raise(vm, "Unsupported key export type '%s'", type);
+
+	bio = BIO_new(BIO_s_mem());
+
+	if (!bio) {
+		uc_crypto_raise_openssl(vm, "BIO_new");
+		return NULL;
+	}
+
+	if (k->is_private)
+		ok = PEM_write_bio_PrivateKey(bio, k->pkey, NULL, NULL, 0, NULL, NULL);
+	else
+		ok = PEM_write_bio_PUBKEY(bio, k->pkey);
+
+	if (!ok) {
+		BIO_free(bio);
+		uc_crypto_raise_openssl(vm, "PEM_write_bio");
+		return NULL;
+	}
+
+	char *data;
+	long len = BIO_get_mem_data(bio, &data);
+
+	if (len > 0)
+		rv = ucv_string_new_length(data, (size_t)len);
+
+	BIO_free(bio);
+
+	return rv;
+}
+
+/**
+ * Returns the public part of a private key.
+ *
+ * @function module:crypto.Key#publicKey
+ *
+ * @returns {module:crypto.Key}
+ * The public key object.
+ */
+static uc_value_t *
+uc_crypto_key_public(uc_vm_t *vm, size_t nargs)
+{
+	uc_key_t *k = uc_fn_thisval("crypto.Key");
+	EVP_PKEY *pkey;
+
+	if (!k)
+		crypto_raise(vm, "Invalid key object");
+
+	pkey = EVP_PKEY_dup(k->pkey);
+
+	if (!pkey) {
+		uc_crypto_raise_openssl(vm, "EVP_PKEY_dup");
+		return NULL;
+	}
+
+	return uc_crypto_key_wrap(vm, pkey, false);
+}
+
+/**
+ * Compares two keys for equality.
+ *
+ * @function module:crypto.Key#equals
+ *
+ * @param {module:crypto.Key} other
+ * The key to compare against.
+ *
+ * @returns {boolean}
+ * Whether the keys are equal.
+ */
+static uc_value_t *
+uc_crypto_key_equals(uc_vm_t *vm, size_t nargs)
+{
+	uc_key_t *k = uc_fn_thisval("crypto.Key");
+	EVP_PKEY *other;
+	bool owned;
+	int eq;
+
+	if (!k)
+		crypto_raise(vm, "Invalid key object");
+
+	if (!uc_crypto_get_pkey(vm, uc_fn_arg(0), false, &other, &owned))
+		return NULL;
+
+	eq = EVP_PKEY_eq(k->pkey, other);
+
+	if (owned)
+		EVP_PKEY_free(other);
+
+	if (eq < 0) {
+		uc_crypto_raise_openssl(vm, "EVP_PKEY_eq");
+		return NULL;
+	}
+
+	return ucv_boolean_new(eq == 1);
+}
+
+static const char *
+uc_crypto_pkey_type_name(int id)
+{
+	switch (id) {
+	case EVP_PKEY_RSA:
+		return "rsa";
+
+	case EVP_PKEY_RSA_PSS:
+		return "rsa-pss";
+
+	case EVP_PKEY_EC:
+		return "ec";
+
+	case EVP_PKEY_ED25519:
+		return "ed25519";
+
+	case EVP_PKEY_ED448:
+		return "ed448";
+
+	case EVP_PKEY_X25519:
+		return "x25519";
+
+	case EVP_PKEY_X448:
+		return "x448";
+
+	case EVP_PKEY_DSA:
+		return "dsa";
+
+	case EVP_PKEY_DH:
+		return "dh";
+
+	default:
+		return "unknown";
+	}
+}
+
+/**
+ * Returns metadata about the key.
+ *
+ * @function module:crypto.Key#details
+ *
+ * @returns {object}
+ * An object with `type`, `bits` and, for EC keys, `curve`.
+ */
+static uc_value_t *
+uc_crypto_key_details(uc_vm_t *vm, size_t nargs)
+{
+	uc_key_t *k = uc_fn_thisval("crypto.Key");
+	uc_value_t *rv;
+	int id;
+
+	if (!k)
+		crypto_raise(vm, "Invalid key object");
+
+	id = EVP_PKEY_get_base_id(k->pkey);
+	rv = ucv_object_new(vm);
+
+	ucv_object_add(rv, "type",
+		ucv_string_new(uc_crypto_pkey_type_name(id)));
+	ucv_object_add(rv, "bits",
+		ucv_int64_new(EVP_PKEY_bits(k->pkey)));
+	ucv_object_add(rv, "private",
+		ucv_boolean_new(k->is_private));
+
+	if (id == EVP_PKEY_EC) {
+		char group[80];
+
+		if (EVP_PKEY_get_utf8_string_param(k->pkey,
+		        OSSL_PKEY_PARAM_GROUP_NAME, group, sizeof(group), NULL))
+			ucv_object_add(rv, "curve", ucv_string_new(group));
+	}
+
+	return rv;
+}
+
+/**
+ * Returns the SHA-256 (or other digest) fingerprint of the public key.
+ *
+ * @function module:crypto.Key#fingerprint
+ *
+ * @param {string} [digest]
+ * The digest algorithm, `sha256` by default.
+ *
+ * @returns {string}
+ * The hexadecimal fingerprint.
+ */
+static uc_value_t *
+uc_crypto_key_fingerprint(uc_vm_t *vm, size_t nargs)
+{
+	uc_key_t *k = uc_fn_thisval("crypto.Key");
+	uc_value_t *alg = uc_fn_arg(0);
+	const EVP_MD *md = EVP_sha256();
+	unsigned char *der = NULL;
+	unsigned char out[EVP_MAX_MD_SIZE];
+	unsigned int outlen = 0;
+	int len;
+
+	if (!k)
+		crypto_raise(vm, "Invalid key object");
+
+	if (ucv_type(alg) == UC_STRING) {
+		md = uc_crypto_digest(ucv_string_get(alg));
+
+		if (!md)
+			crypto_raise(vm, "Unknown digest algorithm '%s'", ucv_string_get(alg));
+	}
+
+	len = i2d_PUBKEY(k->pkey, &der);
+
+	if (len <= 0) {
+		uc_crypto_raise_openssl(vm, "i2d_PUBKEY");
+		return NULL;
+	}
+
+	if (!EVP_Digest(der, (size_t)len, out, &outlen, md, NULL)) {
+		OPENSSL_free(der);
+		uc_crypto_raise_openssl(vm, "EVP_Digest");
+		return NULL;
+	}
+
+	OPENSSL_free(der);
+
+	return uc_crypto_hex_encode(out, outlen);
+}
+
+static const uc_function_list_t key_fns[] = {
+	{ "type",		uc_crypto_key_type },
+	{ "export",		uc_crypto_key_export },
+	{ "publicKey",	uc_crypto_key_public },
+	{ "equals",		uc_crypto_key_equals },
+	{ "details",	uc_crypto_key_details },
+	{ "fingerprint",uc_crypto_key_fingerprint },
+};
+
+/**
+ * Loads a private key from a PEM string or options object.
+ *
+ * The object form accepts `key` (or `pem`), an optional `passphrase`, and an
+ * optional `format` or `type` of `der` for DER-encoded input.
+ *
+ * @function module:crypto#createPrivateKey
+ *
+ * @param {string|object} key
+ * The PEM encoded private key or an options object.
+ *
+ * @returns {module:crypto.Key}
+ * The private key object.
+ */
+static uc_value_t *
+uc_crypto_create_private_key(uc_vm_t *vm, size_t nargs)
+{
+	uc_value_t *arg = uc_fn_arg(0);
+	uc_value_t *pemval = NULL, *passval = NULL;
+	const char *pem, *pass = NULL;
+	size_t len;
+	EVP_PKEY *pkey = NULL;
+	BIO *bio;
+
+	if (ucv_type(arg) == UC_RESOURCE) {
+		uc_key_t *k = ucv_resource_data(arg, "crypto.Key");
+
+		if (!k || !k->is_private)
+			crypto_raise(vm, "Argument is not a private key");
+
+		pkey = EVP_PKEY_dup(k->pkey);
+
+		if (!pkey) {
+			uc_crypto_raise_openssl(vm, "EVP_PKEY_dup");
+			return NULL;
+		}
+
+		return uc_crypto_key_wrap(vm, pkey, true);
+	}
+
+	if (ucv_type(arg) == UC_STRING) {
+		pem = ucv_string_get(arg);
+		len = ucv_string_length(arg);
+	}
+	else if (ucv_type(arg) == UC_OBJECT) {
+		uc_value_t *formatval;
+
+		pemval = uc_crypto_object_pem(arg, &len);
+		passval = uc_crypto_object_passphrase(arg);
+
+		if (!pemval)
+			crypto_type_raise(vm, "Key object requires a 'key' or 'pem' string");
+
+		pem = ucv_string_get(pemval);
+
+		if (passval)
+			pass = ucv_string_get(passval);
+
+		formatval = uc_crypto_get_string(arg, "format");
+
+		if (!formatval)
+			formatval = uc_crypto_get_string(arg, "type");
+
+		if (formatval && !strcasecmp(ucv_string_get(formatval), "der")) {
+			const unsigned char *p = (const unsigned char *)pem;
+			EVP_PKEY *pkey = d2i_AutoPrivateKey(NULL, &p, (long)len);
+
+			if (!pkey) {
+				uc_crypto_raise_openssl(vm, "Unable to parse DER private key");
+				return NULL;
+			}
+
+			return uc_crypto_key_wrap(vm, pkey, true);
+		}
+	}
+	else {
+		crypto_type_raise(vm, "Key must be a PEM string or options object");
+	}
+
+	bio = BIO_new_mem_buf(pem, (int)len);
+
+	if (!bio) {
+		uc_crypto_raise_openssl(vm, "BIO_new_mem_buf");
+		return NULL;
+	}
+
+	pkey = PEM_read_bio_PrivateKey(bio, NULL, uc_crypto_pem_pass_cb,
+	                               (void *)pass);
+	BIO_free(bio);
+
+	if (!pkey) {
+		uc_crypto_raise_openssl(vm, "Unable to parse private key");
+		return NULL;
+	}
+
+	return uc_crypto_key_wrap(vm, pkey, true);
+}
+
+/**
+ * Loads a public key from a PEM string, options object or private key.
+ *
+ * The object form accepts `key` (or `pem`) and an optional `format` or `type`
+ * of `der`. A certificate resource is also accepted.
+ *
+ * @function module:crypto#createPublicKey
+ *
+ * @param {string|object|module:crypto.Key|module:crypto.Certificate} key
+ * The public key source.
+ *
+ * @returns {module:crypto.Key}
+ * The public key object.
+ */
+static uc_value_t *
+uc_crypto_create_public_key(uc_vm_t *vm, size_t nargs)
+{
+	uc_value_t *arg = uc_fn_arg(0);
+	EVP_PKEY *pkey = NULL;
+
+	if (ucv_type(arg) == UC_RESOURCE) {
+		uc_key_t *k = ucv_resource_data(arg, "crypto.Key");
+
+		if (k) {
+			pkey = EVP_PKEY_dup(k->pkey);
+
+			if (!pkey) {
+				uc_crypto_raise_openssl(vm, "EVP_PKEY_dup");
+				return NULL;
+			}
+
+			return uc_crypto_key_wrap(vm, pkey, false);
+		}
+
+		uc_cert_t *cert = ucv_resource_data(arg, "crypto.Certificate");
+
+		if (cert) {
+			pkey = X509_get_pubkey(cert->cert);
+
+			if (!pkey) {
+				uc_crypto_raise_openssl(vm, "X509_get_pubkey");
+				return NULL;
+			}
+
+			return uc_crypto_key_wrap(vm, pkey, false);
+		}
+
+		crypto_type_raise(vm, "Argument is not a key or certificate");
+	}
+
+	bool owned;
+
+	if (!uc_crypto_get_pkey(vm, arg, false, &pkey, &owned))
+		return NULL;
+
+	if (!owned) {
+		pkey = EVP_PKEY_dup(pkey);
+
+		if (!pkey) {
+			uc_crypto_raise_openssl(vm, "EVP_PKEY_dup");
+			return NULL;
+		}
+	}
+
+	return uc_crypto_key_wrap(vm, pkey, false);
+}
+
+static EVP_PKEY *
+uc_crypto_generate_pkey(uc_vm_t *vm, const char *type, uc_value_t *options)
+{
+	const char *name = uc_crypto_key_type_name(type);
+	EVP_PKEY_CTX *ctx;
+	EVP_PKEY *pkey = NULL;
+
+	if (!name)
+		crypto_raise(vm, "Unsupported key type '%s'", type);
+
+	ctx = EVP_PKEY_CTX_new_from_name(NULL, name, NULL);
+
+	if (!ctx) {
+		uc_crypto_raise_openssl(vm, "EVP_PKEY_CTX_new_from_name");
+		return NULL;
+	}
+
+	if (EVP_PKEY_keygen_init(ctx) <= 0) {
+		EVP_PKEY_CTX_free(ctx);
+		uc_crypto_raise_openssl(vm, "EVP_PKEY_keygen_init");
+		return NULL;
+	}
+
+	if (!strcasecmp(name, "RSA")) {
+		int bits = 2048;
+		uc_value_t *b = ucv_object_get(options, "modulusLength", NULL);
+
+		if (ucv_type(b) == UC_INTEGER)
+			bits = (int)ucv_int64_get(b);
+
+		if (EVP_PKEY_CTX_set_rsa_keygen_bits(ctx, bits) <= 0) {
+			EVP_PKEY_CTX_free(ctx);
+			uc_crypto_raise_openssl(vm, "EVP_PKEY_CTX_set_rsa_keygen_bits");
+			return NULL;
+		}
+	}
+	else if (!strcasecmp(name, "EC")) {
+		const char *curve = "prime256v1";
+		uc_value_t *c = ucv_object_get(options, "namedCurve", NULL);
+		int nid;
+
+		if (ucv_type(c) == UC_STRING)
+			curve = ucv_string_get(c);
+
+		nid = OBJ_txt2nid(curve);
+
+		if (nid == NID_undef ||
+		    EVP_PKEY_CTX_set_ec_paramgen_curve_nid(ctx, nid) <= 0 ||
+		    EVP_PKEY_CTX_set_ec_param_enc(ctx, OPENSSL_EC_NAMED_CURVE) <= 0) {
+			EVP_PKEY_CTX_free(ctx);
+			uc_crypto_raise_openssl(vm, "EC key parameter setup");
+			return NULL;
+		}
+	}
+
+	if (EVP_PKEY_keygen(ctx, &pkey) <= 0) {
+		EVP_PKEY_CTX_free(ctx);
+		uc_crypto_raise_openssl(vm, "EVP_PKEY_keygen");
+		return NULL;
+	}
+
+	EVP_PKEY_CTX_free(ctx);
+
+	return pkey;
+}
+
+/**
+ * Generates an asymmetric key pair.
+ *
+ * Supported types are `rsa`, `ec`, `ed25519`, `ed448`, `x25519`, `x448`,
+ * `dsa` and `dh`.  For RSA the options object accepts `modulusLength`
+ * (default `2048`); for EC it accepts `namedCurve` (default `prime256v1`).
+ *
+ * @function module:crypto#generateKeyPair
+ *
+ * @param {string} type
+ * The key type.
+ *
+ * @param {object} [options]
+ * Key generation options.
+ *
+ * @returns {object}
+ * An object with `publicKey` and `privateKey` members.
+ *
+ * @example
+ * let pair = crypto.generateKeyPair('ec', { namedCurve: 'prime256v1' });
+ * printf('%s\n', pair.publicKey.export());
+ */
+static uc_value_t *
+uc_crypto_generate_key_pair(uc_vm_t *vm, size_t nargs)
+{
+	uc_value_t *type = uc_fn_arg(0);
+	uc_value_t *options = uc_fn_arg(1);
+	EVP_PKEY *pkey, *pub;
+	uc_value_t *rv;
+
+	if (ucv_type(type) != UC_STRING)
+		crypto_type_raise(vm, "Key type must be a string");
+
+	pkey = uc_crypto_generate_pkey(vm, ucv_string_get(type), options);
+
+	if (!pkey)
+		return NULL;
+
+	pub = EVP_PKEY_dup(pkey);
+
+	if (!pub) {
+		EVP_PKEY_free(pkey);
+		uc_crypto_raise_openssl(vm, "EVP_PKEY_dup");
+		return NULL;
+	}
+
+	rv = ucv_object_new(vm);
+
+	ucv_object_add(rv, "privateKey", uc_crypto_key_wrap(vm, pkey, true));
+	ucv_object_add(rv, "publicKey", uc_crypto_key_wrap(vm, pub, false));
+
+	return rv;
+}
+
+/**
+ * Generates a single asymmetric key.
+ *
+ * This is a convenience wrapper around `generateKeyPair()` which returns
+ * only the private key.
+ *
+ * @function module:crypto#generateKey
+ *
+ * @param {string} type
+ * The key type.
+ *
+ * @param {object} [options]
+ * Key generation options.
+ *
+ * @returns {module:crypto.Key}
+ * The generated private key.
+ */
+static uc_value_t *
+uc_crypto_generate_key(uc_vm_t *vm, size_t nargs)
+{
+	uc_value_t *type = uc_fn_arg(0);
+	uc_value_t *options = uc_fn_arg(1);
+	EVP_PKEY *pkey;
+
+	if (ucv_type(type) != UC_STRING)
+		crypto_type_raise(vm, "Key type must be a string");
+
+	if (!uc_crypto_key_type_name(ucv_string_get(type)))
+		crypto_raise(vm, "Symmetric key generation is not supported; use random()");
+
+	pkey = uc_crypto_generate_pkey(vm, ucv_string_get(type), options);
+
+	if (!pkey)
+		return NULL;
+
+	return uc_crypto_key_wrap(vm, pkey, true);
+}
+
+/* === SECTION MARKER === */
+
+/* -------------------------------------------------------------------------
+ * Asymmetric signatures (Node.js createSign/createVerify)
+ * ---------------------------------------------------------------------- */
+
+/**
+ * Represents a streaming signer.
+ *
+ * @class module:crypto.Sign
+ * @hideconstructor
+ */
+typedef struct {
+	EVP_MD_CTX *ctx;
+	const EVP_MD *md;
+	uc_stringbuf_t *buf;
+	bool finalized;
+} uc_sign_t;
+
+/**
+ * Represents a streaming verifier.
+ *
+ * @class module:crypto.Verify
+ * @hideconstructor
+ */
+typedef struct {
+	EVP_MD_CTX *ctx;
+	const EVP_MD *md;
+	uc_stringbuf_t *buf;
+	bool finalized;
+} uc_verify_t;
+
+static void
+uc_crypto_sign_destroy(void *ud)
+{
+	uc_sign_t *s = ud;
+
+	if (s) {
+		if (s->buf) {
+			uc_value_t *v = ucv_stringbuf_finish(s->buf);
+			ucv_put(v);
+		}
+
+		EVP_MD_CTX_free(s->ctx);
+		free(s);
+	}
+}
+
+static void
+uc_crypto_verify_destroy(void *ud)
+{
+	uc_verify_t *v = ud;
+
+	if (v) {
+		if (v->buf) {
+			uc_value_t *s = ucv_stringbuf_finish(v->buf);
+			ucv_put(s);
+		}
+
+		EVP_MD_CTX_free(v->ctx);
+		free(v);
+	}
+}
+
+static const EVP_MD *
+uc_crypto_sign_digest(const char *name)
+{
+	if (!strncasecmp(name, "RSA-", 4))
+		name += 4;
+
+	return uc_crypto_digest(name);
+}
+
+/**
+ * Updates the signer with the given data.
+ *
+ * @function module:crypto.Sign#update
+ *
+ * @param {string} data
+ * The data to sign.
+ *
+ * @param {string} [encoding]
+ * The encoding of `data` (`binary` by default).
+ *
+ * @returns {module:crypto.Sign}
+ * The signer object itself.
+ */
+static uc_value_t *
+uc_crypto_sign_update(uc_vm_t *vm, size_t nargs)
+{
+	uc_sign_t *s = uc_fn_thisval("crypto.Sign");
+	const unsigned char *buf;
+	unsigned char *tofree;
+	size_t len;
+
+	if (!s)
+		crypto_raise(vm, "Invalid signer object");
+
+	if (s->finalized)
+		crypto_raise(vm, "Signer has already been finalized");
+
+	if (!uc_crypto_decode(vm, uc_fn_arg(0), uc_fn_arg(1), "binary",
+	                      &buf, &len, &tofree))
+		return NULL;
+
+	ucv_stringbuf_addstr(s->buf, (const char *)buf, len);
+
+	free(tofree);
+
+	return ucv_get(_uc_fn_this_res(vm));
+}
+
+/**
+ * Signs the accumulated data and returns the signature.
+ *
+ * The key argument may be a `Key` resource, a PEM string or an options
+ * object.  The optional encoding controls the signature output (`hex` by
+ * default, `binary` or `base64`).
+ *
+ * @function module:crypto.Sign#sign
+ *
+ * @param {module:crypto.Key|string|object} key
+ * The signing key.
+ *
+ * @param {string} [encoding]
+ * The signature encoding.
+ *
+ * @returns {string}
+ * The signature.
+ */
+static uc_value_t *
+uc_crypto_sign_final(uc_vm_t *vm, size_t nargs)
+{
+	uc_sign_t *s = uc_fn_thisval("crypto.Sign");
+	EVP_PKEY *pkey;
+	bool owned;
+	unsigned char *sig = NULL;
+	size_t siglen = 0;
+	uc_value_t *rv = NULL;
+	uc_value_t *msg = NULL;
+
+	if (!s)
+		crypto_raise(vm, "Invalid signer object");
+
+	if (s->finalized)
+		crypto_raise(vm, "Signer has already been finalized");
+
+	if (!uc_crypto_get_pkey(vm, uc_fn_arg(0), true, &pkey, &owned))
+		return NULL;
+
+	if (!EVP_DigestSignInit(s->ctx, NULL, s->md, NULL, pkey)) {
+		if (owned)
+			EVP_PKEY_free(pkey);
+
+		uc_crypto_raise_openssl(vm, "EVP_DigestSignInit");
+		return NULL;
+	}
+
+	if (s->md) {
+		msg = ucv_stringbuf_finish(s->buf);
+		s->buf = NULL;
+
+		if (!EVP_DigestSignUpdate(s->ctx, (const unsigned char *)ucv_string_get(msg),
+		                          ucv_string_length(msg))) {
+			ucv_put(msg);
+			if (owned)
+				EVP_PKEY_free(pkey);
+
+			uc_crypto_raise_openssl(vm, "EVP_DigestSignUpdate");
+			return NULL;
+		}
+
+		if (!EVP_DigestSignFinal(s->ctx, NULL, &siglen)) {
+			ucv_put(msg);
+			if (owned)
+				EVP_PKEY_free(pkey);
+
+			uc_crypto_raise_openssl(vm, "EVP_DigestSignFinal");
+			return NULL;
+		}
+
+		sig = xalloc(siglen + 1);
+
+		if (!EVP_DigestSignFinal(s->ctx, sig, &siglen)) {
+			free(sig);
+			ucv_put(msg);
+			if (owned)
+				EVP_PKEY_free(pkey);
+
+			uc_crypto_raise_openssl(vm, "EVP_DigestSignFinal");
+			return NULL;
+		}
+
+		ucv_put(msg);
+	}
+	else {
+		msg = ucv_stringbuf_finish(s->buf);
+		s->buf = NULL;
+
+		if (!EVP_DigestSign(s->ctx, NULL, &siglen,
+		                    (const unsigned char *)ucv_string_get(msg),
+		                    ucv_string_length(msg))) {
+			ucv_put(msg);
+			if (owned)
+				EVP_PKEY_free(pkey);
+
+			uc_crypto_raise_openssl(vm, "EVP_DigestSign");
+			return NULL;
+		}
+
+		sig = xalloc(siglen + 1);
+
+		if (!EVP_DigestSign(s->ctx, sig, &siglen,
+		                    (const unsigned char *)ucv_string_get(msg),
+		                    ucv_string_length(msg))) {
+			free(sig);
+			ucv_put(msg);
+			if (owned)
+				EVP_PKEY_free(pkey);
+
+			uc_crypto_raise_openssl(vm, "EVP_DigestSign");
+			return NULL;
+		}
+
+		ucv_put(msg);
+	}
+
+	if (owned)
+		EVP_PKEY_free(pkey);
+
+	s->finalized = true;
+
+	rv = uc_crypto_encode(vm, sig, siglen, uc_fn_arg(1), "hex");
+
+	free(sig);
+
+	return rv;
+}
+
+static const uc_function_list_t sign_fns[] = {
+	{ "update",	uc_crypto_sign_update },
+	{ "sign",	uc_crypto_sign_final },
+};
+
+/**
+ * Updates the verifier with the given data.
+ *
+ * @function module:crypto.Verify#update
+ *
+ * @param {string} data
+ * The data to verify.
+ *
+ * @param {string} [encoding]
+ * The encoding of `data` (`binary` by default).
+ *
+ * @returns {module:crypto.Verify}
+ * The verifier object itself.
+ */
+static uc_value_t *
+uc_crypto_verify_update(uc_vm_t *vm, size_t nargs)
+{
+	uc_verify_t *v = uc_fn_thisval("crypto.Verify");
+	const unsigned char *buf;
+	unsigned char *tofree;
+	size_t len;
+
+	if (!v)
+		crypto_raise(vm, "Invalid verifier object");
+
+	if (v->finalized)
+		crypto_raise(vm, "Verifier has already been finalized");
+
+	if (!uc_crypto_decode(vm, uc_fn_arg(0), uc_fn_arg(1), "binary",
+	                      &buf, &len, &tofree))
+		return NULL;
+
+	ucv_stringbuf_addstr(v->buf, (const char *)buf, len);
+
+	free(tofree);
+
+	return ucv_get(_uc_fn_this_res(vm));
+}
+
+/**
+ * Verifies a signature over the accumulated data.
+ *
+ * @function module:crypto.Verify#verify
+ *
+ * @param {module:crypto.Key|string|object} key
+ * The verification key.
+ *
+ * @param {string} signature
+ * The signature to verify.
+ *
+ * @param {string} [encoding]
+ * The encoding of `signature` (`hex` by default, `binary` or `base64`).
+ *
+ * @returns {boolean}
+ * Whether the signature is valid.
+ */
+static uc_value_t *
+uc_crypto_verify_final(uc_vm_t *vm, size_t nargs)
+{
+	uc_verify_t *v = uc_fn_thisval("crypto.Verify");
+	EVP_PKEY *pkey;
+	bool owned;
+	const unsigned char *sig;
+	unsigned char *tofree;
+	size_t siglen;
+	uc_value_t *msg = NULL;
+	int rc;
+
+	if (!v)
+		crypto_raise(vm, "Invalid verifier object");
+
+	if (v->finalized)
+		crypto_raise(vm, "Verifier has already been finalized");
+
+	if (!uc_crypto_get_pkey(vm, uc_fn_arg(0), false, &pkey, &owned))
+		return NULL;
+
+	if (!uc_crypto_decode(vm, uc_fn_arg(1), uc_fn_arg(2), "hex",
+	                      &sig, &siglen, &tofree)) {
+		if (owned)
+			EVP_PKEY_free(pkey);
+
+		return NULL;
+	}
+
+	if (!EVP_DigestVerifyInit(v->ctx, NULL, v->md, NULL, pkey)) {
+		free(tofree);
+		if (owned)
+			EVP_PKEY_free(pkey);
+
+		uc_crypto_raise_openssl(vm, "EVP_DigestVerifyInit");
+		return NULL;
+	}
+
+	if (v->md) {
+		msg = ucv_stringbuf_finish(v->buf);
+		v->buf = NULL;
+
+		if (!EVP_DigestVerifyUpdate(v->ctx, (const unsigned char *)ucv_string_get(msg),
+		                            ucv_string_length(msg))) {
+			ucv_put(msg);
+			free(tofree);
+			if (owned)
+				EVP_PKEY_free(pkey);
+
+			uc_crypto_raise_openssl(vm, "EVP_DigestVerifyUpdate");
+			return NULL;
+		}
+
+		rc = EVP_DigestVerifyFinal(v->ctx, sig, siglen);
+		ucv_put(msg);
+	}
+	else {
+		msg = ucv_stringbuf_finish(v->buf);
+		v->buf = NULL;
+
+		rc = EVP_DigestVerify(v->ctx, sig, siglen,
+		                      (const unsigned char *)ucv_string_get(msg),
+		                      ucv_string_length(msg));
+
+		ucv_put(msg);
+	}
+
+	free(tofree);
+	if (owned)
+		EVP_PKEY_free(pkey);
+
+	if (rc < 0) {
+		uc_crypto_raise_openssl(vm, "Signature verification");
+		return NULL;
+	}
+
+	v->finalized = true;
+
+	return ucv_boolean_new(rc == 1);
+}
+
+static const uc_function_list_t verify_fns[] = {
+	{ "update",	uc_crypto_verify_update },
+	{ "verify",	uc_crypto_verify_final },
+};
+
+static uc_value_t *
+uc_crypto_sign_new(uc_vm_t *vm, size_t nargs, bool verify)
+{
+	uc_value_t *alg = uc_fn_arg(0);
+	const EVP_MD *md = NULL;
+	EVP_MD_CTX *ctx;
+
+	if (ucv_type(alg) == UC_STRING) {
+		const char *name = ucv_string_get(alg);
+
+		if (strcasecmp(name, "null") && strcasecmp(name, "none")) {
+			md = uc_crypto_sign_digest(name);
+
+			if (!md)
+				crypto_raise(vm, "Unknown digest algorithm '%s'", name);
+		}
+	}
+	else if (alg != NULL && ucv_type(alg) != UC_NULL) {
+		crypto_type_raise(vm, "Signature algorithm must be a string or null");
+	}
+
+	ctx = EVP_MD_CTX_new();
+
+	if (!ctx) {
+		uc_crypto_raise_openssl(vm, "EVP_MD_CTX_new");
+		return NULL;
+	}
+
+	if (verify) {
+		uc_verify_t *v = xalloc(sizeof(*v));
+
+		v->ctx = ctx;
+		v->md = md;
+		v->finalized = false;
+		v->buf = ucv_stringbuf_new();
+
+		return ucv_resource_new(verify_type, v);
+	}
+
+	uc_sign_t *s = xalloc(sizeof(*s));
+
+	s->ctx = ctx;
+	s->md = md;
+	s->finalized = false;
+	s->buf = ucv_stringbuf_new();
+
+	return ucv_resource_new(sign_type, s);
+}
+
+/**
+ * Creates a streaming signer.
+ *
+ * The algorithm is an OpenSSL digest name (`sha256`, `sha512`, …).  Pass
+ * `null` or `none` for one-shot algorithms such as Ed25519.
+ *
+ * @function module:crypto#createSign
+ *
+ * @param {?string} algorithm
+ * The signature digest algorithm.
+ *
+ * @returns {module:crypto.Sign}
+ * A new signer object.
+ *
+ * @example
+ * let s = crypto.createSign('sha256');
+ * s.update('message');
+ * let sig = s.sign(privateKey, 'hex');
+ */
+static uc_value_t *
+uc_crypto_create_sign(uc_vm_t *vm, size_t nargs)
+{
+	return uc_crypto_sign_new(vm, nargs, false);
+}
+
+/**
+ * Creates a streaming verifier.
+ *
+ * @function module:crypto#createVerify
+ *
+ * @param {?string} algorithm
+ * The signature digest algorithm.
+ *
+ * @returns {module:crypto.Verify}
+ * A new verifier object.
+ */
+static uc_value_t *
+uc_crypto_create_verify(uc_vm_t *vm, size_t nargs)
+{
+	return uc_crypto_sign_new(vm, nargs, true);
+}
+
+/* === SECTION MARKER === */
+
+/* -------------------------------------------------------------------------
+ * X.509 certificates (Node.js X509Certificate)
+ * ---------------------------------------------------------------------- */
+
+static void
+uc_crypto_cert_destroy(void *ud)
+{
+	uc_cert_t *c = ud;
+
+	if (c) {
+		X509_free(c->cert);
+		free(c);
+	}
+}
+
+static char *
+uc_crypto_x509_name_string(X509_NAME *name)
+{
+	BIO *bio = BIO_new(BIO_s_mem());
+	char *data, *out;
+	long len;
+
+	if (!bio)
+		return NULL;
+
+	X509_NAME_print_ex(bio, name, 0, XN_FLAG_RFC2253);
+
+	len = BIO_get_mem_data(bio, &data);
+	out = xalloc((size_t)len + 1);
+	memcpy(out, data, (size_t)len);
+	out[len] = '\0';
+
+	BIO_free(bio);
+
+	return out;
+}
+
+static char *
+uc_crypto_asn1_time_string(const ASN1_TIME *time)
+{
+	BIO *bio = BIO_new(BIO_s_mem());
+	char *data, *out;
+	long len;
+
+	if (!bio)
+		return NULL;
+
+	ASN1_TIME_print(bio, time);
+
+	len = BIO_get_mem_data(bio, &data);
+	out = xalloc((size_t)len + 1);
+	memcpy(out, data, (size_t)len);
+	out[len] = '\0';
+
+	BIO_free(bio);
+
+	return out;
+}
+
+static char *
+uc_crypto_asn1_integer_string(const ASN1_INTEGER *integer)
+{
+	BIO *bio = BIO_new(BIO_s_mem());
+	char *data, *out;
+	long len;
+
+	if (!bio)
+		return NULL;
+
+	i2a_ASN1_INTEGER(bio, integer);
+
+	len = BIO_get_mem_data(bio, &data);
+	out = xalloc((size_t)len + 1);
+	memcpy(out, data, (size_t)len);
+	out[len] = '\0';
+
+	BIO_free(bio);
+
+	return out;
+}
+
+static uc_value_t *
+uc_crypto_cert_name(uc_vm_t *vm, size_t nargs, bool issuer)
+{
+	uc_cert_t *c = uc_fn_thisval("crypto.Certificate");
+	char *str;
+	uc_value_t *rv;
+
+	if (!c)
+		crypto_raise(vm, "Invalid certificate object");
+
+	str = uc_crypto_x509_name_string(issuer
+		? X509_get_issuer_name(c->cert)
+		: X509_get_subject_name(c->cert));
+
+	if (!str) {
+		uc_crypto_raise_openssl(vm, "X509_NAME_print_ex");
+		return NULL;
+	}
+
+	rv = ucv_string_new(str);
+	free(str);
+
+	return rv;
+}
+
+/**
+ * Returns the certificate subject in RFC 2253 form.
+ *
+ * @function module:crypto.Certificate#subject
+ *
+ * @returns {string}
+ * The subject distinguished name.
+ */
+static uc_value_t *
+uc_crypto_cert_subject(uc_vm_t *vm, size_t nargs)
+{
+	return uc_crypto_cert_name(vm, nargs, false);
+}
+
+/**
+ * Returns the certificate issuer in RFC 2253 form.
+ *
+ * @function module:crypto.Certificate#issuer
+ *
+ * @returns {string}
+ * The issuer distinguished name.
+ */
+static uc_value_t *
+uc_crypto_cert_issuer(uc_vm_t *vm, size_t nargs)
+{
+	return uc_crypto_cert_name(vm, nargs, true);
+}
+
+/**
+ * Returns the certificate serial number as a hexadecimal string.
+ *
+ * @function module:crypto.Certificate#serialNumber
+ *
+ * @returns {string}
+ * The serial number.
+ */
+static uc_value_t *
+uc_crypto_cert_serial(uc_vm_t *vm, size_t nargs)
+{
+	uc_cert_t *c = uc_fn_thisval("crypto.Certificate");
+	char *str;
+	uc_value_t *rv;
+
+	if (!c)
+		crypto_raise(vm, "Invalid certificate object");
+
+	str = uc_crypto_asn1_integer_string(X509_get_serialNumber(c->cert));
+
+	if (!str) {
+		uc_crypto_raise_openssl(vm, "i2a_ASN1_INTEGER");
+		return NULL;
+	}
+
+	rv = ucv_string_new(str);
+	free(str);
+
+	return rv;
+}
+
+static uc_value_t *
+uc_crypto_cert_validity(uc_vm_t *vm, size_t nargs, bool not_before)
+{
+	uc_cert_t *c = uc_fn_thisval("crypto.Certificate");
+	char *str;
+	uc_value_t *rv;
+
+	if (!c)
+		crypto_raise(vm, "Invalid certificate object");
+
+	str = uc_crypto_asn1_time_string(not_before
+		? X509_get0_notBefore(c->cert)
+		: X509_get0_notAfter(c->cert));
+
+	if (!str) {
+		uc_crypto_raise_openssl(vm, "ASN1_TIME_print");
+		return NULL;
+	}
+
+	rv = ucv_string_new(str);
+	free(str);
+
+	return rv;
+}
+
+/**
+ * Returns the certificate's `notBefore` timestamp.
+ *
+ * @function module:crypto.Certificate#validFrom
+ *
+ * @returns {string}
+ * The validity start time.
+ */
+static uc_value_t *
+uc_crypto_cert_valid_from(uc_vm_t *vm, size_t nargs)
+{
+	return uc_crypto_cert_validity(vm, nargs, true);
+}
+
+/**
+ * Returns the certificate's `notAfter` timestamp.
+ *
+ * @function module:crypto.Certificate#validTo
+ *
+ * @returns {string}
+ * The validity end time.
+ */
+static uc_value_t *
+uc_crypto_cert_valid_to(uc_vm_t *vm, size_t nargs)
+{
+	return uc_crypto_cert_validity(vm, nargs, false);
+}
+
+/**
+ * Returns a certificate fingerprint.
+ *
+ * @function module:crypto.Certificate#fingerprint
+ *
+ * @param {string} [digest]
+ * The digest algorithm, `sha256` by default.
+ *
+ * @returns {string}
+ * The hexadecimal fingerprint.
+ */
+static uc_value_t *
+uc_crypto_cert_fingerprint(uc_vm_t *vm, size_t nargs)
+{
+	uc_cert_t *c = uc_fn_thisval("crypto.Certificate");
+	uc_value_t *alg = uc_fn_arg(0);
+	const EVP_MD *md = EVP_sha256();
+	unsigned char out[EVP_MAX_MD_SIZE];
+	unsigned int outlen = 0;
+
+	if (!c)
+		crypto_raise(vm, "Invalid certificate object");
+
+	if (ucv_type(alg) == UC_STRING) {
+		md = uc_crypto_digest(ucv_string_get(alg));
+
+		if (!md)
+			crypto_raise(vm, "Unknown digest algorithm '%s'", ucv_string_get(alg));
+	}
+
+	if (!X509_digest(c->cert, md, out, &outlen)) {
+		uc_crypto_raise_openssl(vm, "X509_digest");
+		return NULL;
+	}
+
+	return uc_crypto_hex_encode(out, outlen);
+}
+
+/**
+ * Returns the certificate's public key.
+ *
+ * @function module:crypto.Certificate#publicKey
+ *
+ * @returns {module:crypto.Key}
+ * The public key object.
+ */
+static uc_value_t *
+uc_crypto_cert_public_key(uc_vm_t *vm, size_t nargs)
+{
+	uc_cert_t *c = uc_fn_thisval("crypto.Certificate");
+	EVP_PKEY *pkey;
+
+	if (!c)
+		crypto_raise(vm, "Invalid certificate object");
+
+	pkey = X509_get_pubkey(c->cert);
+
+	if (!pkey) {
+		uc_crypto_raise_openssl(vm, "X509_get_pubkey");
+		return NULL;
+	}
+
+	return uc_crypto_key_wrap(vm, pkey, false);
+}
+
+/**
+ * Verifies the certificate signature with the given public key.
+ *
+ * @function module:crypto.Certificate#verify
+ *
+ * @param {module:crypto.Key|string|object} key
+ * The issuer's public key.
+ *
+ * @returns {boolean}
+ * Whether the certificate signature is valid.
+ */
+static uc_value_t *
+uc_crypto_cert_verify(uc_vm_t *vm, size_t nargs)
+{
+	uc_cert_t *c = uc_fn_thisval("crypto.Certificate");
+	EVP_PKEY *pkey;
+	bool owned;
+	int rc;
+
+	if (!c)
+		crypto_raise(vm, "Invalid certificate object");
+
+	if (!uc_crypto_get_pkey(vm, uc_fn_arg(0), false, &pkey, &owned))
+		return NULL;
+
+	rc = X509_verify(c->cert, pkey);
+
+	if (owned)
+		EVP_PKEY_free(pkey);
+
+	if (rc < 0) {
+		uc_crypto_raise_openssl(vm, "X509_verify");
+		return NULL;
+	}
+
+	return ucv_boolean_new(rc == 1);
+}
+
+static uc_value_t *
+uc_crypto_cert_check(uc_vm_t *vm, size_t nargs, int mode)
+{
+	uc_cert_t *c = uc_fn_thisval("crypto.Certificate");
+	uc_value_t *arg = uc_fn_arg(0);
+	const char *name;
+	int rc;
+
+	if (!c)
+		crypto_raise(vm, "Invalid certificate object");
+
+	if (ucv_type(arg) != UC_STRING)
+		crypto_type_raise(vm, "Name must be a string");
+
+	name = ucv_string_get(arg);
+
+	switch (mode) {
+	case 0:
+		rc = X509_check_host(c->cert, name, strlen(name), 0, NULL);
+		break;
+
+	case 1:
+		rc = X509_check_ip_asc(c->cert, name, 0);
+		break;
+
+	default:
+		rc = X509_check_email(c->cert, name, strlen(name), 0);
+		break;
+	}
+
+	if (rc < 0) {
+		uc_crypto_raise_openssl(vm, "X509_check");
+		return NULL;
+	}
+
+	return ucv_boolean_new(rc == 1);
+}
+
+/**
+ * Checks whether the certificate matches a DNS host name.
+ *
+ * @function module:crypto.Certificate#checkHost
+ *
+ * @param {string} name
+ * The host name.
+ *
+ * @returns {boolean}
+ * Whether the name matches.
+ */
+static uc_value_t *
+uc_crypto_cert_check_host(uc_vm_t *vm, size_t nargs)
+{
+	return uc_crypto_cert_check(vm, nargs, 0);
+}
+
+/**
+ * Checks whether the certificate matches an IP address.
+ *
+ * @function module:crypto.Certificate#checkIP
+ *
+ * @param {string} address
+ * The IP address.
+ *
+ * @returns {boolean}
+ * Whether the address matches.
+ */
+static uc_value_t *
+uc_crypto_cert_check_ip(uc_vm_t *vm, size_t nargs)
+{
+	return uc_crypto_cert_check(vm, nargs, 1);
+}
+
+/**
+ * Checks whether the certificate matches an email address.
+ *
+ * @function module:crypto.Certificate#checkEmail
+ *
+ * @param {string} email
+ * The email address.
+ *
+ * @returns {boolean}
+ * Whether the address matches.
+ */
+static uc_value_t *
+uc_crypto_cert_check_email(uc_vm_t *vm, size_t nargs)
+{
+	return uc_crypto_cert_check(vm, nargs, 2);
+}
+
+/**
+ * Returns the certificate as PEM.
+ *
+ * @function module:crypto.Certificate#toPEM
+ *
+ * @returns {string}
+ * The PEM encoded certificate.
+ */
+static uc_value_t *
+uc_crypto_cert_to_pem(uc_vm_t *vm, size_t nargs)
+{
+	uc_cert_t *c = uc_fn_thisval("crypto.Certificate");
+	BIO *bio;
+	char *data;
+	long len;
+	uc_value_t *rv = NULL;
+
+	if (!c)
+		crypto_raise(vm, "Invalid certificate object");
+
+	bio = BIO_new(BIO_s_mem());
+
+	if (!bio) {
+		uc_crypto_raise_openssl(vm, "BIO_new");
+		return NULL;
+	}
+
+	if (!PEM_write_bio_X509(bio, c->cert)) {
+		BIO_free(bio);
+		uc_crypto_raise_openssl(vm, "PEM_write_bio_X509");
+		return NULL;
+	}
+
+	len = BIO_get_mem_data(bio, &data);
+
+	if (len > 0)
+		rv = ucv_string_new_length(data, (size_t)len);
+
+	BIO_free(bio);
+
+	return rv;
+}
+
+static const uc_function_list_t cert_fns[] = {
+	{ "subject",		uc_crypto_cert_subject },
+	{ "issuer",			uc_crypto_cert_issuer },
+	{ "serialNumber",	uc_crypto_cert_serial },
+	{ "validFrom",		uc_crypto_cert_valid_from },
+	{ "validTo",		uc_crypto_cert_valid_to },
+	{ "fingerprint",	uc_crypto_cert_fingerprint },
+	{ "publicKey",		uc_crypto_cert_public_key },
+	{ "verify",			uc_crypto_cert_verify },
+	{ "checkHost",		uc_crypto_cert_check_host },
+	{ "checkIP",		uc_crypto_cert_check_ip },
+	{ "checkEmail",		uc_crypto_cert_check_email },
+	{ "toPEM",			uc_crypto_cert_to_pem },
+};
+
+/**
+ * Parses an X.509 certificate from PEM.
+ *
+ * @function module:crypto#parseCertificate
+ *
+ * @param {string|object} pem
+ * The PEM encoded certificate or an options object with a `pem` member.
+ *
+ * @returns {module:crypto.Certificate}
+ * The parsed certificate.
+ *
+ * @example
+ * let cert = crypto.parseCertificate(pem);
+ * printf('subject: %s\n', cert.subject());
+ * printf('expires: %s\n', cert.validTo());
+ */
+static uc_value_t *
+uc_crypto_parse_certificate(uc_vm_t *vm, size_t nargs)
+{
+	uc_value_t *arg = uc_fn_arg(0);
+	uc_value_t *pemval = NULL;
+	const char *pem;
+	size_t len;
+	BIO *bio;
+	X509 *cert;
+	uc_cert_t *c;
+
+	if (ucv_type(arg) == UC_STRING) {
+		pem = ucv_string_get(arg);
+		len = ucv_string_length(arg);
+	}
+	else if (ucv_type(arg) == UC_OBJECT) {
+		pemval = uc_crypto_object_pem(arg, &len);
+
+		if (!pemval)
+			crypto_type_raise(vm, "Certificate object requires a 'pem' string");
+
+		pem = ucv_string_get(pemval);
+	}
+	else {
+		crypto_type_raise(vm, "Certificate must be a PEM string");
+	}
+
+	bio = BIO_new_mem_buf(pem, (int)len);
+
+	if (!bio) {
+		uc_crypto_raise_openssl(vm, "BIO_new_mem_buf");
+		return NULL;
+	}
+
+	cert = PEM_read_bio_X509(bio, NULL, NULL, NULL);
+	BIO_free(bio);
+
+	if (!cert) {
+		uc_crypto_raise_openssl(vm, "Unable to parse certificate");
+		return NULL;
+	}
+
+	c = xalloc(sizeof(*c));
+	c->cert = cert;
+
+	return ucv_resource_new(cert_type, c);
+}
+
+/* === SECTION MARKER === */
+
+/* -------------------------------------------------------------------------
+ * TLS (Node.js tls.createSecureContext / tls.connect, Python ssl)
+ * ---------------------------------------------------------------------- */
+
+/**
+ * Represents a TLS context.
+ *
+ * @class module:crypto.TLSContext
+ * @hideconstructor
+ */
+typedef struct {
+	SSL_CTX *ctx;
+	bool reject_unauthorized;
+	bool request_cert;
+} uc_tlsctx_t;
+
+/**
+ * Represents a TLS socket.
+ *
+ * @class module:crypto.TLSSocket
+ * @hideconstructor
+ */
+typedef struct {
+	SSL *ssl;
+	int fd;
+	bool own_fd;
+	bool connected;
+	bool closed;
+	uc_value_t *sockref;
+} uc_tlssock_t;
+
+static void
+uc_crypto_tlsctx_destroy(void *ud)
+{
+	uc_tlsctx_t *c = ud;
+
+	if (c) {
+		SSL_CTX_free(c->ctx);
+		free(c);
+	}
+}
+
+static void
+uc_crypto_tlssock_destroy(void *ud)
+{
+	uc_tlssock_t *s = ud;
+
+	if (s) {
+		if (s->ssl)
+			SSL_free(s->ssl);
+
+		if (s->own_fd && s->fd >= 0)
+			close(s->fd);
+
+		ucv_put(s->sockref);
+		free(s);
+	}
+}
+
+static int
+uc_crypto_tls_version(const char *version)
+{
+	if (!strcasecmp(version, "TLSv1") || !strcasecmp(version, "TLSv1.0"))
+		return TLS1_VERSION;
+
+	if (!strcasecmp(version, "TLSv1.1"))
+		return TLS1_1_VERSION;
+
+	if (!strcasecmp(version, "TLSv1.2"))
+		return TLS1_2_VERSION;
+
+	if (!strcasecmp(version, "TLSv1.3"))
+		return TLS1_3_VERSION;
+
+	return 0;
+}
+
+static bool
+uc_crypto_is_pem(const char *str)
+{
+	return str && !strncmp(str, "-----BEGIN", 10);
+}
+
+static bool
+uc_crypto_is_ip_address(const char *str)
+{
+	unsigned char buf[16];
+
+	return inet_pton(AF_INET, str, buf) == 1 ||
+	       inet_pton(AF_INET6, str, buf) == 1;
+}
+
+static bool
+uc_crypto_tls_add_ca(uc_vm_t *vm, SSL_CTX *ctx, uc_value_t *ca)
+{
+	if (ucv_type(ca) == UC_ARRAY) {
+		for (size_t i = 0; i < ucv_array_length(ca); i++)
+			if (!uc_crypto_tls_add_ca(vm, ctx, ucv_array_get(ca, i)))
+				return false;
+
+		return true;
+	}
+
+	if (ucv_type(ca) != UC_STRING) {
+		uc_vm_raise_exception(vm, EXCEPTION_TYPE,
+		                      "CA must be a PEM string, path or array");
+		return false;
+	}
+
+	const char *str = ucv_string_get(ca);
+
+	if (uc_crypto_is_pem(str)) {
+		BIO *bio = BIO_new_mem_buf(str, (int)ucv_string_length(ca));
+		X509_STORE *store = SSL_CTX_get_cert_store(ctx);
+		X509 *cert;
+
+		if (!bio) {
+			uc_crypto_raise_openssl(vm, "BIO_new_mem_buf");
+			return false;
+		}
+
+		while ((cert = PEM_read_bio_X509(bio, NULL, NULL, NULL)) != NULL) {
+			if (!X509_STORE_add_cert(store, cert))
+				ERR_clear_error(); /* duplicate certificates are fine */
+
+			X509_free(cert);
+		}
+
+		ERR_clear_error();
+		BIO_free(bio);
+
+		return true;
+	}
+
+	if (!SSL_CTX_load_verify_locations(ctx, str, NULL)) {
+		uc_crypto_raise_openssl(vm, "SSL_CTX_load_verify_locations");
+		return false;
+	}
+
+	return true;
+}
+
+static bool
+uc_crypto_tls_load_cert(uc_vm_t *vm, SSL_CTX *ctx, uc_value_t *certval)
+{
+	if (ucv_type(certval) != UC_STRING) {
+		uc_vm_raise_exception(vm, EXCEPTION_TYPE,
+		                      "Certificate must be a PEM string or path");
+		return false;
+	}
+
+	const char *str = ucv_string_get(certval);
+
+	if (!uc_crypto_is_pem(str)) {
+		if (!SSL_CTX_use_certificate_chain_file(ctx, str)) {
+			uc_crypto_raise_openssl(vm, "SSL_CTX_use_certificate_chain_file");
+			return false;
+		}
+
+		return true;
+	}
+
+	BIO *bio = BIO_new_mem_buf(str, (int)ucv_string_length(certval));
+	X509 *cert;
+	bool first = true;
+
+	if (!bio) {
+		uc_crypto_raise_openssl(vm, "BIO_new_mem_buf");
+		return false;
+	}
+
+	while ((cert = PEM_read_bio_X509(bio, NULL, NULL, NULL)) != NULL) {
+		if (first) {
+			if (!SSL_CTX_use_certificate(ctx, cert)) {
+				X509_free(cert);
+				BIO_free(bio);
+				uc_crypto_raise_openssl(vm, "SSL_CTX_use_certificate");
+				return false;
+			}
+
+			X509_free(cert);
+			first = false;
+		}
+		else if (!SSL_CTX_add_extra_chain_cert(ctx, cert)) {
+			X509_free(cert);
+			BIO_free(bio);
+			uc_crypto_raise_openssl(vm, "SSL_CTX_add_extra_chain_cert");
+			return false;
+		}
+	}
+
+	ERR_clear_error();
+	BIO_free(bio);
+
+	if (first) {
+		uc_vm_raise_exception(vm, EXCEPTION_RUNTIME, "No certificate found in PEM data");
+		return false;
+	}
+
+	return true;
+}
+
+static bool
+uc_crypto_tls_load_key(uc_vm_t *vm, SSL_CTX *ctx, uc_value_t *keyval,
+                       const char *passphrase)
+{
+	if (ucv_type(keyval) != UC_STRING) {
+		uc_vm_raise_exception(vm, EXCEPTION_TYPE,
+		                      "Private key must be a PEM string or path");
+		return false;
+	}
+
+	const char *str = ucv_string_get(keyval);
+
+	if (!uc_crypto_is_pem(str)) {
+		if (!SSL_CTX_use_PrivateKey_file(ctx, str, SSL_FILETYPE_PEM)) {
+			uc_crypto_raise_openssl(vm, "SSL_CTX_use_PrivateKey_file");
+			return false;
+		}
+
+		return true;
+	}
+
+	BIO *bio = BIO_new_mem_buf(str, (int)ucv_string_length(keyval));
+	EVP_PKEY *pkey;
+
+	if (!bio) {
+		uc_crypto_raise_openssl(vm, "BIO_new_mem_buf");
+		return false;
+	}
+
+	pkey = PEM_read_bio_PrivateKey(bio, NULL, uc_crypto_pem_pass_cb,
+	                               (void *)passphrase);
+	BIO_free(bio);
+
+	if (!pkey) {
+		uc_crypto_raise_openssl(vm, "Unable to parse private key");
+		return false;
+	}
+
+	if (!SSL_CTX_use_PrivateKey(ctx, pkey)) {
+		EVP_PKEY_free(pkey);
+		uc_crypto_raise_openssl(vm, "SSL_CTX_use_PrivateKey");
+		return false;
+	}
+
+	EVP_PKEY_free(pkey);
+
+	return true;
+}
+
+/**
+ * Creates a TLS context.
+ *
+ * The options object accepts:
+ *
+ *   - `ca`: a CA bundle PEM string, path or array thereof
+ *   - `cert` / `key`: PEM strings or file paths
+ *   - `passphrase`: passphrase for an encrypted private key
+ *   - `rejectUnauthorized`: verify the peer (default `true`)
+ *   - `requestCert`: request a client certificate in server mode
+ *   - `minVersion` / `maxVersion`: `TLSv1`, `TLSv1.1`, `TLSv1.2`, `TLSv1.3`
+ *   - `ciphers` / `ciphersuites`: OpenSSL cipher selection strings
+ *
+ * @function module:crypto#createSecureContext
+ *
+ * @param {object} [options]
+ * TLS context options.
+ *
+ * @returns {module:crypto.TLSContext}
+ * A new TLS context.
+ *
+ * @example
+ * let ctx = crypto.createSecureContext({ ca: caPem });
+ * let sock = ctx.connect({ host: 'example.com', port: 443 });
+ * sock.write('GET / HTTP/1.0\r\n\r\n');
+ * printf('%s', sock.read());
+ * sock.close();
+ */
+static uc_value_t *
+uc_crypto_create_secure_context(uc_vm_t *vm, size_t nargs)
+{
+	uc_value_t *options = uc_fn_arg(0);
+	uc_tlsctx_t *c;
+	SSL_CTX *ctx;
+	uc_value_t *ca, *cert, *key, *v;
+
+	ctx = SSL_CTX_new(TLS_method());
+
+	if (!ctx) {
+		uc_crypto_raise_openssl(vm, "SSL_CTX_new");
+		return NULL;
+	}
+
+	SSL_CTX_set_options(ctx, SSL_OP_NO_COMPRESSION);
+	SSL_CTX_set_verify(ctx, SSL_VERIFY_NONE, NULL);
+
+	c = xalloc(sizeof(*c));
+	c->ctx = ctx;
+	c->reject_unauthorized = true;
+	c->request_cert = false;
+
+	if (ucv_type(options) == UC_OBJECT) {
+		c->reject_unauthorized = uc_crypto_get_bool(options,
+			"rejectUnauthorized", true);
+		c->request_cert = uc_crypto_get_bool(options, "requestCert", false);
+
+		ca = ucv_object_get(options, "ca", NULL);
+
+		if (ca && ucv_type(ca) != UC_NULL) {
+			if (!uc_crypto_tls_add_ca(vm, ctx, ca)) {
+				uc_crypto_tlsctx_destroy(c);
+				return NULL;
+			}
+		}
+		else if (c->reject_unauthorized) {
+			SSL_CTX_set_default_verify_paths(ctx);
+		}
+
+		cert = ucv_object_get(options, "cert", NULL);
+		key = ucv_object_get(options, "key", NULL);
+
+		if (cert && ucv_type(cert) != UC_NULL &&
+		    !uc_crypto_tls_load_cert(vm, ctx, cert)) {
+			uc_crypto_tlsctx_destroy(c);
+			return NULL;
+		}
+
+		if (key && ucv_type(key) != UC_NULL) {
+			uc_value_t *passval = uc_crypto_get_string(options, "passphrase");
+			const char *pass = passval ? ucv_string_get(passval) : NULL;
+
+			if (!uc_crypto_tls_load_key(vm, ctx, key, pass)) {
+				uc_crypto_tlsctx_destroy(c);
+				return NULL;
+			}
+		}
+
+		if (cert && key && !SSL_CTX_check_private_key(ctx)) {
+			uc_crypto_raise_openssl(vm, "SSL_CTX_check_private_key");
+			uc_crypto_tlsctx_destroy(c);
+			return NULL;
+		}
+
+		v = ucv_object_get(options, "minVersion", NULL);
+
+		if (ucv_type(v) == UC_STRING &&
+		    !SSL_CTX_set_min_proto_version(ctx, uc_crypto_tls_version(ucv_string_get(v)))) {
+			uc_crypto_raise_openssl(vm, "SSL_CTX_set_min_proto_version");
+			uc_crypto_tlsctx_destroy(c);
+			return NULL;
+		}
+
+		v = ucv_object_get(options, "maxVersion", NULL);
+
+		if (ucv_type(v) == UC_STRING &&
+		    !SSL_CTX_set_max_proto_version(ctx, uc_crypto_tls_version(ucv_string_get(v)))) {
+			uc_crypto_raise_openssl(vm, "SSL_CTX_set_max_proto_version");
+			uc_crypto_tlsctx_destroy(c);
+			return NULL;
+		}
+
+		v = ucv_object_get(options, "ciphers", NULL);
+
+		if (ucv_type(v) == UC_STRING &&
+		    !SSL_CTX_set_cipher_list(ctx, ucv_string_get(v))) {
+			uc_crypto_raise_openssl(vm, "SSL_CTX_set_cipher_list");
+			uc_crypto_tlsctx_destroy(c);
+			return NULL;
+		}
+
+#ifndef OPENSSL_NO_TLS1_3
+		v = ucv_object_get(options, "ciphersuites", NULL);
+
+		if (ucv_type(v) == UC_STRING &&
+		    !SSL_CTX_set_ciphersuites(ctx, ucv_string_get(v))) {
+			uc_crypto_raise_openssl(vm, "SSL_CTX_set_ciphersuites");
+			uc_crypto_tlsctx_destroy(c);
+			return NULL;
+		}
+#endif
+	}
+
+	return ucv_resource_new(tlsctx_type, c);
+}
+
+static int
+uc_crypto_tcp_connect(const char *host, const char *port)
+{
+	struct addrinfo hints, *res, *rp;
+	int fd = -1;
+
+	memset(&hints, 0, sizeof(hints));
+	hints.ai_family = AF_UNSPEC;
+	hints.ai_socktype = SOCK_STREAM;
+#ifdef AI_ADDRCONFIG
+	hints.ai_flags = AI_ADDRCONFIG;
+#endif
+
+	if (getaddrinfo(host, port, &hints, &res) != 0)
+		return -1;
+
+	for (rp = res; rp != NULL; rp = rp->ai_next) {
+		fd = socket(rp->ai_family, rp->ai_socktype, rp->ai_protocol);
+
+		if (fd < 0)
+			continue;
+
+		fcntl(fd, F_SETFD, FD_CLOEXEC);
+
+		if (connect(fd, rp->ai_addr, rp->ai_addrlen) == 0)
+			break;
+
+		close(fd);
+		fd = -1;
+	}
+
+	freeaddrinfo(res);
+
+	return fd;
+}
+
+static bool
+uc_crypto_tls_handshake(uc_vm_t *vm, uc_tlssock_t *s, bool server)
+{
+	int rc = server ? SSL_accept(s->ssl) : SSL_connect(s->ssl);
+
+	if (rc != 1) {
+		uc_crypto_raise_openssl(vm, "TLS handshake");
+		return false;
+	}
+
+	s->connected = true;
+
+	return true;
+}
+
+static uc_value_t *
+uc_crypto_tls_socket_new(uc_vm_t *vm, SSL *ssl, int fd, bool own_fd,
+                         uc_value_t *sockref)
+{
+	uc_tlssock_t *s = xalloc(sizeof(*s));
+
+	s->ssl = ssl;
+	s->fd = fd;
+	s->own_fd = own_fd;
+	s->connected = false;
+	s->closed = false;
+	s->sockref = sockref ? ucv_get(sockref) : NULL;
+
+	return ucv_resource_new(tlssock_type, s);
+}
+
+/**
+ * Connects to a TLS peer.
+ *
+ * The options object accepts either an existing `socket` resource or a
+ * `host`/`port` pair, plus `servername`, `rejectUnauthorized`, `ca`, `cert`
+ * and `key`.
+ *
+ * @function module:crypto.TLSContext#connect
+ *
+ * @param {object} options
+ * Connection options.
+ *
+ * @returns {module:crypto.TLSSocket}
+ * A connected TLS socket.
+ */
+static uc_value_t *
+uc_crypto_tls_connect(uc_vm_t *vm, size_t nargs)
+{
+	uc_tlsctx_t *c = uc_fn_thisval("crypto.TLSContext");
+	uc_value_t *options = uc_fn_arg(0);
+	uc_value_t *sock, *host, *port, *servername, *reject;
+	const char *hoststr = NULL, *portstr = NULL, *sniname = NULL;
+	bool reject_unauth, own_fd = false;
+	int fd = -1;
+	SSL *ssl;
+	uc_value_t *rv;
+	char portbuf[16];
+
+	if (!c)
+		crypto_raise(vm, "Invalid TLS context");
+
+	if (ucv_type(options) != UC_OBJECT)
+		crypto_type_raise(vm, "Connection options must be an object");
+
+	sock = ucv_object_get(options, "socket", NULL);
+	host = ucv_object_get(options, "host", NULL);
+	port = ucv_object_get(options, "port", NULL);
+	servername = ucv_object_get(options, "servername", NULL);
+	reject = ucv_object_get(options, "rejectUnauthorized", NULL);
+	reject_unauth = (ucv_type(reject) == UC_BOOLEAN)
+		? ucv_boolean_get(reject) : c->reject_unauthorized;
+
+	if (sock && ucv_type(sock) != UC_NULL) {
+		intptr_t *fdptr = (intptr_t *)ucv_resource_dataptr(sock, "socket");
+
+		if (!fdptr || *fdptr == -1)
+			crypto_type_raise(vm, "socket option is not a valid socket resource");
+
+		fd = (int)*fdptr;
+	}
+	else {
+		if (ucv_type(host) != UC_STRING)
+			crypto_type_raise(vm, "Connection requires a socket or host");
+
+		hoststr = ucv_string_get(host);
+
+		if (ucv_type(port) == UC_INTEGER) {
+			snprintf(portbuf, sizeof(portbuf), "%lld",
+			         (long long)ucv_int64_get(port));
+			portstr = portbuf;
+		}
+		else if (ucv_type(port) == UC_STRING) {
+			portstr = ucv_string_get(port);
+		}
+		else {
+			crypto_type_raise(vm, "Connection requires a port");
+		}
+
+		fd = uc_crypto_tcp_connect(hoststr, portstr);
+
+		if (fd < 0) {
+			uc_vm_raise_exception(vm, EXCEPTION_RUNTIME,
+			                      "Unable to connect to %s:%s", hoststr, portstr);
+			return NULL;
+		}
+
+		own_fd = true;
+	}
+
+	ssl = SSL_new(c->ctx);
+
+	if (!ssl) {
+		if (own_fd)
+			close(fd);
+
+		uc_crypto_raise_openssl(vm, "SSL_new");
+		return NULL;
+	}
+
+	SSL_set_connect_state(ssl);
+
+	if (!SSL_set_fd(ssl, fd)) {
+		SSL_free(ssl);
+		if (own_fd)
+			close(fd);
+
+		uc_crypto_raise_openssl(vm, "SSL_set_fd");
+		return NULL;
+	}
+
+	if (ucv_type(servername) == UC_STRING)
+		sniname = ucv_string_get(servername);
+	else if (hoststr)
+		sniname = hoststr;
+
+	if (sniname) {
+		SSL_set_tlsext_host_name(ssl, sniname);
+
+		if (reject_unauth) {
+			if (uc_crypto_is_ip_address(sniname))
+				X509_VERIFY_PARAM_set1_ip_asc(SSL_get0_param(ssl), sniname);
+			else
+				SSL_set1_host(ssl, sniname);
+		}
+	}
+
+	SSL_set_verify(ssl, reject_unauth ? SSL_VERIFY_PEER : SSL_VERIFY_NONE, NULL);
+
+	rv = uc_crypto_tls_socket_new(vm, ssl, fd, own_fd, sock);
+
+	uc_tlssock_t *ts = ucv_resource_data(rv, "crypto.TLSSocket");
+
+	if (!ts) {
+		ucv_put(rv);
+
+		if (own_fd)
+			close(fd);
+
+		SSL_free(ssl);
+
+		return NULL;
+	}
+
+	if (!uc_crypto_tls_handshake(vm, ts, false)) {
+		ucv_put(rv);
+		return NULL;
+	}
+
+	return rv;
+}
+
+/**
+ * Accepts a TLS connection on an already-connected socket.
+ *
+ * @function module:crypto.TLSContext#accept
+ *
+ * @param {module:socket.socket} socket
+ * The connected socket returned by `socket.socket#accept`.
+ *
+ * @returns {module:crypto.TLSSocket}
+ * A TLS socket in server mode.
+ */
+static uc_value_t *
+uc_crypto_tls_accept(uc_vm_t *vm, size_t nargs)
+{
+	uc_tlsctx_t *c = uc_fn_thisval("crypto.TLSContext");
+	uc_value_t *sock = uc_fn_arg(0);
+	intptr_t *fdptr;
+	int fd;
+	SSL *ssl;
+	uc_value_t *rv;
+	uc_tlssock_t *ts;
+
+	if (!c)
+		crypto_raise(vm, "Invalid TLS context");
+
+	if (!sock || ucv_type(sock) != UC_RESOURCE)
+		crypto_type_raise(vm, "Argument is not a valid socket resource");
+
+	fdptr = (intptr_t *)ucv_resource_dataptr(sock, "socket");
+
+	if (!fdptr || *fdptr == -1)
+		crypto_type_raise(vm, "Argument is not a valid socket resource");
+
+	fd = (int)*fdptr;
+
+	ssl = SSL_new(c->ctx);
+
+	if (!ssl) {
+		uc_crypto_raise_openssl(vm, "SSL_new");
+		return NULL;
+	}
+
+	SSL_set_accept_state(ssl);
+
+	if (!SSL_set_fd(ssl, fd)) {
+		SSL_free(ssl);
+		uc_crypto_raise_openssl(vm, "SSL_set_fd");
+		return NULL;
+	}
+
+	if (c->request_cert) {
+		int mode = SSL_VERIFY_PEER;
+
+		if (c->reject_unauthorized)
+			mode |= SSL_VERIFY_FAIL_IF_NO_PEER_CERT;
+
+		SSL_set_verify(ssl, mode, NULL);
+	}
+
+	rv = uc_crypto_tls_socket_new(vm, ssl, fd, false, sock);
+
+	ts = ucv_resource_data(rv, "crypto.TLSSocket");
+
+	if (!ts) {
+		ucv_put(rv);
+		SSL_free(ssl);
+		return NULL;
+	}
+
+	if (!uc_crypto_tls_handshake(vm, ts, true)) {
+		ucv_put(rv);
+		return NULL;
+	}
+
+	return rv;
+}
+
+static const uc_function_list_t tlsctx_fns[] = {
+	{ "connect",	uc_crypto_tls_connect },
+	{ "accept",		uc_crypto_tls_accept },
+};
+
+/**
+ * Reads decrypted data from the TLS socket.
+ *
+ * Returns `null` on a clean connection close.
+ *
+ * @function module:crypto.TLSSocket#read
+ *
+ * @param {number} [length]
+ * Maximum number of bytes to read (default `16384`).
+ *
+ * @returns {?string}
+ * The received plaintext.
+ */
+static uc_value_t *
+uc_crypto_tlssock_read(uc_vm_t *vm, size_t nargs)
+{
+	uc_tlssock_t *s = uc_fn_thisval("crypto.TLSSocket");
+	uc_value_t *lenarg = uc_fn_arg(0);
+	size_t len = 16384;
+	unsigned char *buf;
+	int n;
+
+	if (!s || !s->ssl || s->closed)
+		crypto_raise(vm, "Invalid or closed TLS socket");
+
+	if (ucv_type(lenarg) == UC_INTEGER)
+		len = (size_t)ucv_int64_get(lenarg);
+
+	if (len == 0 || len > (1 << 20))
+		crypto_raise(vm, "Invalid read length");
+
+	buf = xalloc(len + 1);
+	n = SSL_read(s->ssl, buf, (int)len);
+
+	if (n > 0) {
+		uc_value_t *rv = ucv_string_new_length((char *)buf, (size_t)n);
+
+		free(buf);
+
+		return rv;
+	}
+
+	free(buf);
+
+	int err = SSL_get_error(s->ssl, n);
+
+	if (err == SSL_ERROR_ZERO_RETURN)
+		return NULL;
+
+	uc_crypto_raise_openssl(vm, "SSL_read");
+
+	return NULL;
+}
+
+/**
+ * Writes plaintext to the TLS socket.
+ *
+ * @function module:crypto.TLSSocket#write
+ *
+ * @param {string} data
+ * The plaintext to send.
+ *
+ * @param {string} [encoding]
+ * The encoding of `data` (`binary` by default).
+ *
+ * @returns {number}
+ * The number of bytes written.
+ */
+static uc_value_t *
+uc_crypto_tlssock_write(uc_vm_t *vm, size_t nargs)
+{
+	uc_tlssock_t *s = uc_fn_thisval("crypto.TLSSocket");
+	const unsigned char *buf;
+	unsigned char *tofree;
+	size_t len, written = 0;
+
+	if (!s || !s->ssl || s->closed)
+		crypto_raise(vm, "Invalid or closed TLS socket");
+
+	if (!uc_crypto_decode(vm, uc_fn_arg(0), uc_fn_arg(1), "binary",
+	                      &buf, &len, &tofree))
+		return NULL;
+
+	while (written < len) {
+		int n = SSL_write(s->ssl, buf + written, (int)(len - written));
+
+		if (n <= 0) {
+			free(tofree);
+			uc_crypto_raise_openssl(vm, "SSL_write");
+			return NULL;
+		}
+
+		written += (size_t)n;
+	}
+
+	free(tofree);
+
+	return ucv_int64_new((int64_t)written);
+}
+
+/**
+ * Performs the TLS handshake if it has not happened yet.
+ *
+ * Connections created by `connect()` and `accept()` are already
+ * handshaken; this method exists for symmetry with Node.js.
+ *
+ * @function module:crypto.TLSSocket#handshake
+ *
+ * @returns {boolean}
+ * Always `true` on success.
+ */
+static uc_value_t *
+uc_crypto_tlssock_handshake(uc_vm_t *vm, size_t nargs)
+{
+	uc_tlssock_t *s = uc_fn_thisval("crypto.TLSSocket");
+
+	if (!s || !s->ssl || s->closed)
+		crypto_raise(vm, "Invalid or closed TLS socket");
+
+	if (s->connected)
+		return ucv_boolean_new(true);
+
+	if (!uc_crypto_tls_handshake(vm, s, false))
+		return NULL;
+
+	return ucv_boolean_new(true);
+}
+
+/**
+ * Shuts down and closes the TLS connection.
+ *
+ * If the TLS socket owns its file descriptor, the descriptor is closed.
+ * When wrapping an existing `socket` resource the descriptor remains owned
+ * by that resource.
+ *
+ * @function module:crypto.TLSSocket#close
+ *
+ * @returns {boolean}
+ * Whether the shutdown succeeded.
+ */
+static uc_value_t *
+uc_crypto_tlssock_close(uc_vm_t *vm, size_t nargs)
+{
+	uc_tlssock_t *s = uc_fn_thisval("crypto.TLSSocket");
+	int rc = 0;
+
+	if (!s)
+		crypto_raise(vm, "Invalid TLS socket");
+
+	if (s->closed)
+		return ucv_boolean_new(true);
+
+	if (s->ssl) {
+		rc = SSL_shutdown(s->ssl);
+
+		if (rc == 0)
+			rc = SSL_shutdown(s->ssl);
+
+		SSL_free(s->ssl);
+		s->ssl = NULL;
+	}
+
+	if (s->own_fd && s->fd >= 0) {
+		close(s->fd);
+		s->fd = -1;
+	}
+
+	s->closed = true;
+
+	return ucv_boolean_new(rc >= 0);
+}
+
+/**
+ * Returns the underlying file descriptor.
+ *
+ * @function module:crypto.TLSSocket#fileno
+ *
+ * @returns {number}
+ * The file descriptor, or `-1` after close.
+ */
+static uc_value_t *
+uc_crypto_tlssock_fileno(uc_vm_t *vm, size_t nargs)
+{
+	uc_tlssock_t *s = uc_fn_thisval("crypto.TLSSocket");
+
+	if (!s)
+		crypto_raise(vm, "Invalid TLS socket");
+
+	return ucv_int64_new(s->fd);
+}
+
+/**
+ * Returns the negotiated TLS protocol version.
+ *
+ * @function module:crypto.TLSSocket#protocol
+ *
+ * @returns {string}
+ * For example `TLSv1.3`.
+ */
+static uc_value_t *
+uc_crypto_tlssock_protocol(uc_vm_t *vm, size_t nargs)
+{
+	uc_tlssock_t *s = uc_fn_thisval("crypto.TLSSocket");
+
+	if (!s || !s->ssl)
+		crypto_raise(vm, "Invalid or closed TLS socket");
+
+	return ucv_string_new(SSL_get_version(s->ssl));
+}
+
+/**
+ * Returns information about the negotiated cipher.
+ *
+ * @function module:crypto.TLSSocket#cipher
+ *
+ * @returns {object}
+ * An object with `name`, `version` and `bits`.
+ */
+static uc_value_t *
+uc_crypto_tlssock_cipher(uc_vm_t *vm, size_t nargs)
+{
+	uc_tlssock_t *s = uc_fn_thisval("crypto.TLSSocket");
+	const SSL_CIPHER *cipher;
+	uc_value_t *rv;
+
+	if (!s || !s->ssl)
+		crypto_raise(vm, "Invalid or closed TLS socket");
+
+	cipher = SSL_get_current_cipher(s->ssl);
+
+	if (!cipher)
+		return NULL;
+
+	rv = ucv_object_new(vm);
+
+	ucv_object_add(rv, "name", ucv_string_new(SSL_CIPHER_get_name(cipher)));
+	ucv_object_add(rv, "version", ucv_string_new(SSL_CIPHER_get_version(cipher)));
+	ucv_object_add(rv, "bits", ucv_int64_new(SSL_CIPHER_get_bits(cipher, NULL)));
+
+	return rv;
+}
+
+/**
+ * Returns the peer certificate.
+ *
+ * @function module:crypto.TLSSocket#peerCertificate
+ *
+ * @returns {?module:crypto.Certificate}
+ * The peer certificate, or `null` if none was presented.
+ */
+static uc_value_t *
+uc_crypto_tlssock_peer_cert(uc_vm_t *vm, size_t nargs)
+{
+	uc_tlssock_t *s = uc_fn_thisval("crypto.TLSSocket");
+	X509 *cert;
+	uc_cert_t *c;
+
+	if (!s || !s->ssl)
+		crypto_raise(vm, "Invalid or closed TLS socket");
+
+	cert = SSL_get1_peer_certificate(s->ssl);
+
+	if (!cert)
+		return NULL;
+
+	c = xalloc(sizeof(*c));
+	c->cert = cert;
+
+	return ucv_resource_new(cert_type, c);
+}
+
+/**
+ * Checks the peer certificate verification result.
+ *
+ * @function module:crypto.TLSSocket#verify
+ *
+ * @param {string} [servername]
+ * An additional host name to check against the peer certificate.
+ *
+ * @returns {boolean}
+ * Whether the certificate is valid for the peer.
+ */
+static uc_value_t *
+uc_crypto_tlssock_verify(uc_vm_t *vm, size_t nargs)
+{
+	uc_tlssock_t *s = uc_fn_thisval("crypto.TLSSocket");
+	uc_value_t *namearg = uc_fn_arg(0);
+	X509 *cert;
+	int rc;
+
+	if (!s || !s->ssl)
+		crypto_raise(vm, "Invalid or closed TLS socket");
+
+	if (SSL_get_verify_result(s->ssl) != X509_V_OK)
+		return ucv_boolean_new(false);
+
+	if (ucv_type(namearg) == UC_STRING) {
+		cert = SSL_get1_peer_certificate(s->ssl);
+
+		if (!cert)
+			return ucv_boolean_new(false);
+
+		const char *name = ucv_string_get(namearg);
+
+		if (uc_crypto_is_ip_address(name))
+			rc = X509_check_ip_asc(cert, name, 0);
+		else
+			rc = X509_check_host(cert, name, strlen(name), 0, NULL);
+
+		X509_free(cert);
+
+		if (rc < 0) {
+			uc_crypto_raise_openssl(vm, "X509_check");
+			return NULL;
+		}
+
+		return ucv_boolean_new(rc == 1);
+	}
+
+	return ucv_boolean_new(true);
+}
+
+/**
+ * Returns whether the peer certificate passed verification.
+ *
+ * @function module:crypto.TLSSocket#authorized
+ *
+ * @returns {boolean}
+ * Whether the peer is authorized.
+ */
+static uc_value_t *
+uc_crypto_tlssock_authorized(uc_vm_t *vm, size_t nargs)
+{
+	uc_tlssock_t *s = uc_fn_thisval("crypto.TLSSocket");
+	X509 *cert;
+
+	if (!s || !s->ssl)
+		crypto_raise(vm, "Invalid or closed TLS socket");
+
+	cert = SSL_get1_peer_certificate(s->ssl);
+
+	if (!cert)
+		return ucv_boolean_new(false);
+
+	X509_free(cert);
+
+	return ucv_boolean_new(SSL_get_verify_result(s->ssl) == X509_V_OK);
+}
+
+/**
+ * Returns the peer certificate verification error, if any.
+ *
+ * @function module:crypto.TLSSocket#verifyResult
+ *
+ * @returns {?string}
+ * The OpenSSL verification error string, or `null` on success.
+ */
+static uc_value_t *
+uc_crypto_tlssock_verify_result(uc_vm_t *vm, size_t nargs)
+{
+	uc_tlssock_t *s = uc_fn_thisval("crypto.TLSSocket");
+	long rc;
+
+	if (!s || !s->ssl)
+		crypto_raise(vm, "Invalid or closed TLS socket");
+
+	rc = SSL_get_verify_result(s->ssl);
+
+	if (rc == X509_V_OK)
+		return NULL;
+
+	return ucv_string_new(X509_verify_cert_error_string(rc));
+}
+
+static const uc_function_list_t tlssock_fns[] = {
+	{ "read",			uc_crypto_tlssock_read },
+	{ "write",			uc_crypto_tlssock_write },
+	{ "handshake",		uc_crypto_tlssock_handshake },
+	{ "close",			uc_crypto_tlssock_close },
+	{ "fileno",			uc_crypto_tlssock_fileno },
+	{ "protocol",		uc_crypto_tlssock_protocol },
+	{ "cipher",			uc_crypto_tlssock_cipher },
+	{ "peerCertificate",uc_crypto_tlssock_peer_cert },
+	{ "verify",			uc_crypto_tlssock_verify },
+	{ "authorized",		uc_crypto_tlssock_authorized },
+	{ "verifyResult",	uc_crypto_tlssock_verify_result },
+};
+
+/* === SECTION MARKER === */
+
+/* -------------------------------------------------------------------------
+ * One-shot helpers and module registration
+ * ---------------------------------------------------------------------- */
+
+/**
+ * Returns cryptographically secure random bytes.
+ *
+ * @function module:crypto#random
+ *
+ * @param {number} size
+ * The number of bytes.
+ *
+ * @returns {string}
+ * A binary string containing `size` random bytes.
+ *
+ * @example
+ * let key = crypto.random(32);
+ */
+static uc_value_t *
+uc_crypto_random(uc_vm_t *vm, size_t nargs)
+{
+	uc_value_t *sizeval = uc_fn_arg(0);
+	size_t size;
+	unsigned char *buf;
+	uc_value_t *rv;
+
+	if (ucv_type(sizeval) != UC_INTEGER)
+		crypto_type_raise(vm, "Size must be an integer");
+
+	int64_t size64 = ucv_int64_get(sizeval);
+
+	if (size64 <= 0 || size64 > (1 << 24))
+		crypto_raise(vm, "Invalid random byte count");
+
+	size = (size_t)size64;
+	buf = xalloc(size);
+
+	if (!RAND_bytes(buf, (int)size)) {
+		free(buf);
+		uc_crypto_raise_openssl(vm, "RAND_bytes");
+		return NULL;
+	}
+
+	rv = ucv_string_new_length((char *)buf, size);
+	free(buf);
+
+	return rv;
+}
+
+/**
+ * Returns a cryptographically secure random integer.
+ *
+ * With one argument the range is `[0, max)`.  With two arguments it is
+ * `[min, max)`.
+ *
+ * @function module:crypto#randomInt
+ *
+ * @param {number} min
+ * The inclusive lower bound, or the exclusive upper bound when `max` is
+ * omitted.
+ *
+ * @param {number} [max]
+ * The exclusive upper bound.
+ *
+ * @returns {number}
+ * A random integer in the requested range.
+ */
+static uc_value_t *
+uc_crypto_random_int(uc_vm_t *vm, size_t nargs)
+{
+	uc_value_t *arg0 = uc_fn_arg(0);
+	uc_value_t *arg1 = uc_fn_arg(1);
+	int64_t min = 0, max;
+	uint64_t span, limit, v;
+
+	if (ucv_type(arg0) != UC_INTEGER)
+		crypto_type_raise(vm, "Bounds must be integers");
+
+	if (ucv_type(arg1) == UC_INTEGER) {
+		min = ucv_int64_get(arg0);
+		max = ucv_int64_get(arg1);
+	}
+	else {
+		max = ucv_int64_get(arg0);
+	}
+
+	if (max <= min)
+		crypto_raise(vm, "Invalid random integer range");
+
+	span = (uint64_t)max - (uint64_t)min;
+
+	if (span == 0) {
+		crypto_raise(vm, "Invalid random integer range");
+	}
+
+	limit = UINT64_MAX - (UINT64_MAX % span);
+
+	do {
+		if (!RAND_bytes((unsigned char *)&v, sizeof(v))) {
+			uc_crypto_raise_openssl(vm, "RAND_bytes");
+			return NULL;
+		}
+	} while (v >= limit);
+
+	return ucv_int64_new(min + (int64_t)(v % span));
+}
+
+/**
+ * Derives a key with PBKDF2.
+ *
+ * @function module:crypto#pbkdf2
+ *
+ * @param {string} password
+ * The password.
+ *
+ * @param {string} salt
+ * The salt.
+ *
+ * @param {number} iterations
+ * The iteration count.
+ *
+ * @param {number} keylen
+ * The derived key length in bytes.
+ *
+ * @param {string} [digest]
+ * The digest algorithm, `sha256` by default.
+ *
+ * @returns {string}
+ * The raw derived key.
+ *
+ * @example
+ * let key = crypto.pbkdf2('password', crypto.random(16), 100000, 32);
+ */
+static uc_value_t *
+uc_crypto_pbkdf2(uc_vm_t *vm, size_t nargs)
+{
+	uc_value_t *password = uc_fn_arg(0);
+	uc_value_t *salt = uc_fn_arg(1);
+	uc_value_t *iterations = uc_fn_arg(2);
+	uc_value_t *keylen = uc_fn_arg(3);
+	uc_value_t *digest = uc_fn_arg(4);
+	const EVP_MD *md = EVP_sha256();
+	unsigned char *out;
+	int64_t iter, len;
+	uc_value_t *rv;
+
+	if (ucv_type(password) != UC_STRING || ucv_type(salt) != UC_STRING)
+		crypto_type_raise(vm, "Password and salt must be strings");
+
+	if (ucv_type(iterations) != UC_INTEGER || ucv_type(keylen) != UC_INTEGER)
+		crypto_type_raise(vm, "Iterations and key length must be integers");
+
+	if (ucv_type(digest) == UC_STRING) {
+		md = uc_crypto_digest(ucv_string_get(digest));
+
+		if (!md)
+			crypto_raise(vm, "Unknown digest algorithm '%s'", ucv_string_get(digest));
+	}
+
+	iter = ucv_int64_get(iterations);
+	len = ucv_int64_get(keylen);
+
+	if (iter <= 0 || len <= 0 || len > (1 << 20))
+		crypto_raise(vm, "Invalid PBKDF2 parameters");
+
+	out = xalloc((size_t)len);
+
+	if (!PKCS5_PBKDF2_HMAC(ucv_string_get(password),
+	                       (int)ucv_string_length(password),
+	                       (const unsigned char *)ucv_string_get(salt),
+	                       (int)ucv_string_length(salt),
+	                       (int)iter, md, (int)len, out)) {
+		free(out);
+		uc_crypto_raise_openssl(vm, "PKCS5_PBKDF2_HMAC");
+		return NULL;
+	}
+
+	rv = ucv_string_new_length((char *)out, (size_t)len);
+	free(out);
+
+	return rv;
+}
+
+/**
+ * Derives a key with HKDF.
+ *
+ * @function module:crypto#hkdf
+ *
+ * @param {string} digest
+ * The digest algorithm.
+ *
+ * @param {string} key
+ * The input keying material.
+ *
+ * @param {string} salt
+ * The salt (may be empty).
+ *
+ * @param {string} info
+ * Context/application specific information (may be empty).
+ *
+ * @param {number} keylen
+ * The derived key length in bytes.
+ *
+ * @returns {string}
+ * The raw derived key.
+ */
+static uc_value_t *
+uc_crypto_hkdf(uc_vm_t *vm, size_t nargs)
+{
+	uc_value_t *digest = uc_fn_arg(0);
+	uc_value_t *key = uc_fn_arg(1);
+	uc_value_t *salt = uc_fn_arg(2);
+	uc_value_t *info = uc_fn_arg(3);
+	uc_value_t *keylen = uc_fn_arg(4);
+	const EVP_MD *md;
+	EVP_PKEY_CTX *pctx;
+	unsigned char *out;
+	size_t outlen;
+	int64_t len;
+
+	if (ucv_type(digest) != UC_STRING || ucv_type(key) != UC_STRING ||
+	    ucv_type(salt) != UC_STRING || ucv_type(info) != UC_STRING ||
+	    ucv_type(keylen) != UC_INTEGER)
+		crypto_type_raise(vm, "Invalid HKDF arguments");
+
+	md = uc_crypto_digest(ucv_string_get(digest));
+
+	if (!md)
+		crypto_raise(vm, "Unknown digest algorithm '%s'", ucv_string_get(digest));
+
+	len = ucv_int64_get(keylen);
+
+	if (len <= 0 || len > (1 << 20))
+		crypto_raise(vm, "Invalid HKDF key length");
+
+	pctx = EVP_PKEY_CTX_new_id(EVP_PKEY_HKDF, NULL);
+
+	if (!pctx || EVP_PKEY_derive_init(pctx) <= 0 ||
+	    EVP_PKEY_CTX_set_hkdf_md(pctx, md) <= 0 ||
+	    EVP_PKEY_CTX_set1_hkdf_salt(pctx,
+	        (const unsigned char *)ucv_string_get(salt),
+	        (int)ucv_string_length(salt)) <= 0 ||
+	    EVP_PKEY_CTX_set1_hkdf_key(pctx,
+	        (const unsigned char *)ucv_string_get(key),
+	        (int)ucv_string_length(key)) <= 0 ||
+	    EVP_PKEY_CTX_add1_hkdf_info(pctx,
+	        (const unsigned char *)ucv_string_get(info),
+	        (int)ucv_string_length(info)) <= 0) {
+		EVP_PKEY_CTX_free(pctx);
+		uc_crypto_raise_openssl(vm, "HKDF setup");
+		return NULL;
+	}
+
+	out = xalloc((size_t)len);
+	outlen = (size_t)len;
+
+	if (EVP_PKEY_derive(pctx, out, &outlen) <= 0) {
+		free(out);
+		EVP_PKEY_CTX_free(pctx);
+		uc_crypto_raise_openssl(vm, "EVP_PKEY_derive");
+		return NULL;
+	}
+
+	EVP_PKEY_CTX_free(pctx);
+
+	uc_value_t *rv = ucv_string_new_length((char *)out, outlen);
+	free(out);
+
+	return rv;
+}
+
+/**
+ * Derives a key with scrypt.
+ *
+ * The options object accepts `N` (default `16384`), `r` (default `8`),
+ * `p` (default `1`) and `maxmem` (default 32 MiB).
+ *
+ * @function module:crypto#scrypt
+ *
+ * @param {string} password
+ * The password.
+ *
+ * @param {string} salt
+ * The salt.
+ *
+ * @param {number} keylen
+ * The derived key length in bytes.
+ *
+ * @param {object} [options]
+ * scrypt parameters.
+ *
+ * @returns {string}
+ * The raw derived key.
+ */
+static uc_value_t *
+uc_crypto_scrypt(uc_vm_t *vm, size_t nargs)
+{
+	uc_value_t *password = uc_fn_arg(0);
+	uc_value_t *salt = uc_fn_arg(1);
+	uc_value_t *keylen = uc_fn_arg(2);
+	uc_value_t *options = uc_fn_arg(3);
+	uint64_t N = 16384, r = 8, p = 1, maxmem = 32 * 1024 * 1024;
+	unsigned char *out;
+	int64_t len;
+	uc_value_t *v;
+
+	if (ucv_type(password) != UC_STRING || ucv_type(salt) != UC_STRING ||
+	    ucv_type(keylen) != UC_INTEGER)
+		crypto_type_raise(vm, "Invalid scrypt arguments");
+
+	len = ucv_int64_get(keylen);
+
+	if (len <= 0 || len > (1 << 20))
+		crypto_raise(vm, "Invalid scrypt key length");
+
+	if (ucv_type(options) == UC_OBJECT) {
+		v = ucv_object_get(options, "N", NULL);
+		if (ucv_type(v) == UC_INTEGER) N = ucv_uint64_get(v);
+
+		v = ucv_object_get(options, "r", NULL);
+		if (ucv_type(v) == UC_INTEGER) r = ucv_uint64_get(v);
+
+		v = ucv_object_get(options, "p", NULL);
+		if (ucv_type(v) == UC_INTEGER) p = ucv_uint64_get(v);
+
+		v = ucv_object_get(options, "maxmem", NULL);
+		if (ucv_type(v) == UC_INTEGER) maxmem = ucv_uint64_get(v);
+	}
+
+	out = xalloc((size_t)len);
+
+	if (!EVP_PBE_scrypt(ucv_string_get(password),
+	                    (size_t)ucv_string_length(password),
+	                    (const unsigned char *)ucv_string_get(salt),
+	                    (size_t)ucv_string_length(salt),
+	                    N, r, p, maxmem, out, (size_t)len)) {
+		free(out);
+		uc_crypto_raise_openssl(vm, "EVP_PBE_scrypt");
+		return NULL;
+	}
+
+	uc_value_t *rv = ucv_string_new_length((char *)out, (size_t)len);
+	free(out);
+
+	return rv;
+}
+
+/**
+ * Compares two strings in constant time.
+ *
+ * @function module:crypto#timingSafeEqual
+ *
+ * @param {string} a
+ * The first string.
+ *
+ * @param {string} b
+ * The second string.
+ *
+ * @returns {boolean}
+ * Whether the strings are equal.
+ */
+static uc_value_t *
+uc_crypto_timing_safe_equal(uc_vm_t *vm, size_t nargs)
+{
+	uc_value_t *a = uc_fn_arg(0);
+	uc_value_t *b = uc_fn_arg(1);
+
+	if (ucv_type(a) != UC_STRING || ucv_type(b) != UC_STRING)
+		crypto_type_raise(vm, "Arguments must be strings");
+
+	if (ucv_string_length(a) != ucv_string_length(b))
+		return ucv_boolean_new(false);
+
+	return ucv_boolean_new(
+		CRYPTO_memcmp(ucv_string_get(a), ucv_string_get(b),
+		              ucv_string_length(a)) == 0);
+}
+
+/**
+ * Hashes data in one call.
+ *
+ * @function module:crypto#hash
+ *
+ * @param {string} algorithm
+ * The digest algorithm.
+ *
+ * @param {string} data
+ * The data to hash.
+ *
+ * @param {string} [encoding]
+ * The output encoding (`hex` by default).
+ *
+ * @returns {string}
+ * The digest.
+ */
+static uc_value_t *
+uc_crypto_hash_oneshot(uc_vm_t *vm, size_t nargs)
+{
+	uc_value_t *alg = uc_fn_arg(0);
+	uc_value_t *data = uc_fn_arg(1);
+	uc_value_t *enc = uc_fn_arg(2);
+	const EVP_MD *md;
+	unsigned char out[EVP_MAX_MD_SIZE];
+	unsigned int outlen = 0;
+
+	if (ucv_type(alg) != UC_STRING || ucv_type(data) != UC_STRING)
+		crypto_type_raise(vm, "Algorithm and data must be strings");
+
+	md = uc_crypto_digest(ucv_string_get(alg));
+
+	if (!md)
+		crypto_raise(vm, "Unknown digest algorithm '%s'", ucv_string_get(alg));
+
+	if (!EVP_Digest(ucv_string_get(data), ucv_string_length(data),
+	                out, &outlen, md, NULL)) {
+		uc_crypto_raise_openssl(vm, "EVP_Digest");
+		return NULL;
+	}
+
+	return uc_crypto_encode(vm, out, outlen, enc, "hex");
+}
+
+/**
+ * Computes an HMAC in one call.
+ *
+ * @function module:crypto#hmac
+ *
+ * @param {string} algorithm
+ * The digest algorithm.
+ *
+ * @param {string} key
+ * The secret key.
+ *
+ * @param {string} data
+ * The data to authenticate.
+ *
+ * @param {string} [encoding]
+ * The output encoding (`hex` by default).
+ *
+ * @returns {string}
+ * The HMAC value.
+ */
+static uc_value_t *
+uc_crypto_hmac_oneshot(uc_vm_t *vm, size_t nargs)
+{
+	uc_value_t *alg = uc_fn_arg(0);
+	uc_value_t *key = uc_fn_arg(1);
+	uc_value_t *data = uc_fn_arg(2);
+	uc_value_t *enc = uc_fn_arg(3);
+	const EVP_MD *md;
+	EVP_MAC *mac;
+	EVP_MAC_CTX *ctx;
+	unsigned char out[EVP_MAX_MD_SIZE];
+	size_t outlen = sizeof(out);
+	OSSL_PARAM params[2];
+
+	if (ucv_type(alg) != UC_STRING || ucv_type(key) != UC_STRING ||
+	    ucv_type(data) != UC_STRING)
+		crypto_type_raise(vm, "Algorithm, key and data must be strings");
+
+	md = uc_crypto_digest(ucv_string_get(alg));
+
+	if (!md)
+		crypto_raise(vm, "Unknown digest algorithm '%s'", ucv_string_get(alg));
+
+	mac = EVP_MAC_fetch(NULL, "HMAC", NULL);
+	ctx = mac ? EVP_MAC_CTX_new(mac) : NULL;
+
+	if (!ctx) {
+		EVP_MAC_free(mac);
+		uc_crypto_raise_openssl(vm, "EVP_MAC_CTX_new");
+		return NULL;
+	}
+
+	params[0] = OSSL_PARAM_construct_utf8_string(
+		OSSL_MAC_PARAM_DIGEST, (char *)EVP_MD_get0_name(md), 0);
+	params[1] = OSSL_PARAM_construct_end();
+
+	if (!EVP_MAC_init(ctx, (const unsigned char *)ucv_string_get(key),
+	                  ucv_string_length(key), params) ||
+	    !EVP_MAC_update(ctx, (const unsigned char *)ucv_string_get(data),
+	                    ucv_string_length(data)) ||
+	    !EVP_MAC_final(ctx, out, &outlen, sizeof(out))) {
+		EVP_MAC_CTX_free(ctx);
+		EVP_MAC_free(mac);
+		uc_crypto_raise_openssl(vm, "HMAC");
+		return NULL;
+	}
+
+	EVP_MAC_CTX_free(ctx);
+	EVP_MAC_free(mac);
+
+	return uc_crypto_encode(vm, out, outlen, enc, "hex");
+}
+
+/**
+ * Returns the OpenSSL version string.
+ *
+ * @function module:crypto#version
+ *
+ * @returns {string}
+ * The OpenSSL version text.
+ */
+static uc_value_t *
+uc_crypto_version(uc_vm_t *vm, size_t nargs)
+{
+	return ucv_string_new(OpenSSL_version(OPENSSL_VERSION));
+}
+
+static const uc_function_list_t global_fns[] = {
+	{ "random",			uc_crypto_random },
+	{ "randomBytes",	uc_crypto_random },
+	{ "randomInt",		uc_crypto_random_int },
+	{ "createHash",		uc_crypto_create_hash },
+	{ "createHmac",		uc_crypto_create_hmac },
+	{ "createCipheriv",	uc_crypto_create_cipher },
+	{ "createDecipheriv",uc_crypto_create_decipher },
+	{ "createSign",		uc_crypto_create_sign },
+	{ "createVerify",	uc_crypto_create_verify },
+	{ "generateKeyPair",uc_crypto_generate_key_pair },
+	{ "generateKey",	uc_crypto_generate_key },
+	{ "createPrivateKey",uc_crypto_create_private_key },
+	{ "createPublicKey",uc_crypto_create_public_key },
+	{ "parseCertificate",uc_crypto_parse_certificate },
+	{ "createSecureContext",uc_crypto_create_secure_context },
+	{ "pbkdf2",			uc_crypto_pbkdf2 },
+	{ "hkdf",			uc_crypto_hkdf },
+	{ "scrypt",			uc_crypto_scrypt },
+	{ "timingSafeEqual",uc_crypto_timing_safe_equal },
+	{ "hash",			uc_crypto_hash_oneshot },
+	{ "hmac",			uc_crypto_hmac_oneshot },
+	{ "version",		uc_crypto_version },
+};
+
+void
+uc_module_init(uc_vm_t *vm, uc_value_t *scope)
+{
+	OPENSSL_init_ssl(OPENSSL_INIT_LOAD_SSL_STRINGS |
+	                 OPENSSL_INIT_LOAD_CRYPTO_STRINGS, NULL);
+
+	hash_type = uc_type_declare(vm, "crypto.Hash", hash_fns,
+	                            uc_crypto_hash_destroy);
+	hmac_type = uc_type_declare(vm, "crypto.Hmac", hmac_fns,
+	                            uc_crypto_hmac_destroy);
+	cipher_type = uc_type_declare(vm, "crypto.Cipher", cipher_fns,
+	                              uc_crypto_cipher_destroy);
+	decipher_type = uc_type_declare(vm, "crypto.Decipher", decipher_fns,
+	                                uc_crypto_cipher_destroy);
+	sign_type = uc_type_declare(vm, "crypto.Sign", sign_fns,
+	                            uc_crypto_sign_destroy);
+	verify_type = uc_type_declare(vm, "crypto.Verify", verify_fns,
+	                              uc_crypto_verify_destroy);
+	key_type = uc_type_declare(vm, "crypto.Key", key_fns,
+	                           uc_crypto_key_destroy);
+	cert_type = uc_type_declare(vm, "crypto.Certificate", cert_fns,
+	                            uc_crypto_cert_destroy);
+	tlsctx_type = uc_type_declare(vm, "crypto.TLSContext", tlsctx_fns,
+	                              uc_crypto_tlsctx_destroy);
+	tlssock_type = uc_type_declare(vm, "crypto.TLSSocket", tlssock_fns,
+	                               uc_crypto_tlssock_destroy);
+
+	uc_function_list_register(scope, global_fns);
+}
