@@ -60,9 +60,11 @@
 #include <sys/socket.h>
 #include <time.h>
 #include <netdb.h>
+#include <ctype.h>
 #include <arpa/inet.h>
 
 #include <openssl/bio.h>
+#include <openssl/bn.h>
 #include <openssl/core_names.h>
 #include <openssl/crypto.h>
 #include <openssl/ec.h>
@@ -3217,6 +3219,88 @@ uc_crypto_cert_name(uc_vm_t *vm, size_t nargs, bool issuer)
 }
 
 /**
+ * Returns the X.509v3 extensions of the certificate.
+ *
+ * Each entry has a `name`, a `critical` flag and a human readable `value` as
+ * rendered by OpenSSL.  An extension which OpenSSL does not know is returned
+ * with its object identifier as name and its contents as hex string.
+ *
+ * @function module:crypto.Certificate#extensions
+ *
+ * @returns {array}
+ * An array of extension objects.
+ *
+ * @example
+ * let cert = crypto.parseCertificate(fs.readfile('server.pem'));
+ *
+ * for (let ext in cert.extensions())
+ * 	printf('%s%s = %s\n', ext.critical ? 'critical ' : '', ext.name, ext.value);
+ */
+static uc_value_t *
+uc_crypto_cert_ext_list(uc_vm_t *vm, size_t nargs)
+{
+	uc_cert_t *c = uc_fn_thisval("crypto.Certificate");
+	STACK_OF(X509_EXTENSION) *exts;
+	uc_value_t *rv, *item;
+	int i;
+
+	if (!c)
+		crypto_raise(vm, "Invalid certificate object");
+
+	rv = ucv_array_new(vm);
+	exts = (STACK_OF(X509_EXTENSION) *)X509_get0_extensions(c->cert);
+
+	for (i = 0; exts && i < sk_X509_EXTENSION_num(exts); i++) {
+		X509_EXTENSION *ext = sk_X509_EXTENSION_value(exts, i);
+		const ASN1_OBJECT *obj = X509_EXTENSION_get_object(ext);
+		int nid = OBJ_obj2nid(obj);
+		const char *lname = (nid != NID_undef) ? OBJ_nid2ln(nid) : NULL;
+		char oid[128];
+		BIO *bio;
+
+		item = ucv_object_new(vm);
+
+		if (lname && isprint((unsigned char)lname[0])) {
+			ucv_object_add(item, "name", ucv_string_new(lname));
+		}
+		else {
+			OBJ_obj2txt(oid, sizeof(oid), obj, 1);
+			ucv_object_add(item, "name", ucv_string_new(oid));
+		}
+
+		ucv_object_add(item, "critical", ucv_boolean_new(X509_EXTENSION_get_critical(ext)));
+
+		bio = BIO_new(BIO_s_mem());
+
+		if (!bio) {
+			ucv_array_push(rv, item);
+
+			continue;
+		}
+
+		if (X509V3_EXT_print(bio, ext, 0, 0) > 0) {
+			char *data;
+			long len = BIO_get_mem_data(bio, &data);
+
+			ucv_object_add(item, "value", ucv_string_new_length(data, (size_t)(len > 0 ? len : 0)));
+		}
+		else {
+			ASN1_OCTET_STRING *contents = X509_EXTENSION_get_data(ext);
+
+			ucv_object_add(item, "value",
+			                 uc_crypto_hex_encode(contents ? ASN1_STRING_get0_data(contents) : NULL,
+			                                        contents ? (size_t)ASN1_STRING_length(contents) : 0));
+		}
+
+		BIO_free(bio);
+
+		ucv_array_push(rv, item);
+	}
+
+	return rv;
+}
+
+/**
  * Returns the certificate subject in RFC 2253 form.
  *
  * @function module:crypto.Certificate#subject
@@ -3575,6 +3659,7 @@ static const uc_function_list_t cert_fns[] = {
 	{ "checkHost",		uc_crypto_cert_check_host },
 	{ "checkIP",		uc_crypto_cert_check_ip },
 	{ "checkEmail",		uc_crypto_cert_check_email },
+	{ "extensions",		uc_crypto_cert_ext_list },
 	{ "toPEM",			uc_crypto_cert_to_pem },
 };
 
