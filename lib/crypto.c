@@ -3658,6 +3658,11 @@ typedef struct {
 	SSL_CTX *ctx;
 	bool reject_unauthorized;
 	bool request_cert;
+
+	/* The ALPN protocols in wire format.  A context uses them to announce
+	 * protocols when connecting and to select one when accepting. */
+	unsigned char *alpn;
+	size_t alpn_len;
 } uc_tlsctx_t;
 
 /**
@@ -3697,9 +3702,82 @@ uc_crypto_tlsctx_destroy(void *ud)
 	uc_tlsctx_t *c = ud;
 
 	if (c) {
+		/* a context released by TLSSocket close has no SSL_CTX anymore */
 		SSL_CTX_free(c->ctx);
+		free(c->alpn);
 		free(c);
 	}
+}
+
+/* The protocols of the context are preferred over the ones of the peer. */
+static int
+uc_crypto_tls_alpn_select(SSL *ssl, const unsigned char **out, unsigned char *outlen,
+                          const unsigned char *in, unsigned int inlen, void *arg)
+{
+	uc_tlsctx_t *c = arg;
+
+	if (!c->alpn || !c->alpn_len)
+		return SSL_TLSEXT_ERR_NOACK;
+
+	if (SSL_select_next_proto((unsigned char **)out, outlen, c->alpn,
+	                          (unsigned int)c->alpn_len, in, inlen) != OPENSSL_NPN_NEGOTIATED)
+		return SSL_TLSEXT_ERR_NOACK;
+
+	return SSL_TLSEXT_ERR_OK;
+}
+
+/* Encodes a list of protocol names in the length prefixed wire format ALPN
+ * uses and stores it in the context. */
+static bool
+uc_crypto_tls_set_alpn(uc_vm_t *vm, uc_tlsctx_t *c, uc_value_t *protocols)
+{
+	unsigned char *wire;
+	size_t len = 0, pos = 0;
+
+	if (ucv_type(protocols) != UC_ARRAY) {
+		uc_vm_raise_exception(vm, EXCEPTION_TYPE,
+		                      "ALPN protocols must be an array of strings");
+		return false;
+	}
+
+	for (size_t i = 0; i < ucv_array_length(protocols); i++)
+		if (ucv_type(ucv_array_get(protocols, i)) == UC_STRING)
+			len += ucv_string_length(ucv_array_get(protocols, i)) + 1;
+
+	if (!len)
+		return true;
+
+	wire = xalloc(len);
+
+	for (size_t i = 0; i < ucv_array_length(protocols); i++) {
+		uc_value_t *p = ucv_array_get(protocols, i);
+		size_t plen;
+
+		if (ucv_type(p) != UC_STRING)
+			continue;
+
+		plen = ucv_string_length(p);
+
+		if (plen > 255 || plen + pos > len) {
+			free(wire);
+			uc_vm_raise_exception(vm, EXCEPTION_RUNTIME,
+			                      "Invalid ALPN protocol name");
+			return false;
+		}
+
+		wire[pos++] = (unsigned char)plen;
+		memcpy(wire + pos, ucv_string_get(p), plen);
+		pos += plen;
+	}
+
+	free(c->alpn);
+
+	c->alpn = wire;
+	c->alpn_len = pos;
+
+	SSL_CTX_set_alpn_select_cb(c->ctx, uc_crypto_tls_alpn_select, c);
+
+	return true;
 }
 
 static void
@@ -3923,6 +4001,8 @@ uc_crypto_tls_load_key(uc_vm_t *vm, SSL_CTX *ctx, uc_value_t *keyval,
  *   - `requestCert`: request a client certificate in server mode
  *   - `minVersion` / `maxVersion`: `TLSv1`, `TLSv1.1`, `TLSv1.2`, `TLSv1.3`
  *   - `ciphers` / `ciphersuites`: OpenSSL cipher selection strings
+ *   - `alpnProtocols`: preferred application protocols, e.g. `['h2', 'http/1.1']`
+ *   - `verifyDepth`: maximum depth of the peer certificate chain
  *
  * @function module:crypto#createSecureContext
  *
@@ -3961,6 +4041,10 @@ uc_crypto_create_secure_context(uc_vm_t *vm, size_t nargs)
 	c->ctx = ctx;
 	c->reject_unauthorized = true;
 	c->request_cert = false;
+
+	/* the selection callback refers to the context itself, so it can be
+	 * installed once the context structure exists */
+	SSL_CTX_set_alpn_select_cb(ctx, uc_crypto_tls_alpn_select, c);
 
 	if (ucv_type(options) == UC_OBJECT) {
 		c->reject_unauthorized = uc_crypto_get_bool(options,
@@ -4041,6 +4125,27 @@ uc_crypto_create_secure_context(uc_vm_t *vm, size_t nargs)
 			return NULL;
 		}
 #endif
+
+		v = ucv_object_get(options, "verifyDepth", NULL);
+
+		if (ucv_type(v) == UC_INTEGER)
+			SSL_CTX_set_verify_depth(ctx, (int)ucv_int64_get(v));
+
+		v = ucv_object_get(options, "alpnProtocols", NULL);
+
+		if (v && ucv_type(v) != UC_NULL) {
+			if (!uc_crypto_tls_set_alpn(vm, c, v)) {
+				uc_crypto_tlsctx_destroy(c);
+				return NULL;
+			}
+
+			/* the same list is announced by this context when it connects */
+			if (c->alpn_len &&
+			    SSL_CTX_set_alpn_protos(ctx, c->alpn, (unsigned int)c->alpn_len) != 0) {
+				uc_crypto_tlsctx_destroy(c);
+				return NULL;
+			}
+		}
 	}
 
 	return ucv_resource_new(tlsctx_type, c);
@@ -4688,6 +4793,9 @@ uc_crypto_tls_connect(uc_vm_t *vm, size_t nargs)
 	if (!c)
 		crypto_raise(vm, "Invalid TLS context");
 
+	if (!c->ctx)
+		crypto_raise(vm, "The TLS context is closed");
+
 	if (ucv_type(options) != UC_OBJECT)
 		crypto_type_raise(vm, "Connection options must be an object");
 
@@ -4836,6 +4944,9 @@ uc_crypto_tls_accept(uc_vm_t *vm, size_t nargs)
 	if (!c)
 		crypto_raise(vm, "Invalid TLS context");
 
+	if (!c->ctx)
+		crypto_raise(vm, "The TLS context is closed");
+
 	if (nargs > 1 && ucv_type(options) != UC_OBJECT)
 		crypto_type_raise(vm, "Connection options must be an object");
 
@@ -4898,9 +5009,85 @@ uc_crypto_tls_accept(uc_vm_t *vm, size_t nargs)
 	return rv;
 }
 
+/**
+ * Returns the certificate the context presents, if it has one configured.
+ *
+ * @function module:crypto.TLSContext#certificate
+ *
+ * @returns {?module:crypto.Certificate}
+ * The certificate of the context, or `null` when none was configured.
+ */
+static uc_value_t *
+uc_crypto_tlsctx_certificate(uc_vm_t *vm, size_t nargs)
+{
+	uc_tlsctx_t *c = uc_fn_thisval("crypto.TLSContext");
+	X509 *cert;
+	uc_cert_t *cc;
+
+	if (!c)
+		crypto_raise(vm, "Invalid TLS context");
+
+	if (!c->ctx)
+		crypto_raise(vm, "The TLS context is closed");
+
+	cert = SSL_CTX_get0_certificate(c->ctx);
+
+	if (!cert)
+		return NULL;
+
+	/* the certificate belongs to the context which might be released while
+	 * the returned certificate is still referenced */
+	if (!X509_up_ref(cert)) {
+		uc_crypto_raise_openssl(vm, "X509_up_ref");
+		return NULL;
+	}
+
+	cc = xalloc(sizeof(*cc));
+	cc->cert = cert;
+
+	return ucv_resource_new(cert_type, cc);
+}
+
+/**
+ * Releases the TLS context.
+ *
+ * The context becomes unusable for `connect()` and `accept()`.  Connections
+ * established through it are unaffected, they own their TLS state and keep
+ * the underlying context alive themselves.
+ *
+ * @function module:crypto.TLSContext#close
+ *
+ * @returns {boolean}
+ * Whether the context was still open.
+ *
+ * @example
+ * let ctx = crypto.createSecureContext({ ca: caPem });
+ * let sock = ctx.connect({ host: 'example.com', port: 443 });
+ * ctx.close();
+ * sock.write('GET / HTTP/1.0\r\n\r\n');
+ */
+static uc_value_t *
+uc_crypto_tlsctx_close(uc_vm_t *vm, size_t nargs)
+{
+	uc_tlsctx_t *c = uc_fn_thisval("crypto.TLSContext");
+
+	if (!c)
+		crypto_raise(vm, "Invalid TLS context");
+
+	if (!c->ctx)
+		return ucv_boolean_new(false);
+
+	SSL_CTX_free(c->ctx);
+	c->ctx = NULL;
+
+	return ucv_boolean_new(true);
+}
+
 static const uc_function_list_t tlsctx_fns[] = {
 	{ "connect",	uc_crypto_tls_connect },
 	{ "accept",		uc_crypto_tls_accept },
+	{ "certificate",	uc_crypto_tlsctx_certificate },
+	{ "close",			uc_crypto_tlsctx_close },
 };
 
 /**
@@ -5270,6 +5457,35 @@ uc_crypto_tlssock_protocol(uc_vm_t *vm, size_t nargs)
 }
 
 /**
+ * Returns the application protocol negotiated with ALPN.
+ *
+ * @function module:crypto.TLSSocket#alpnProtocol
+ *
+ * @returns {?string}
+ * The selected protocol, or `null` when none was negotiated.
+ */
+static uc_value_t *
+uc_crypto_tlssock_alpn(uc_vm_t *vm, size_t nargs)
+{
+	uc_tlssock_t *s = uc_fn_thisval("crypto.TLSSocket");
+	const unsigned char *data;
+	unsigned int len = 0;
+
+	if (!s || !s->ssl)
+		crypto_raise(vm, "Invalid or closed TLS socket");
+
+	if (!s->connected)
+		return NULL;
+
+	SSL_get0_alpn_selected(s->ssl, &data, &len);
+
+	if (!len)
+		return NULL;
+
+	return ucv_string_new_length((const char *)data, len);
+}
+
+/**
  * Returns information about the negotiated cipher.
  *
  * @function module:crypto.TLSSocket#cipher
@@ -5443,6 +5659,7 @@ static const uc_function_list_t tlssock_fns[] = {
 	{ "close",			uc_crypto_tlssock_close },
 	{ "fileno",			uc_crypto_tlssock_fileno },
 	{ "protocol",		uc_crypto_tlssock_protocol },
+	{ "alpnProtocol",	uc_crypto_tlssock_alpn },
 	{ "cipher",			uc_crypto_tlssock_cipher },
 	{ "peerCertificate",uc_crypto_tlssock_peer_cert },
 	{ "verify",			uc_crypto_tlssock_verify },
