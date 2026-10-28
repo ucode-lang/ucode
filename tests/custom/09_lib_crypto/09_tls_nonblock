@@ -1,0 +1,174 @@
+A TLS socket on a non-blocking descriptor must not block and must not report a
+missing I/O readiness as an error.  The test drives both ends of a non-blocking
+socket pair by hand and verifies that handshakes and writes which cannot finish
+immediately are resumed, that buffered plaintext is reported by pending() and
+that a clean shutdown is distinguishable from a socket which merely has nothing
+to read yet.
+
+-- File cert.pem --
+-----BEGIN CERTIFICATE-----
+MIIDTjCCAjagAwIBAgIUKtPI6cvYdHOLclNdMfCv8A0Ga6IwDQYJKoZIhvcNAQEL
+BQAwGzEZMBcGA1UEAwwQdGVzdC5leGFtcGxlLmNvbTAeFw0yNjEwMjUyMjIyNDZa
+Fw0yNzEwMjUyMjIyNDZaMBsxGTAXBgNVBAMMEHRlc3QuZXhhbXBsZS5jb20wggEi
+MA0GCSqGSIb3DQEBAQUAA4IBDwAwggEKAoIBAQC3FnmKoc0JD876+Ks59zWcyvwF
+Qdqkc2jzmPRfdro08s2Reaq9WpLcMCINAWOwkRMUeep6bU3tINdEw6NrcyqnwRqN
+9RZgiSWp+rfmy7FW33erBAWQjcE82qhTcl0fn+GUfuXjvggNaGJZZRMiOW4deUBV
+Pe/Wc9tRcGJSvPmimj+TA9wmZaY/1Z5U6tDAjaJ/rzPzAg9OYqSKI//ssGlVZkJ2
+Yelic1SMdMhCIgU9i0Qfwu5Yvc1qIXC9eU2022jwlldKUytko9vwIGZd/2Den/m8
+h0dgSjfvb+cwnLc3UjmuPMbgU6qI3XAfIuox8pCbUt2vYrfNOhF1hQ9fvM2VAgMB
+AAGjgYkwgYYwHQYDVR0OBBYEFHa9wraQSVM+XvBqE7aqo0ZZEjrFMB8GA1UdIwQY
+MBaAFHa9wraQSVM+XvBqE7aqo0ZZEjrFMA8GA1UdEwEB/wQFMAMBAf8wMwYDVR0R
+BCwwKoIQdGVzdC5leGFtcGxlLmNvbYcEfwAAAYEQdGVzdEBleGFtcGxlLmNvbTAN
+BgkqhkiG9w0BAQsFAAOCAQEAUwCkou8Zl0mDmz7a4Qm1CUsM5p6NilyKu9tR/UYq
+mADRzRWTQi2w+zDonsqNTP1MAWOihtOw2zCVOG1EY+9dlO30KxeDy5050d+bs59Y
+j3Sp730Gt1KS/wVhInEbu9r76GEIO1PZq7Q4kmtTb1ekS0fPwjSJmTfoS1ifKeqO
+MPYJ7waQ99STgHEm1EhtjSvjaFYNrlynT/eHIO+JDDCSgQE65xiUXn+Tg5IuVe8Q
+EVdm6cyc40Y47HXbIkN1ROXkiY7HTC7XQsdVcII+LssIftYAa6qZZCs/tVPz3iKO
+zZzBmHXFoe1e343swK0MywA8Q+/2e79JUS2jTQYxgX60WA==
+-----END CERTIFICATE-----
+-- End --
+
+-- File key.pem --
+-----BEGIN PRIVATE KEY-----
+MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC3FnmKoc0JD876
++Ks59zWcyvwFQdqkc2jzmPRfdro08s2Reaq9WpLcMCINAWOwkRMUeep6bU3tINdE
+w6NrcyqnwRqN9RZgiSWp+rfmy7FW33erBAWQjcE82qhTcl0fn+GUfuXjvggNaGJZ
+ZRMiOW4deUBVPe/Wc9tRcGJSvPmimj+TA9wmZaY/1Z5U6tDAjaJ/rzPzAg9OYqSK
+I//ssGlVZkJ2Yelic1SMdMhCIgU9i0Qfwu5Yvc1qIXC9eU2022jwlldKUytko9vw
+IGZd/2Den/m8h0dgSjfvb+cwnLc3UjmuPMbgU6qI3XAfIuox8pCbUt2vYrfNOhF1
+hQ9fvM2VAgMBAAECggEAKkScBq9YAJGPvU0ParBxxiLuj+AmM/UY87QKJsfoMTUk
+1EL8cf6pDQBnvAzoEOlNOFr1ERKO/QGp8QwhfDr4TAY+tSsx4VOISHfDYRsBdAbf
+P7IL/tVbGUt5tNogOZ7Vm0y4kh1bCo1gtzaodixACbnmakeESUQyC9kgOe26zBjg
+KFbx8rV9KdOO/pa+pw+LlX4p0zXu87PXw1kVlGsZD4AHGdV+w2Y544d1ThX29fFN
+0Z4gHylflCKEgI/gNbRXz0au5ifq2SJvIBZLZAnsu9FWLp6uzUM/NipfP8rdGUHi
+wS3R6lyseg8MYmtYMWEjt61AWsSg37gLe/faqiKX+QKBgQDiZ65a6OQJ1HhPMGDo
+jHpLb/bVtjIGTZaHYABSBXKmbUwZLtKeLtxhlGFGgeidDUUTZg2jPm8LpFsfJjvE
+VXxSLQa2rZmO2Y9iXq7BR4p+dN/F4kdmZ0ZIPSXMizP2we/OLVcmoKj4t2lyxinE
+ATenNG/l1qhyYuGrzzGp6Q02uwKBgQDPBT7LFcmf80mrBBcrExyrRZBhdoOWdfAp
+oaXp+lDJzMZc9KQ7C3BILrSA8kk59vHUxDMUzTHYUX+mYC0cctHzRaru8A8tDmzl
+AGGluZxuLUcFdWQ7mOinOJLnaNVlqeM3CI1RmfErU04uzAAKzS8Zk4oAiwxONTwW
+IBftvNlP7wKBgAv3fve/J459dH57CCRCiJRELr/NCYfbwgEVye6L6ytwy3zpRKin
+wW5G8X1QkIL8mJIV6tKeEjCDV22mD7Ko8hFF3/z34A304edJKeN9bIySkOFcvHll
+LAnVcZIGKZD5Xzt+mgSoqUW8LA6s+rgpeE+WLfPwDKc/Ir56DR31+4TRAoGAUtF8
+X25l7NE9RWcrhZXtwC7iJbttxQGFhIIgh8wWCcUcDg/oq55V2uqkV3mWBdRexol/
+DfFQ4YMpF/wdz+W3TCUwzsnGqHW+5pYSemQYypLeeLaP1K/FUzB0xJLR3Avs1BVd
+w6lcK8L14g7GbYvMLeUyLilyUM9HLGrGZ9tG7I0CgYEAkHYJLq2uN0DJEo1catI5
+O92YDXHRiCUDiaa+Fk/LBDOprBS62CfE6dhtc4Puc5ZwRHZucKWAnUupmi5gC0ge
+VzMjFSaOWepNNVt269vqlwClCdzAP7VAIUkvd9E/HeHiEHVbR9/UjUU01V/6BOMQ
+tAVj4mQm83DF6VznmK9z+cY=
+-----END PRIVATE KEY-----
+-- End --
+
+-- Args --
+-R
+-- End --
+
+-- Testcase --
+import * as socket from 'socket';
+import * as crypto from 'crypto';
+
+let server = crypto.createSecureContext({
+	cert: `${TESTFILES_PATH}/cert.pem`,
+	key: `${TESTFILES_PATH}/key.pem`,
+});
+
+let client = crypto.createSecureContext({ rejectUnauthorized: false });
+
+let pair = socket.pair(socket.SOCK_STREAM | socket.SOCK_NONBLOCK);
+let conn = client.connect({ socket: pair[0], servername: 'test.example.com', handshake: false });
+let peer = server.accept(pair[1], { handshake: false });
+
+let rounds = 0;
+let done = false;
+
+while (rounds++ < 40) {
+	conn.handshake();
+	peer.handshake();
+
+	if (conn.protocol() != null && peer.protocol() != null) {
+		done = true;
+		break;
+	}
+}
+
+print('deferred handshake: ', done, '\n');
+print('client protocol: ', conn.protocol(), '\n');
+print('server protocol: ', peer.protocol(), '\n');
+
+let payload = '0123456789abcdef';
+
+while (length(payload) < 288 * 1024)
+	payload += payload;
+
+/* the socket buffers are far too small to take this at once */
+let accepted = conn.write(payload);
+let pending = conn.wanted();
+let refused = false;
+
+try {
+	conn.write('more');
+}
+catch (e) {
+	refused = (e.message == 'The TLS socket still has unsent data, flush it first');
+}
+
+let received = 0;
+
+while (received < length(payload)) {
+	let data = peer.read(65536);
+
+	if (data == null)
+		break;
+
+	received += length(data);
+	conn.flush();
+}
+
+print('blocked write accepted: ', accepted, '\n');
+print('blocked write wants: ', pending, '\n');
+print('write while pending refused: ', refused, '\n');
+print('received after flushing: ', received, '\n');
+print('client drained: ', conn.flush() && conn.wanted() == null, '\n');
+
+conn.write('one\ntwo\nthree\n');
+
+let head = peer.read(5);
+let buffered = peer.pending() > 0;
+let rest = '';
+
+while (peer.pending() > 0)
+	rest += peer.read(64);
+
+print('partial read: ', head, '\n');
+print('buffered plaintext reported: ', buffered, '\n');
+print('remaining buffered read: ', rest, '\n');
+
+conn.close();
+
+let eof = peer.read(64);
+let eofwait = peer.wanted();
+
+print('closed connection read: ', eof, '\n');
+print('closed connection wants: ', eofwait, '\n');
+
+peer.close();
+conn.close();
+
+-- Expect stdout --
+deferred handshake: true
+client protocol: TLSv1.3
+server protocol: TLSv1.3
+blocked write accepted: 0
+blocked write wants: write
+write while pending refused: true
+received after flushing: 524288
+client drained: true
+partial read: one
+t
+buffered plaintext reported: true
+remaining buffered read: wo
+three
+
+closed connection read: null
+closed connection wants: null
+-- End --
