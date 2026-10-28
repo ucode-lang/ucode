@@ -1827,6 +1827,38 @@ uc_crypto_key_wrap(uc_vm_t *vm, EVP_PKEY *pkey, bool is_private)
 }
 
 /**
+ * Returns an owned copy of `pkey` containing public key material only.
+ *
+ * The copy is made by re-serializing the SubjectPublicKeyInfo of the key,
+ * which discards any private key material.  Duplicating a key with
+ * EVP_PKEY_dup() would retain the private components, which would allow a
+ * handle presented as a public key to be used for signing.
+ *
+ * On failure NULL is returned and the OpenSSL error queue is left intact
+ * for uc_crypto_raise_openssl().
+ */
+static EVP_PKEY *
+uc_crypto_public_pkey(EVP_PKEY *pkey)
+{
+	EVP_PKEY *pub = NULL;
+	const unsigned char *p;
+	unsigned char *der = NULL;
+	int len;
+
+	len = i2d_PUBKEY(pkey, &der);
+
+	if (len <= 0)
+		return NULL;
+
+	p = der;
+	pub = d2i_PUBKEY(NULL, &p, len);
+
+	OPENSSL_free(der);
+
+	return pub;
+}
+
+/**
  * Returns the key type, either `private` or `public`.
  *
  * @function module:crypto.Key#type
@@ -1950,10 +1982,10 @@ uc_crypto_key_public(uc_vm_t *vm, size_t nargs)
 	if (!k)
 		crypto_raise(vm, "Invalid key object");
 
-	pkey = EVP_PKEY_dup(k->pkey);
+	pkey = uc_crypto_public_pkey(k->pkey);
 
 	if (!pkey) {
-		uc_crypto_raise_openssl(vm, "EVP_PKEY_dup");
+		uc_crypto_raise_openssl(vm, "Unable to extract public key");
 		return NULL;
 	}
 
@@ -2236,6 +2268,9 @@ uc_crypto_create_private_key(uc_vm_t *vm, size_t nargs)
  * The object form accepts `key` (or `pem`) and an optional `format` or `type`
  * of `der`. A certificate resource is also accepted.
  *
+ * The returned key always contains public key material only, even when a
+ * private key is passed in.
+ *
  * @function module:crypto#createPublicKey
  *
  * @param {string|object|module:crypto.Key|module:crypto.Certificate} key
@@ -2248,16 +2283,16 @@ static uc_value_t *
 uc_crypto_create_public_key(uc_vm_t *vm, size_t nargs)
 {
 	uc_value_t *arg = uc_fn_arg(0);
-	EVP_PKEY *pkey = NULL;
+	EVP_PKEY *pkey = NULL, *pub;
 
 	if (ucv_type(arg) == UC_RESOURCE) {
 		uc_key_t *k = ucv_resource_data(arg, "crypto.Key");
 
 		if (k) {
-			pkey = EVP_PKEY_dup(k->pkey);
+			pkey = uc_crypto_public_pkey(k->pkey);
 
 			if (!pkey) {
-				uc_crypto_raise_openssl(vm, "EVP_PKEY_dup");
+				uc_crypto_raise_openssl(vm, "Unable to extract public key");
 				return NULL;
 			}
 
@@ -2286,15 +2321,27 @@ uc_crypto_create_public_key(uc_vm_t *vm, size_t nargs)
 		return NULL;
 
 	if (!owned) {
-		pkey = EVP_PKEY_dup(pkey);
+		/* the key belongs to somebody else, make an owned copy of it */
+		pkey = uc_crypto_public_pkey(pkey);
 
 		if (!pkey) {
-			uc_crypto_raise_openssl(vm, "EVP_PKEY_dup");
+			uc_crypto_raise_openssl(vm, "Unable to extract public key");
 			return NULL;
 		}
+
+		return uc_crypto_key_wrap(vm, pkey, false);
 	}
 
-	return uc_crypto_key_wrap(vm, pkey, false);
+	/* we own the parsed key; replace it with its public-only counterpart */
+	pub = uc_crypto_public_pkey(pkey);
+	EVP_PKEY_free(pkey);
+
+	if (!pub) {
+		uc_crypto_raise_openssl(vm, "Unable to extract public key");
+		return NULL;
+	}
+
+	return uc_crypto_key_wrap(vm, pub, false);
 }
 
 static EVP_PKEY *
@@ -2401,11 +2448,11 @@ uc_crypto_generate_key_pair(uc_vm_t *vm, size_t nargs)
 	if (!pkey)
 		return NULL;
 
-	pub = EVP_PKEY_dup(pkey);
+	pub = uc_crypto_public_pkey(pkey);
 
 	if (!pub) {
 		EVP_PKEY_free(pkey);
-		uc_crypto_raise_openssl(vm, "EVP_PKEY_dup");
+		uc_crypto_raise_openssl(vm, "Unable to extract public key");
 		return NULL;
 	}
 
