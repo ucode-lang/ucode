@@ -44,6 +44,23 @@
  *   let key = crypto.pbkdf2('correct horse', 'salt', 100000, 32, 'sha256');
  *   ```
  *
+ * Data can be sealed for a public key, signed and verified without the
+ * streaming objects too:
+ *
+ *   ```javascript
+ *   import * as crypto from 'crypto';
+ *
+ *   let pair = crypto.generateKeyPair('rsa', { modulusLength: 2048 });
+ *   let sealed = crypto.publicEncrypt(pair.publicKey, 'for the holder of the key');
+ *
+ *   printf('%s\n', crypto.privateDecrypt(pair.privateKey, sealed));
+ *
+ *   let signature = crypto.sign('sha256', 'a statement', pair.privateKey);
+ *
+ *   if (crypto.verify('sha256', 'a statement', pair.publicKey, signature))
+ *     print('signed by the key\n');
+ *   ```
+ *
  * @module crypto
  */
 
@@ -1773,14 +1790,26 @@ uc_crypto_get_pkey(uc_vm_t *vm, uc_value_t *val, bool private_first,
 		uc_value_t *pemval;
 		uc_value_t *passval;
 		uc_value_t *formatval;
+		uc_value_t *inner;
 		const char *pem, *pass = NULL, *format = NULL;
 		size_t len;
 
 		pemval = uc_crypto_object_pem(val, &len);
 
 		if (!pemval) {
+			/* an options object may carry the key handle itself, which is how
+			 * the padding and digest options of a single operation are passed */
+			inner = ucv_object_get(val, "key", NULL);
+
+			if (!inner || ucv_type(inner) == UC_NULL)
+				inner = ucv_object_get(val, "pem", NULL);
+
+			if (ucv_type(inner) == UC_RESOURCE)
+				return uc_crypto_get_pkey(vm, inner, private_first, pkey, owned);
+
 			uc_vm_raise_exception(vm, EXCEPTION_TYPE,
 			                      "Key object requires a 'key' or 'pem' string");
+
 			return false;
 		}
 
@@ -2508,6 +2537,9 @@ uc_crypto_generate_pkey(uc_vm_t *vm, const char *type, uc_value_t *options)
 		uc_value_t *c = ucv_object_get(options, "namedCurve", NULL);
 		int nid;
 
+		if (!c || ucv_type(c) != UC_STRING)
+			c = ucv_object_get(options, "curve", NULL);
+
 		if (ucv_type(c) == UC_STRING)
 			curve = ucv_string_get(c);
 
@@ -2706,6 +2738,23 @@ uc_crypto_sign_digest(const char *name)
 	return uc_crypto_digest(name);
 }
 
+/* EdDSA keys carry their own digest, which no caller may choose. */
+static bool
+uc_crypto_check_sign_digest(uc_vm_t *vm, EVP_PKEY *pkey, const EVP_MD *md)
+{
+	int id = EVP_PKEY_get_base_id(pkey);
+
+	if (md && (id == EVP_PKEY_ED25519 || id == EVP_PKEY_ED448)) {
+		uc_vm_raise_exception(vm, EXCEPTION_RUNTIME,
+		                      "%s keys sign with their own digest, pass null for it",
+		                      uc_crypto_pkey_type_name(id));
+
+		return false;
+	}
+
+	return true;
+}
+
 /**
  * Updates the signer with the given data.
  *
@@ -2782,6 +2831,13 @@ uc_crypto_sign_final(uc_vm_t *vm, size_t nargs)
 
 	if (!uc_crypto_get_pkey(vm, uc_fn_arg(0), true, &pkey, &owned))
 		return NULL;
+
+	if (!uc_crypto_check_sign_digest(vm, pkey, s->md)) {
+		if (owned)
+			EVP_PKEY_free(pkey);
+
+		return NULL;
+	}
 
 	if (!EVP_DigestSignInit(s->ctx, NULL, s->md, NULL, pkey)) {
 		if (owned)
@@ -2953,6 +3009,13 @@ uc_crypto_verify_final(uc_vm_t *vm, size_t nargs)
 
 	if (!uc_crypto_get_pkey(vm, uc_fn_arg(0), false, &pkey, &owned))
 		return NULL;
+
+	if (!uc_crypto_check_sign_digest(vm, pkey, v->md)) {
+		if (owned)
+			EVP_PKEY_free(pkey);
+
+		return NULL;
+	}
 
 	if (!uc_crypto_decode(vm, uc_fn_arg(1), uc_fn_arg(2), "hex",
 	                      &sig, &siglen, &tofree)) {
@@ -4947,6 +5010,464 @@ out:
 
 	return ok ? rv : NULL;
 }
+
+/* === SECTION MARKER === */
+
+/* -------------------------------------------------------------------------
+ * Asymmetric encryption and signatures (Node.js publicEncrypt, sign, verify)
+ * ---------------------------------------------------------------------- */
+
+/* The padding OpenSSL applies when a key encrypts data. */
+static int
+uc_crypto_asym_padding(uc_vm_t *vm, uc_value_t *options, EVP_PKEY_CTX *ctx)
+{
+	uc_value_t *val = options ? uc_crypto_get_string(options, "padding") : NULL;
+	int padding = RSA_PKCS1_OAEP_PADDING;
+
+	if (!val) {
+		if (EVP_PKEY_CTX_set_rsa_padding(ctx, padding) <= 0) {
+			uc_crypto_raise_openssl(vm, "EVP_PKEY_CTX_set_rsa_padding");
+			return -1;
+		}
+
+		return padding;
+	}
+
+	if (!strcasecmp(ucv_string_get(val), "oaep"))
+		padding = RSA_PKCS1_OAEP_PADDING;
+	else if (!strcasecmp(ucv_string_get(val), "pkcs1"))
+		padding = RSA_PKCS1_PADDING;
+	else if (!strcasecmp(ucv_string_get(val), "none"))
+		padding = RSA_NO_PADDING;
+	else {
+		uc_vm_raise_exception(vm, EXCEPTION_RUNTIME, "Unsupported padding '%s'",
+		                      ucv_string_get(val));
+
+		return -1;
+	}
+
+	if (EVP_PKEY_CTX_set_rsa_padding(ctx, padding) <= 0) {
+		uc_crypto_raise_openssl(vm, "EVP_PKEY_CTX_set_rsa_padding");
+		return -1;
+	}
+
+	return padding;
+}
+
+/* The digest of an OAEP wrapped key.  Both the hash of the label and the mask
+ * generating function use it, which is what the option is named after. */
+static bool
+uc_crypto_asym_oaep_hash(uc_vm_t *vm, uc_value_t *options, EVP_PKEY_CTX *ctx, int padding)
+{
+	uc_value_t *val = uc_crypto_get_string(options, "oaepHash");
+	const EVP_MD *md;
+
+	if (padding != RSA_PKCS1_OAEP_PADDING)
+		return true;
+
+	md = uc_crypto_digest(val ? ucv_string_get(val) : "sha256");
+
+	if (!md) {
+		uc_vm_raise_exception(vm, EXCEPTION_RUNTIME,
+		                      "Unknown digest algorithm '%s'",
+		                      val ? ucv_string_get(val) : "sha256");
+
+		return false;
+	}
+
+	if (EVP_PKEY_CTX_set_rsa_oaep_md(ctx, md) <= 0 ||
+	    EVP_PKEY_CTX_set_rsa_mgf1_md(ctx, md) <= 0) {
+		uc_crypto_raise_openssl(vm, "OAEP digest setup");
+		return false;
+	}
+
+	return true;
+}
+
+static uc_value_t *
+uc_crypto_asym_crypt(uc_vm_t *vm, bool encrypt, size_t nargs)
+{
+	uc_value_t *keyval = uc_fn_arg(0);
+	uc_value_t *data = uc_fn_arg(1);
+	uc_value_t *inenc = uc_fn_arg(2);
+	uc_value_t *outenc = encrypt ? uc_fn_arg(3) : uc_fn_arg(3);
+	uc_value_t *options = (ucv_type(keyval) == UC_OBJECT) ? keyval : NULL;
+	EVP_PKEY *pkey = NULL;
+	EVP_PKEY_CTX *ctx = NULL;
+	const unsigned char *in = NULL;
+	unsigned char *in_free = NULL, *out = NULL;
+	size_t inlen = 0, outlen = 0;
+	uc_value_t *rv = NULL;
+	bool owned = false;
+	int padding;
+
+	if (!uc_crypto_get_pkey(vm, keyval, encrypt ? false : true, &pkey, &owned))
+		return NULL;
+
+	if (!uc_crypto_decode(vm, data, inenc, encrypt ? "binary" : "hex", &in, &inlen, &in_free)) {
+		if (owned)
+			EVP_PKEY_free(pkey);
+
+		return NULL;
+	}
+
+	ctx = EVP_PKEY_CTX_new(pkey, NULL);
+
+	if (!ctx) {
+		uc_crypto_raise_openssl(vm, "EVP_PKEY_CTX_new");
+		goto out;
+	}
+
+	if (encrypt ? (EVP_PKEY_encrypt_init(ctx) <= 0)
+	            : (EVP_PKEY_decrypt_init(ctx) <= 0)) {
+		uc_crypto_raise_openssl(vm, encrypt ? "EVP_PKEY_encrypt_init"
+		                                    : "EVP_PKEY_decrypt_init");
+		goto out;
+	}
+
+	padding = uc_crypto_asym_padding(vm, options, ctx);
+
+	if (padding < 0 || !uc_crypto_asym_oaep_hash(vm, options, ctx, padding))
+		goto out;
+
+	if (encrypt ? (EVP_PKEY_encrypt(ctx, NULL, &outlen, in, inlen) <= 0)
+	            : (EVP_PKEY_decrypt(ctx, NULL, &outlen, in, inlen) <= 0)) {
+		uc_crypto_raise_openssl(vm, encrypt ? "The data is too long to encrypt"
+		                                    : "EVP_PKEY_decrypt");
+		goto out;
+	}
+
+	out = xalloc(outlen + 1);
+
+	if (encrypt ? (EVP_PKEY_encrypt(ctx, out, &outlen, in, inlen) <= 0)
+	            : (EVP_PKEY_decrypt(ctx, out, &outlen, in, inlen) <= 0)) {
+		uc_crypto_raise_openssl(vm, encrypt ? "EVP_PKEY_encrypt" : "EVP_PKEY_decrypt");
+
+		free(out);
+		out = NULL;
+
+		goto out;
+	}
+
+	rv = uc_crypto_encode(vm, out, outlen, outenc, encrypt ? "hex" : "binary");
+
+	free(out);
+	out = NULL;
+
+out:
+	if (ctx)
+		EVP_PKEY_CTX_free(ctx);
+
+	if (owned)
+		EVP_PKEY_free(pkey);
+
+	free(in_free);
+
+	return rv;
+}
+
+/**
+ * Encrypts data with the public key of a key pair.
+ *
+ * The key may be given as a Key resource, as a PEM string or as an options
+ * object; the options object also carries the `padding` (`oaep` by default,
+ * `pkcs1` or `none`) and the `oaepHash` (`sha256` by default) the data is
+ * wrapped with.
+ *
+ * Because only RSA keys encrypt data, the sizes are those of the key: an
+ * OAEP wrapped 2048 bit key takes at most 190 bytes per call.  Encrypt longer
+ * data by sealing a random symmetric key, as a hybrid scheme does.
+ *
+ * @function module:crypto#publicEncrypt
+ *
+ * @param {module:crypto.Key|string|object} key
+ * The public key, or an object holding it together with the padding options.
+ *
+ * @param {string} data
+ * The data to encrypt.
+ *
+ * @param {string} [data_encoding]
+ * The encoding of `data` (`binary` by default).
+ *
+ * @param {string} [encoding]
+ * The encoding of the ciphertext (`hex` by default).
+ *
+ * @returns {string}
+ * The ciphertext.
+ *
+ * @example
+ * let pair = crypto.generateKeyPair('rsa');
+ * let seal = crypto.publicEncrypt(pair.publicKey, 'a secret');
+ *
+ * printf('%s\n', crypto.privateDecrypt(pair.privateKey, seal));
+ */
+static uc_value_t *
+uc_crypto_public_encrypt(uc_vm_t *vm, size_t nargs)
+{
+	return uc_crypto_asym_crypt(vm, true, nargs);
+}
+
+/**
+ * Decrypts data with the private key of a key pair.
+ *
+ * The padding and digest options are the ones the data was encrypted with.
+ *
+ * @function module:crypto#privateDecrypt
+ *
+ * @param {module:crypto.Key|string|object} key
+ * The private key, or an object holding it together with the padding options.
+ *
+ * @param {string} data
+ * The ciphertext.
+ *
+ * @param {string} [data_encoding]
+ * The encoding of `data` (`hex` by default).
+ *
+ * @param {string} [encoding]
+ * The encoding of the decrypted data (`binary` by default).
+ *
+ * @returns {string}
+ * The decrypted data.
+ */
+static uc_value_t *
+uc_crypto_private_decrypt(uc_vm_t *vm, size_t nargs)
+{
+	return uc_crypto_asym_crypt(vm, false, nargs);
+}
+
+/**
+ * Signs data in one call.
+ *
+ * A convenience wrapper around `createSign()` for data which is already
+ * complete.  The algorithm is null for the EdDSA keys, which carry their own
+ * digest.
+ *
+ * @function module:crypto#sign
+ *
+ * @param {?string} algorithm
+ * The signature digest algorithm.
+ *
+ * @param {string} data
+ * The data to sign.
+ *
+ * @param {module:crypto.Key|string|object} key
+ * The private key.
+ *
+ * @param {string} [data_encoding]
+ * The encoding of `data` (`binary` by default).
+ *
+ * @param {string} [encoding]
+ * The encoding of the signature (`hex` by default).
+ *
+ * @returns {string}
+ * The signature.
+ *
+ * @example
+ * let pair = crypto.generateKeyPair('ed25519');
+ * let signature = crypto.sign(null, 'a message', pair.privateKey);
+ *
+ * print(crypto.verify(null, 'a message', pair.publicKey, signature), '\n');
+ */
+static uc_value_t *
+uc_crypto_sign_oneshot(uc_vm_t *vm, size_t nargs)
+{
+	uc_value_t *alg = uc_fn_arg(0);
+	uc_value_t *data = uc_fn_arg(1);
+	uc_value_t *keyval = uc_fn_arg(2);
+	uc_value_t *dataenc = uc_fn_arg(3);
+	uc_value_t *enc = uc_fn_arg(4);
+	EVP_PKEY *pkey = NULL;
+	EVP_MD_CTX *ctx = NULL;
+	const EVP_MD *md = NULL;
+	const unsigned char *in = NULL;
+	unsigned char *in_free = NULL, *sig = NULL;
+	size_t inlen = 0, siglen = 0;
+	uc_value_t *rv = NULL;
+	bool owned = false;
+
+	if (alg != NULL && ucv_type(alg) != UC_NULL) {
+		if (ucv_type(alg) != UC_STRING)
+			crypto_type_raise(vm, "Digest algorithm must be a string");
+
+		md = uc_crypto_sign_digest(ucv_string_get(alg));
+
+		if (!md)
+			crypto_raise(vm, "Unknown digest algorithm '%s'", ucv_string_get(alg));
+	}
+
+	if (!uc_crypto_get_pkey(vm, keyval, true, &pkey, &owned))
+		return NULL;
+
+	if (!uc_crypto_check_sign_digest(vm, pkey, md)) {
+		if (owned)
+			EVP_PKEY_free(pkey);
+
+		return NULL;
+	}
+
+	if (!uc_crypto_decode(vm, data, dataenc, "binary", &in, &inlen, &in_free)) {
+		if (owned)
+			EVP_PKEY_free(pkey);
+
+		return NULL;
+	}
+
+	ctx = EVP_MD_CTX_new();
+
+	if (!ctx) {
+		uc_crypto_raise_openssl(vm, "EVP_MD_CTX_new");
+		goto out;
+	}
+
+	if (!EVP_DigestSignInit(ctx, NULL, md, NULL, pkey)) {
+		uc_crypto_raise_openssl(vm, "EVP_DigestSignInit");
+		goto out;
+	}
+
+	if (!EVP_DigestSign(ctx, NULL, &siglen, in, inlen)) {
+		uc_crypto_raise_openssl(vm, "EVP_DigestSign");
+		goto out;
+	}
+
+	sig = xalloc(siglen + 1);
+
+	if (!EVP_DigestSign(ctx, sig, &siglen, in, inlen)) {
+		uc_crypto_raise_openssl(vm, "EVP_DigestSign");
+
+		free(sig);
+		sig = NULL;
+
+		goto out;
+	}
+
+	rv = uc_crypto_encode(vm, sig, siglen, enc, "hex");
+
+	free(sig);
+	sig = NULL;
+
+out:
+	if (ctx)
+		EVP_MD_CTX_free(ctx);
+
+	if (owned)
+		EVP_PKEY_free(pkey);
+
+	free(in_free);
+
+	return rv;
+}
+
+/**
+ * Checks a signature in one call.
+ *
+ * A convenience wrapper around `createVerify()` for data which is already
+ * complete.
+ *
+ * @function module:crypto#verify
+ *
+ * @param {?string} algorithm
+ * The signature digest algorithm.
+ *
+ * @param {string} data
+ * The signed data.
+ *
+ * @param {module:crypto.Key|string|object} key
+ * The public key.
+ *
+ * @param {string} signature
+ * The signature to check.
+ *
+ * @param {string} [data_encoding]
+ * The encoding of `data` (`binary` by default).
+ *
+ * @param {string} [encoding]
+ * The encoding of `signature` (`hex` by default).
+ *
+ * @returns {boolean}
+ * Whether the signature is valid.
+ */
+static uc_value_t *
+uc_crypto_verify_oneshot(uc_vm_t *vm, size_t nargs)
+{
+	uc_value_t *alg = uc_fn_arg(0);
+	uc_value_t *data = uc_fn_arg(1);
+	uc_value_t *keyval = uc_fn_arg(2);
+	uc_value_t *sigval = uc_fn_arg(3);
+	uc_value_t *dataenc = uc_fn_arg(4);
+	uc_value_t *enc = uc_fn_arg(5);
+	EVP_PKEY *pkey = NULL;
+	EVP_MD_CTX *ctx = NULL;
+	const EVP_MD *md = NULL;
+	const unsigned char *in = NULL, *sig = NULL;
+	unsigned char *in_free = NULL, *sig_free = NULL;
+	size_t inlen = 0, siglen = 0;
+	uc_value_t *rv = NULL;
+	bool owned = false;
+
+	if (alg != NULL && ucv_type(alg) != UC_NULL) {
+		if (ucv_type(alg) != UC_STRING)
+			crypto_type_raise(vm, "Digest algorithm must be a string");
+
+		md = uc_crypto_sign_digest(ucv_string_get(alg));
+
+		if (!md)
+			crypto_raise(vm, "Unknown digest algorithm '%s'", ucv_string_get(alg));
+	}
+
+	if (!uc_crypto_get_pkey(vm, keyval, false, &pkey, &owned))
+		return NULL;
+
+	if (!uc_crypto_check_sign_digest(vm, pkey, md)) {
+		if (owned)
+			EVP_PKEY_free(pkey);
+
+		return NULL;
+	}
+
+	if (!uc_crypto_decode(vm, data, dataenc, "binary", &in, &inlen, &in_free)) {
+		if (owned)
+			EVP_PKEY_free(pkey);
+
+		return NULL;
+	}
+
+	if (!uc_crypto_decode(vm, sigval, enc, "hex", &sig, &siglen, &sig_free)) {
+		if (owned)
+			EVP_PKEY_free(pkey);
+
+		free(in_free);
+
+		return NULL;
+	}
+
+	ctx = EVP_MD_CTX_new();
+
+	if (!ctx) {
+		uc_crypto_raise_openssl(vm, "EVP_MD_CTX_new");
+		goto out;
+	}
+
+	if (!EVP_DigestVerifyInit(ctx, NULL, md, NULL, pkey)) {
+		uc_crypto_raise_openssl(vm, "EVP_DigestVerifyInit");
+		goto out;
+	}
+
+	/* the one shot call is the only way to verify an EdDSA signature */
+	rv = ucv_boolean_new(EVP_DigestVerify(ctx, sig, siglen, in, inlen) == 1);
+
+out:
+	if (ctx)
+		EVP_MD_CTX_free(ctx);
+
+	if (owned)
+		EVP_PKEY_free(pkey);
+
+	free(in_free);
+	free(sig_free);
+
+	return rv;
+}
+
 
 /* === SECTION MARKER === */
 
@@ -7499,6 +8020,10 @@ static const uc_function_list_t global_fns[] = {
 	{ "createPrivateKey",uc_crypto_create_private_key },
 	{ "createPublicKey",uc_crypto_create_public_key },
 	{ "parseCertificate",uc_crypto_parse_certificate },
+	{ "publicEncrypt",	uc_crypto_public_encrypt },
+	{ "privateDecrypt",	uc_crypto_private_decrypt },
+	{ "sign",			uc_crypto_sign_oneshot },
+	{ "verify",			uc_crypto_verify_oneshot },
 	{ "createCertificate",uc_crypto_create_certificate },
 	{ "createCertificateRequest",uc_crypto_create_certificate_request },
 	{ "createSecureContext",uc_crypto_create_secure_context },
