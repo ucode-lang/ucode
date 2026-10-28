@@ -1434,8 +1434,11 @@ uc_crypto_cipher_create(uc_vm_t *vm, size_t nargs, bool encrypt)
 			tag_len = (int)ucv_int64_get(tag);
 	}
 
-	if (tag_len < 1 || tag_len > 16)
+	if (tag_len < 1 || tag_len > 16) {
+		free(key_tofree);
+		free(iv_tofree);
 		crypto_raise(vm, "Authentication tag length must be between 1 and 16");
+	}
 
 	c = xalloc(sizeof(*c));
 	c->cipher = cipher;
