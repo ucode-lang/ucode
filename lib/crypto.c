@@ -3727,6 +3727,1227 @@ uc_crypto_parse_certificate(uc_vm_t *vm, size_t nargs)
 	return ucv_resource_new(cert_type, c);
 }
 
+/* -------------------------------------------------------------------------
+ * X.509 certificate creation
+ * ---------------------------------------------------------------------- */
+
+/* Distinguished name fields accepted as shorthands, mapped to the names
+ * OpenSSL expects. */
+static const char *const uc_crypto_dn_fields[][2] = {
+	{ "cn", "CN" },
+	{ "commonname", "CN" },
+	{ "c", "C" },
+	{ "country", "C" },
+	{ "countryname", "C" },
+	{ "l", "L" },
+	{ "locality", "L" },
+	{ "localityname", "L" },
+	{ "st", "ST" },
+	{ "state", "ST" },
+	{ "statename", "ST" },
+	{ "stateorprovincename", "ST" },
+	{ "o", "O" },
+	{ "organization", "O" },
+	{ "organizationname", "O" },
+	{ "ou", "OU" },
+	{ "organizationalunit", "OU" },
+	{ "organizationalunitname", "OU" },
+	{ "email", "emailAddress" },
+	{ "emailaddress", "emailAddress" },
+	{ "dc", "DC" },
+	{ "domaincomponent", "DC" },
+	{ "uid", "UID" },
+	{ "userid", "UID" },
+	{ "sn", "SN" },
+	{ "surname", "SN" },
+	{ "gn", "GN" },
+	{ "givenname", "GN" },
+	{ "t", "T" },
+	{ "title", "T" },
+	{ "initials", "initials" },
+	{ "pseudonym", "pseudonym" },
+	{ "generation", "generationQualifier" },
+	{ "generationqualifier", "generationQualifier" },
+	{ "unstructuredname", "unstructuredName" },
+	{ "unstructuredaddress", "unstructuredAddress" },
+};
+
+/* Maps a distinguished name field onto the name OpenSSL knows.  Names which
+ * are not known are passed through so that object identifiers work as well. */
+static const char *
+uc_crypto_dn_field(const char *name)
+{
+	char lower[64];
+	size_t i, len = strlen(name);
+
+	if (!len || len >= sizeof(lower))
+		return NULL;
+
+	for (i = 0; i < len; i++)
+		lower[i] = (char)tolower((unsigned char)name[i]);
+
+	lower[len] = '\0';
+
+	for (i = 0; i < sizeof(uc_crypto_dn_fields) / sizeof(uc_crypto_dn_fields[0]); i++)
+		if (!strcmp(lower, uc_crypto_dn_fields[i][0]))
+			return uc_crypto_dn_fields[i][1];
+
+	/* pass through anything which looks like a field name or an OID */
+	for (i = 0; i < len; i++)
+		if (!isalnum((unsigned char)lower[i]) && lower[i] != '.' && lower[i] != '-')
+			return NULL;
+
+	return name;
+}
+
+static bool
+uc_crypto_dn_add(uc_vm_t *vm, X509_NAME *name, const char *field, const char *value)
+{
+	const char *mapped = uc_crypto_dn_field(field);
+
+	if (!mapped) {
+		uc_vm_raise_exception(vm, EXCEPTION_TYPE, "Invalid distinguished name field '%s'", field);
+		return false;
+	}
+
+	if (!X509_NAME_add_entry_by_txt(name, mapped, MBSTRING_UTF8,
+	                                (const unsigned char *)value, -1, -1, 0)) {
+		uc_crypto_raise_openssl(vm, "X509_NAME_add_entry_by_txt");
+		return false;
+	}
+
+	return true;
+}
+
+/* The name of this host, used as subject when a certificate is created
+ * without one. */
+static const char *
+uc_crypto_hostname(void)
+{
+	static char host[128];
+	char *domain;
+
+	if (host[0])
+		return host;
+
+	if (gethostname(host, sizeof(host)) <= 0)
+		host[0] = '\0';
+
+	host[sizeof(host) - 1] = '\0';
+
+	/* a local server certifies the bare host name, not its domain */
+	if ((domain = strchr(host, '.')) != NULL)
+		*domain = '\0';
+
+	if (!host[0])
+		strcpy(host, "localhost");
+
+	return host;
+}
+
+/* Builds a distinguished name from an object mapping fields to values. */
+static X509_NAME *
+uc_crypto_x509_name(uc_vm_t *vm, uc_value_t *fields)
+{
+	X509_NAME *name;
+
+	if (ucv_type(fields) != UC_OBJECT) {
+		uc_vm_raise_exception(vm, EXCEPTION_TYPE, "Distinguished name fields must be an object");
+		return NULL;
+	}
+
+	name = X509_NAME_new();
+
+	if (!name) {
+		uc_crypto_raise_openssl(vm, "X509_NAME_new");
+		return NULL;
+	}
+
+	ucv_object_foreach(fields, field, value) {
+		if (ucv_type(value) != UC_STRING) {
+			uc_vm_raise_exception(vm, EXCEPTION_TYPE,
+			                      "Distinguished name field '%s' must be a string", field);
+			X509_NAME_free(name);
+			return NULL;
+		}
+
+		if (!uc_crypto_dn_add(vm, name, field, ucv_string_get(value))) {
+			X509_NAME_free(name);
+			return NULL;
+		}
+	}
+
+	return name;
+}
+
+/* The subject of a certificate or request, either a common name or an object
+ * of distinguished name fields, defaulting to the name of this host. */
+static X509_NAME *
+uc_crypto_x509_subject(uc_vm_t *vm, uc_value_t *options)
+{
+	uc_value_t *spec = ucv_object_get(options, "subject", NULL);
+
+	if (!spec || ucv_type(spec) == UC_NULL)
+		spec = ucv_string_new(uc_crypto_hostname());
+
+	if (ucv_type(spec) == UC_STRING) {
+		X509_NAME *name = X509_NAME_new();
+
+		if (!name) {
+			uc_crypto_raise_openssl(vm, "X509_NAME_new");
+			return NULL;
+		}
+
+		if (!uc_crypto_dn_add(vm, name, "CN", ucv_string_get(spec))) {
+			X509_NAME_free(name);
+			return NULL;
+		}
+
+		return name;
+	}
+
+	if (ucv_type(spec) == UC_OBJECT)
+		return uc_crypto_x509_name(vm, spec);
+
+	uc_vm_raise_exception(vm, EXCEPTION_TYPE,
+	                      "Subject must be a common name or an object of name fields");
+
+	return NULL;
+}
+
+/* The text of an extension, composed from a string or an array of strings. */
+static uc_value_t *
+uc_crypto_ext_text(uc_vm_t *vm, uc_value_t *val)
+{
+	uc_stringbuf_t *buf;
+	size_t i;
+
+	if (ucv_type(val) == UC_STRING)
+		return ucv_get(val);
+
+	if (ucv_type(val) != UC_ARRAY) {
+		uc_vm_raise_exception(vm, EXCEPTION_TYPE,
+		                      "Extension values must be strings or arrays of strings");
+		return NULL;
+	}
+
+	buf = ucv_stringbuf_new();
+
+	for (i = 0; i < ucv_array_length(val); i++) {
+		uc_value_t *item = ucv_array_get(val, i);
+
+		if (ucv_type(item) != UC_STRING) {
+			ucv_stringbuf_finish(buf);
+			uc_vm_raise_exception(vm, EXCEPTION_TYPE,
+			                      "Extension values must be strings or arrays of strings");
+			return NULL;
+		}
+
+		if (i)
+			ucv_stringbuf_append(buf, ", ");
+
+		ucv_stringbuf_addstr(buf, ucv_string_get(item), ucv_string_length(item));
+	}
+
+	return ucv_stringbuf_finish(buf);
+}
+
+static bool
+uc_crypto_ext_add(uc_vm_t *vm, X509V3_CTX *v3, STACK_OF(X509_EXTENSION) *exts,
+                const char *name, const char *text)
+{
+	X509_EXTENSION *ext = X509V3_EXT_nconf(NULL, v3, name, text);
+
+	if (!ext) {
+		unsigned long err = ERR_get_error();
+		char reason[128] = "";
+
+		if (err)
+			ERR_error_string_n(err, reason, sizeof(reason));
+
+		ERR_clear_error();
+
+		uc_vm_raise_exception(vm, EXCEPTION_RUNTIME,
+		                      "Invalid certificate extension '%s': %s", name, reason);
+
+		return false;
+	}
+
+	sk_X509_EXTENSION_push(exts, ext);
+
+	return true;
+}
+
+/* Checks whether an extension was added already, so that defaults and the
+ * extensions of a request cannot repeat what was asked for explicitly. */
+static bool
+uc_crypto_ext_seen(STACK_OF(X509_EXTENSION) *exts, const ASN1_OBJECT *obj)
+{
+	int i;
+
+	for (i = 0; i < sk_X509_EXTENSION_num(exts); i++)
+		if (OBJ_cmp(X509_EXTENSION_get_object(sk_X509_EXTENSION_value(exts, i)), obj) == 0)
+			return true;
+
+	return false;
+}
+
+static bool
+uc_crypto_ext_seen_name(STACK_OF(X509_EXTENSION) *exts, const char *name)
+{
+	ASN1_OBJECT *obj = OBJ_txt2obj(name, 0);
+	bool seen;
+
+	if (!obj)
+		return false;
+
+	seen = uc_crypto_ext_seen(exts, obj);
+	ASN1_OBJECT_free(obj);
+
+	return seen;
+}
+
+static bool
+uc_crypto_ext_default(uc_vm_t *vm, X509V3_CTX *v3, STACK_OF(X509_EXTENSION) *exts,
+                    const char *name, const char *text)
+{
+	if (uc_crypto_ext_seen_name(exts, name))
+		return true;
+
+	return uc_crypto_ext_add(vm, v3, exts, name, text);
+}
+
+/* An extension taken from an option, an extension name which is not present
+ * adds nothing. */
+static bool
+uc_crypto_ext_option(uc_vm_t *vm, X509V3_CTX *v3, STACK_OF(X509_EXTENSION) *exts,
+                   uc_value_t *options, const char *name)
+{
+	uc_value_t *val = ucv_object_get(options, name, NULL);
+	uc_value_t *text;
+	bool ok = true;
+
+	if (!val || ucv_type(val) == UC_NULL)
+		return true;
+
+	text = uc_crypto_ext_text(vm, val);
+
+	if (!text)
+		return false;
+
+	ok = uc_crypto_ext_add(vm, v3, exts, name, ucv_string_get(text));
+
+	ucv_put(text);
+
+	return ok;
+}
+
+/* One entry of a subjectAltName.  Names and addresses get the general name
+ * prefix they need, an entry which already carries an alphabetic prefix is
+ * taken as it is. */
+static void
+uc_crypto_alt_name(uc_stringbuf_t *buf, const char *name)
+{
+	const char *colon = strchr(name, ':');
+	unsigned char raw[16];
+	const char *p;
+
+	if (colon != NULL && colon > name) {
+		for (p = name; p < colon; p++)
+			if (!isalpha((unsigned char)*p))
+				break;
+
+		if (p == colon) {
+			ucv_stringbuf_addstr(buf, name, strlen(name));
+
+			return;
+		}
+	}
+
+	if (inet_pton(AF_INET, name, raw) == 1 || inet_pton(AF_INET6, name, raw) == 1)
+		ucv_stringbuf_append(buf, "IP:");
+	else if (strchr(name, '@') != NULL)
+		ucv_stringbuf_append(buf, "email:");
+	else
+		ucv_stringbuf_append(buf, "DNS:");
+
+	ucv_stringbuf_addstr(buf, name, strlen(name));
+}
+
+static bool
+uc_crypto_ext_alt_names(uc_vm_t *vm, X509V3_CTX *v3, STACK_OF(X509_EXTENSION) *exts,
+                      uc_value_t *options)
+{
+	uc_value_t *val = ucv_object_get(options, "altNames", NULL);
+	uc_stringbuf_t *buf;
+	uc_value_t *str;
+	size_t i, count;
+	bool ok = true;
+
+	if (!val || ucv_type(val) == UC_NULL)
+		val = ucv_object_get(options, "subjectAltName", NULL);
+
+	if (!val || ucv_type(val) == UC_NULL)
+		return true;
+
+	if (ucv_type(val) != UC_ARRAY && ucv_type(val) != UC_STRING) {
+		uc_vm_raise_exception(vm, EXCEPTION_TYPE,
+		                      "Alternative names must be a string or an array of strings");
+		return false;
+	}
+
+	buf = ucv_stringbuf_new();
+
+	if (ucv_type(val) == UC_STRING) {
+		uc_crypto_alt_name(buf, ucv_string_get(val));
+	}
+	else {
+		count = ucv_array_length(val);
+
+		for (i = 0; i < count; i++) {
+			uc_value_t *item = ucv_array_get(val, i);
+
+			if (ucv_type(item) != UC_STRING) {
+				ucv_stringbuf_finish(buf);
+				uc_vm_raise_exception(vm, EXCEPTION_TYPE,
+				                      "Alternative names must be strings");
+				return false;
+			}
+
+			if (i)
+				ucv_stringbuf_append(buf, ", ");
+
+			uc_crypto_alt_name(buf, ucv_string_get(item));
+		}
+	}
+
+	str = ucv_stringbuf_finish(buf);
+
+	if (!str)
+		return false;
+
+	ok = uc_crypto_ext_add(vm, v3, exts, "subjectAltName", ucv_string_get(str));
+
+	ucv_put(str);
+
+	return ok;
+}
+
+/* Collects the extensions a certificate or request should carry.  Extensions
+ * requested explicitly come first, inherited ones are added only when they do
+ * not repeat a request and `isCA` replaces them with what an authority needs. */
+static STACK_OF(X509_EXTENSION) *
+uc_crypto_ext_list(uc_vm_t *vm, X509V3_CTX *v3, uc_value_t *options,
+                   STACK_OF(X509_EXTENSION) *inherited, bool is_ca, bool signed_by_ca)
+{
+	uc_value_t *exts = ucv_object_get(options, "extensions", NULL);
+	STACK_OF(X509_EXTENSION) *rv;
+	bool failed = false;
+	int i;
+
+	rv = sk_X509_EXTENSION_new_null();
+
+	if (!rv) {
+		uc_crypto_raise_openssl(vm, "sk_X509_EXTENSION_new_null");
+		return NULL;
+	}
+
+	if (exts && ucv_type(exts) != UC_OBJECT) {
+		uc_vm_raise_exception(vm, EXCEPTION_TYPE, "Extensions must be an object");
+		sk_X509_EXTENSION_free(rv);
+		return NULL;
+	}
+
+	if (exts) {
+		ucv_object_foreach(exts, name, value) {
+			uc_value_t *text = uc_crypto_ext_text(vm, value);
+
+			if (!text) {
+				failed = true;
+				break;
+			}
+
+			failed = !uc_crypto_ext_add(vm, v3, rv, name, ucv_string_get(text));
+
+			ucv_put(text);
+
+			if (failed)
+				break;
+		}
+	}
+
+	if (!failed)
+		failed = !uc_crypto_ext_alt_names(vm, v3, rv, options);
+
+	if (!failed)
+		failed = !uc_crypto_ext_option(vm, v3, rv, options, "keyUsage");
+
+	if (!failed)
+		failed = !uc_crypto_ext_option(vm, v3, rv, options, "extendedKeyUsage");
+
+	if (!failed && is_ca) {
+		failed = !uc_crypto_ext_default(vm, v3, rv, "basicConstraints", "critical, CA:TRUE") ||
+		         !uc_crypto_ext_default(vm, v3, rv, "keyUsage", "critical, keyCertSign, cRLSign");
+	}
+
+	/* the issuer decides which of the requested extensions it grants, so the
+	 * ones asked for in a request are copied last */
+	if (!failed && inherited) {
+		for (i = 0; i < sk_X509_EXTENSION_num(inherited); i++) {
+			X509_EXTENSION *ext = sk_X509_EXTENSION_value(inherited, i);
+
+			if (uc_crypto_ext_seen(rv, X509_EXTENSION_get_object(ext)))
+				continue;
+
+			ext = X509_EXTENSION_dup(ext);
+
+			if (!ext) {
+				uc_crypto_raise_openssl(vm, "X509_EXTENSION_dup");
+				failed = true;
+				break;
+			}
+
+			sk_X509_EXTENSION_push(rv, ext);
+		}
+	}
+
+	if (!failed)
+		failed = !uc_crypto_ext_default(vm, v3, rv, "subjectKeyIdentifier", "hash");
+
+	if (!failed && signed_by_ca)
+		failed = !uc_crypto_ext_default(vm, v3, rv, "authorityKeyIdentifier", "keyid:always");
+
+	if (failed) {
+		sk_X509_EXTENSION_pop_free(rv, X509_EXTENSION_free);
+		return NULL;
+	}
+
+	return rv;
+}
+
+/* Whether a key carries private key material.
+ *
+ * OpenSSL names the private component after the algorithm, a key which was
+ * loaded from its SubjectPublicKeyInfo has none of them. */
+static bool
+uc_crypto_pkey_is_private(EVP_PKEY *pkey)
+{
+	BIGNUM *bn = NULL;
+	unsigned char oct[64];
+	size_t len = 0;
+	bool priv;
+
+	priv = (EVP_PKEY_get_bn_param(pkey, OSSL_PKEY_PARAM_PRIV_KEY, &bn) == 1 && bn != NULL) ||
+	       (EVP_PKEY_get_bn_param(pkey, OSSL_PKEY_PARAM_RSA_D, &bn) == 1 && bn != NULL);
+
+	if (bn) {
+		BN_free(bn);
+		bn = NULL;
+	}
+
+	if (!priv)
+		priv = EVP_PKEY_get_octet_string_param(pkey, OSSL_PKEY_PARAM_PRIV_KEY,
+		                                       oct, sizeof(oct), &len) == 1 && len > 0;
+
+	ERR_clear_error();
+
+	return priv;
+}
+
+/* The validity of a certificate, `days` after `notBefore` unless `notAfter`
+ * gives an end. */
+static bool
+uc_crypto_cert_lifetime(uc_vm_t *vm, X509 *cert, uc_value_t *options)
+{
+	uc_value_t *from = ucv_object_get(options, "notBefore", NULL);
+	uc_value_t *until = ucv_object_get(options, "notAfter", NULL);
+	uc_value_t *days = ucv_object_get(options, "days", NULL);
+	time_t start = time(NULL), end;
+	long span = 365;
+
+	if (!from || ucv_type(from) == UC_NULL)
+		;
+	else if (ucv_type(from) == UC_INTEGER)
+		start = (time_t)ucv_int64_get(from);
+	else {
+		uc_vm_raise_exception(vm, EXCEPTION_TYPE, "notBefore must be a timestamp");
+		return false;
+	}
+
+	if (!days || ucv_type(days) == UC_NULL)
+		;
+	else if (ucv_type(days) == UC_INTEGER)
+		span = (long)ucv_int64_get(days);
+	else {
+		uc_vm_raise_exception(vm, EXCEPTION_TYPE, "days must be a number");
+		return false;
+	}
+
+	if (!until || ucv_type(until) == UC_NULL)
+		end = start + span * 86400;
+	else if (ucv_type(until) == UC_INTEGER)
+		end = (time_t)ucv_int64_get(until);
+	else {
+		uc_vm_raise_exception(vm, EXCEPTION_TYPE, "notAfter must be a timestamp");
+		return false;
+	}
+
+	if (span < 0 || end <= start) {
+		uc_vm_raise_exception(vm, EXCEPTION_RUNTIME, "The certificate validity is empty");
+		return false;
+	}
+
+	if (!ASN1_TIME_adj(X509_getm_notBefore(cert), start, 0, 0) ||
+	    !ASN1_TIME_adj(X509_getm_notAfter(cert), end, 0, 0)) {
+		uc_crypto_raise_openssl(vm, "ASN1_TIME_adj");
+		return false;
+	}
+
+	return true;
+}
+
+/* The serial number of a certificate, random unless one was requested. */
+static bool
+uc_crypto_cert_serial_number(uc_vm_t *vm, uc_value_t *options, ASN1_INTEGER *serial)
+{
+	uc_value_t *val = ucv_object_get(options, "serial", NULL);
+	unsigned char buf[8];
+	uint64_t num;
+
+	if (!val || ucv_type(val) == UC_NULL) {
+		if (RAND_bytes(buf, sizeof(buf)) != 1) {
+			ASN1_INTEGER_set_uint64(serial, (uint64_t)time(NULL));
+
+			return true;
+		}
+
+		memcpy(&num, buf, sizeof(num));
+
+		/* a serial which is neither negative nor zero reads back cleanly */
+		num &= 0x7fffffffffffffffull;
+
+		ASN1_INTEGER_set_uint64(serial, num ? num : 1);
+
+		return true;
+	}
+
+	if (ucv_type(val) != UC_INTEGER) {
+		uc_vm_raise_exception(vm, EXCEPTION_TYPE, "serial must be a number");
+
+		return false;
+	}
+
+	num = (uint64_t)ucv_int64_get(val);
+
+	if (num == 0 || num > 0x7fffffffffffffffull) {
+		uc_vm_raise_exception(vm, EXCEPTION_RUNTIME, "serial must be between 1 and 2^63-1");
+
+		return false;
+	}
+
+	ASN1_INTEGER_set_uint64(serial, num);
+
+	return true;
+}
+
+/* The key a certificate or request is created for, generated unless one was
+ * given.  Keys which cannot sign cannot certify anything. */
+static EVP_PKEY *
+uc_crypto_cert_subject_key(uc_vm_t *vm, uc_value_t *options, bool *owned)
+{
+	uc_value_t *key = ucv_object_get(options, "key", NULL);
+	uc_value_t *type;
+	EVP_PKEY *pkey = NULL;
+
+	*owned = false;
+
+	if (key && ucv_type(key) != UC_NULL) {
+		if (!uc_crypto_get_pkey(vm, key, true, &pkey, owned))
+			return NULL;
+	}
+	else {
+		type = uc_crypto_get_string(options, "type");
+		pkey = uc_crypto_generate_pkey(vm, type ? ucv_string_get(type) : "ec", options);
+
+		if (!pkey)
+			return NULL;
+
+		*owned = true;
+	}
+
+	switch (EVP_PKEY_get_base_id(pkey)) {
+	case EVP_PKEY_X25519:
+	case EVP_PKEY_X448:
+	case EVP_PKEY_DH:
+		uc_vm_raise_exception(vm, EXCEPTION_RUNTIME,
+			"Keys of type %s cannot sign, use rsa, ec, dsa or ed25519",
+			uc_crypto_pkey_type_name(EVP_PKEY_get_base_id(pkey)));
+
+		if (*owned)
+			EVP_PKEY_free(pkey);
+
+		return NULL;
+
+	default:
+		return pkey;
+	}
+}
+
+/* The digest a certificate is signed with.  EdDSA keys carry their own digest
+ * and reject an explicit one. */
+static const EVP_MD *
+uc_crypto_cert_digest(uc_vm_t *vm, EVP_PKEY *pkey, uc_value_t *options)
+{
+	uc_value_t *alg = uc_crypto_get_string(options, "digest");
+	const EVP_MD *md;
+	int id = EVP_PKEY_get_base_id(pkey);
+
+	if (id == EVP_PKEY_ED25519 || id == EVP_PKEY_ED448) {
+		if (alg) {
+			uc_vm_raise_exception(vm, EXCEPTION_RUNTIME,
+			                      "%s keys sign with their own digest",
+			                      uc_crypto_pkey_type_name(id));
+
+			return NULL;
+		}
+
+		return NULL;
+	}
+
+	if (!alg)
+		return EVP_sha256();
+
+	md = uc_crypto_digest(ucv_string_get(alg));
+
+	if (!md) {
+		uc_vm_raise_exception(vm, EXCEPTION_RUNTIME,
+		                      "Unknown digest algorithm '%s'", ucv_string_get(alg));
+
+		return NULL;
+	}
+
+	return md;
+}
+
+static X509_REQ *
+uc_crypto_parse_request(uc_vm_t *vm, uc_value_t *val)
+{
+	uc_value_t *pemval = NULL;
+	const char *pem;
+	size_t len;
+	BIO *bio;
+	X509_REQ *req;
+
+	if (ucv_type(val) == UC_STRING) {
+		pem = ucv_string_get(val);
+		len = ucv_string_length(val);
+	}
+	else if (ucv_type(val) == UC_OBJECT) {
+		pemval = uc_crypto_object_pem(val, &len);
+
+		if (!pemval) {
+			uc_vm_raise_exception(vm, EXCEPTION_TYPE,
+			                      "Request object requires a 'pem' or 'request' string");
+			return NULL;
+		}
+
+		pem = ucv_string_get(pemval);
+	}
+	else {
+		uc_vm_raise_exception(vm, EXCEPTION_TYPE, "Request must be a PEM string");
+		return NULL;
+	}
+
+	bio = BIO_new_mem_buf(pem, (int)len);
+
+	if (!bio) {
+		uc_crypto_raise_openssl(vm, "BIO_new_mem_buf");
+		return NULL;
+	}
+
+	req = PEM_read_bio_X509_REQ(bio, NULL, NULL, NULL);
+	BIO_free(bio);
+
+	if (!req) {
+		uc_crypto_raise_openssl(vm, "Unable to parse certificate request");
+		return NULL;
+	}
+
+	return req;
+}
+
+static uc_value_t *
+uc_crypto_pem_request(uc_vm_t *vm, X509_REQ *req)
+{
+	BIO *bio = BIO_new(BIO_s_mem());
+	char *data;
+	long len;
+	uc_value_t *rv = NULL;
+
+	if (!bio) {
+		uc_crypto_raise_openssl(vm, "BIO_new");
+		return NULL;
+	}
+
+	if (!PEM_write_bio_X509_REQ(bio, req)) {
+		BIO_free(bio);
+		uc_crypto_raise_openssl(vm, "PEM_write_bio_X509_REQ");
+		return NULL;
+	}
+
+	len = BIO_get_mem_data(bio, &data);
+
+	if (len > 0)
+		rv = ucv_string_new_length(data, (size_t)len);
+
+	BIO_free(bio);
+
+	return rv;
+}
+
+/**
+ * Creates an X.509 certificate.
+ *
+ * Without `issuer` the certificate is self signed, with an issuer certificate
+ * and the `issuerKey` signing with it it is signed by them, which is enough
+ * for a small private authority.  A `request` turns a certificate signing
+ * request into a certificate, its subject, public key and extensions are taken
+ * over unless the options ask for something else.  Since a request carries
+ * public key material only, creating a certificate from one always needs an
+ * `issuerKey` to sign it with.
+ *
+ * The certified key is either given as `key` or generated from `type` and the
+ * key generation options, `ec` on the `prime256v1` curve by default.  The
+ * `subject` is a common name or an object of distinguished name fields and
+ * defaults to the name of this host.
+ *
+ * The validity spans `days` (365 by default) from `notBefore` unless `notAfter`
+ * gives an end, the `serial` is random unless a number is given.
+ *
+ * Extensions are given as `extensions` mapping names to OpenSSL extension
+ * values, `altNames` composes a subjectAltName from host names and addresses,
+ * `isCA` makes the certificate a certificate authority and `keyUsage` as well
+ * as `extendedKeyUsage` are shorthands for their extensions.  A
+ * `subjectKeyIdentifier` is always added, an `authorityKeyIdentifier`
+ * whenever a signing certificate was given.
+ *
+ * @function module:crypto#createCertificate
+ *
+ * @param {object} [options]
+ * Certificate options.
+ *
+ * @returns {object}
+ * An object with `certificate`, `privateKey` and `publicKey` members.  The
+ * private key is null when the certificate was created from a request, since
+ * the request only carries public key material.
+ *
+ * @example
+ * let ca = crypto.createCertificate({ subject: 'test-ca', isCA: true, days: 3650 });
+ *
+ * let srv = crypto.createCertificate({
+ * 	subject: { CN: 'api.example.com' },
+ * 	altNames: ['api.example.com', '127.0.0.1'],
+ * 	issuer: ca.certificate,
+ * 	issuerKey: ca.privateKey,
+ * 	days: 90,
+ * });
+ *
+ * let ctx = crypto.createSecureContext({
+ * 	cert: srv.certificate.toPEM(),
+ * 	key: srv.privateKey.export(),
+ * 	ca: ca.certificate.toPEM(),
+ * });
+ */
+static uc_value_t *
+uc_crypto_create_certificate(uc_vm_t *vm, size_t nargs)
+{
+	uc_value_t *options = uc_fn_arg(0);
+	uc_value_t *rv = NULL;
+	uc_value_t *issuerval, *issuerkeyval, *requestval;
+	EVP_PKEY *subjectkey = NULL, *signkey = NULL;
+	EVP_PKEY *privcopy = NULL, *pubcopy = NULL;
+	bool subjectkey_owned = false, signkey_owned = false;
+	X509 *cert = NULL, *issuer = NULL;
+	X509_REQ *req = NULL;
+	X509_NAME *subject = NULL;
+	STACK_OF(X509_EXTENSION) *exts = NULL, *reqexts = NULL;
+	bool issuer_owned = false, is_ca = false, ok = true;
+
+	if (options == NULL || ucv_type(options) == UC_NULL)
+		options = ucv_object_new(vm);
+	else if (ucv_type(options) != UC_OBJECT)
+		crypto_type_raise(vm, "Certificate options must be an object");
+
+	is_ca = uc_crypto_get_bool(options, "isCA", false) || uc_crypto_get_bool(options, "ca", false);
+
+	issuerval = ucv_object_get(options, "issuer", NULL);
+	issuerkeyval = ucv_object_get(options, "issuerKey", NULL);
+	requestval = ucv_object_get(options, "request", NULL);
+
+	if (!issuerval || ucv_type(issuerval) == UC_NULL)
+		issuerval = NULL;
+
+	if (!issuerkeyval || ucv_type(issuerkeyval) == UC_NULL)
+		issuerkeyval = NULL;
+
+	if (!requestval || ucv_type(requestval) == UC_NULL)
+		requestval = NULL;
+
+	if (issuerval && !issuerkeyval) {
+		uc_vm_raise_exception(vm, EXCEPTION_RUNTIME,
+			"An issuer certificate requires the issuerKey signing with it");
+
+		return NULL;
+	}
+
+	if (requestval) {
+		req = uc_crypto_parse_request(vm, requestval);
+
+		if (!req)
+			return NULL;
+
+		if (!issuerkeyval) {
+			uc_vm_raise_exception(vm, EXCEPTION_RUNTIME,
+				"A certificate created from a request requires the key signing it");
+
+			X509_REQ_free(req);
+			return NULL;
+		}
+
+		subjectkey = X509_REQ_get0_pubkey(req);
+
+		if (!subjectkey) {
+			uc_crypto_raise_openssl(vm, "X509_REQ_get0_pubkey");
+			X509_REQ_free(req);
+			return NULL;
+		}
+
+		if (X509_REQ_verify(req, subjectkey) != 1) {
+			uc_vm_raise_exception(vm, EXCEPTION_RUNTIME,
+			                      "The signature of the request does not match its public key");
+
+			X509_REQ_free(req);
+			return NULL;
+		}
+	}
+	else {
+		subjectkey = uc_crypto_cert_subject_key(vm, options, &subjectkey_owned);
+
+		if (!subjectkey)
+			return NULL;
+	}
+
+	cert = X509_new();
+
+	if (!cert) {
+		uc_crypto_raise_openssl(vm, "X509_new");
+		ok = false;
+		goto out;
+	}
+
+	if (requestval)
+		subject = X509_REQ_get_subject_name(req);
+	else
+		subject = uc_crypto_x509_subject(vm, options);
+
+	if (!subject) {
+		ok = false;
+		goto out;
+	}
+
+	if (!uc_crypto_cert_serial_number(vm, options, X509_get_serialNumber(cert))) {
+		ok = false;
+		goto out;
+	}
+
+	if (!X509_set_version(cert, 2) ||
+	    !uc_crypto_cert_lifetime(vm, cert, options) ||
+	    !X509_set_subject_name(cert, subject) ||
+	    !X509_set_pubkey(cert, subjectkey)) {
+		ok = false;
+		goto out;
+	}
+
+	if (issuerkeyval) {
+		if (issuerval && ucv_type(issuerval) == UC_RESOURCE) {
+			uc_cert_t *c = ucv_resource_data(issuerval, "crypto.Certificate");
+
+			if (!c) {
+				uc_vm_raise_exception(vm, EXCEPTION_TYPE,
+				                      "The issuer must be a Certificate or a PEM string");
+
+				ok = false;
+				goto out;
+			}
+
+			issuer = c->cert;
+		}
+		else if (issuerval && ucv_type(issuerval) == UC_STRING) {
+			BIO *bio = BIO_new_mem_buf(ucv_string_get(issuerval),
+			                            (int)ucv_string_length(issuerval));
+
+			if (!bio) {
+				uc_crypto_raise_openssl(vm, "BIO_new_mem_buf");
+				ok = false;
+				goto out;
+			}
+
+			issuer = PEM_read_bio_X509(bio, NULL, NULL, NULL);
+			BIO_free(bio);
+
+			if (!issuer) {
+				uc_crypto_raise_openssl(vm, "Unable to parse the issuer certificate");
+				ok = false;
+				goto out;
+			}
+
+			issuer_owned = true;
+		}
+		else if (issuerval) {
+			uc_vm_raise_exception(vm, EXCEPTION_TYPE,
+			                      "The issuer must be a Certificate or a PEM string");
+
+			ok = false;
+			goto out;
+		}
+
+		if (!uc_crypto_get_pkey(vm, issuerkeyval, true, &signkey, &signkey_owned)) {
+			ok = false;
+			goto out;
+		}
+
+		if (!uc_crypto_pkey_is_private(signkey)) {
+			uc_vm_raise_exception(vm, EXCEPTION_RUNTIME,
+			                      "The issuer key must contain private key material");
+
+			ok = false;
+			goto out;
+		}
+	}
+	else {
+		signkey = subjectkey;
+	}
+
+	if (!X509_set_issuer_name(cert, issuer ? X509_get_subject_name(issuer) : subject)) {
+		ok = false;
+		goto out;
+	}
+
+	if (req) {
+		reqexts = X509_REQ_get_extensions(req);
+
+		if (!reqexts)
+			ERR_clear_error();
+	}
+
+	{
+		X509V3_CTX v3;
+
+		X509V3_set_ctx(&v3, issuer ? issuer : cert, cert, NULL, NULL, 0);
+
+		exts = uc_crypto_ext_list(vm, &v3, options, reqexts, is_ca, issuer != NULL);
+
+		if (!exts) {
+			ok = false;
+			goto out;
+		}
+	}
+
+	for (int i = 0; i < sk_X509_EXTENSION_num(exts); i++) {
+		if (!X509_add_ext(cert, sk_X509_EXTENSION_value(exts, i), -1)) {
+			uc_crypto_raise_openssl(vm, "X509_add_ext");
+			ok = false;
+			goto out;
+		}
+	}
+
+	if (!X509_sign(cert, signkey, uc_crypto_cert_digest(vm, signkey, options))) {
+		uc_crypto_raise_openssl(vm, "X509_sign");
+		ok = false;
+		goto out;
+	}
+
+	if (uc_crypto_pkey_is_private(subjectkey))
+		privcopy = EVP_PKEY_dup(subjectkey);
+
+	pubcopy = uc_crypto_public_pkey(subjectkey);
+
+	if (!pubcopy) {
+		uc_crypto_raise_openssl(vm, "Unable to duplicate the certificate key");
+		ok = false;
+		goto out;
+	}
+
+	{
+		uc_cert_t *c = xalloc(sizeof(*c));
+
+		c->cert = cert;
+		cert = NULL;
+
+		rv = ucv_object_new(vm);
+
+		ucv_object_add(rv, "certificate", ucv_resource_new(cert_type, c));
+		ucv_object_add(rv, "privateKey", privcopy ? uc_crypto_key_wrap(vm, privcopy, true) : NULL);
+		ucv_object_add(rv, "publicKey", uc_crypto_key_wrap(vm, pubcopy, false));
+
+		privcopy = NULL;
+		pubcopy = NULL;
+	}
+
+out:
+	if (exts)
+		sk_X509_EXTENSION_pop_free(exts, X509_EXTENSION_free);
+
+	if (reqexts)
+		sk_X509_EXTENSION_pop_free(reqexts, X509_EXTENSION_free);
+
+	if (subject && !requestval)
+		X509_NAME_free(subject);
+
+	if (issuer_owned && issuer)
+		X509_free(issuer);
+
+	if (signkey_owned && signkey)
+		EVP_PKEY_free(signkey);
+
+	if (subjectkey_owned && subjectkey)
+		EVP_PKEY_free(subjectkey);
+
+	if (req)
+		X509_REQ_free(req);
+
+	if (cert)
+		X509_free(cert);
+
+	if (privcopy)
+		EVP_PKEY_free(privcopy);
+
+	if (pubcopy)
+		EVP_PKEY_free(pubcopy);
+
+	return ok ? rv : NULL;
+}
+
+/**
+ * Creates a certificate signing request.
+ *
+ * A request carries a subject, a public key and the extensions asked for,
+ * which lets another authority turn it into a certificate while the private
+ * key stays with the requester.  It takes the same `key`, `type`, `subject`,
+ * `altNames`, `keyUsage`, `extendedKeyUsage` and `extensions` options as
+ * `createCertificate()`.
+ *
+ * @function module:crypto#createCertificateRequest
+ *
+ * @param {object} [options]
+ * Request options.
+ *
+ * @returns {string}
+ * The PEM encoded request.
+ *
+ * @example
+ * let csr = crypto.createCertificateRequest({
+ * 	subject: 'api.example.com',
+ * 	altNames: ['api.example.com'],
+ * });
+ *
+ * let cert = crypto.createCertificate({
+ * 	request: csr,
+ * 	issuer: ca.certificate,
+ * 	issuerKey: ca.privateKey,
+ * });
+ *
+ * printf('%s', cert.certificate.subject());
+ */
+static uc_value_t *
+uc_crypto_create_certificate_request(uc_vm_t *vm, size_t nargs)
+{
+	uc_value_t *options = uc_fn_arg(0);
+	EVP_PKEY *subjectkey = NULL;
+	bool subjectkey_owned = false;
+	X509_REQ *req = NULL;
+	X509_NAME *subject = NULL;
+	STACK_OF(X509_EXTENSION) *exts = NULL;
+	uc_value_t *rv = NULL;
+	bool ok = true;
+
+	if (options == NULL || ucv_type(options) == UC_NULL)
+		options = ucv_object_new(vm);
+	else if (ucv_type(options) != UC_OBJECT)
+		crypto_type_raise(vm, "Request options must be an object");
+
+	subjectkey = uc_crypto_cert_subject_key(vm, options, &subjectkey_owned);
+
+	if (!subjectkey)
+		return NULL;
+
+	req = X509_REQ_new();
+
+	if (!req) {
+		uc_crypto_raise_openssl(vm, "X509_REQ_new");
+		ok = false;
+		goto out;
+	}
+
+	subject = uc_crypto_x509_subject(vm, options);
+
+	if (!subject) {
+		ok = false;
+		goto out;
+	}
+
+	if (!X509_REQ_set_version(req, 0) ||
+	    !X509_REQ_set_subject_name(req, subject) ||
+	    !X509_REQ_set_pubkey(req, subjectkey)) {
+		ok = false;
+		goto out;
+	}
+
+	{
+		X509V3_CTX v3;
+
+		X509V3_set_ctx(&v3, NULL, NULL, req, NULL, 0);
+
+		exts = uc_crypto_ext_list(vm, &v3, options, NULL,
+		                          uc_crypto_get_bool(options, "isCA", false) ||
+		                          uc_crypto_get_bool(options, "ca", false), false);
+
+		if (!exts) {
+			ok = false;
+			goto out;
+		}
+	}
+
+	if (sk_X509_EXTENSION_num(exts) > 0 && !X509_REQ_add_extensions(req, exts)) {
+		uc_crypto_raise_openssl(vm, "X509_REQ_add_extensions");
+		ok = false;
+		goto out;
+	}
+
+	if (!X509_REQ_sign(req, subjectkey, uc_crypto_cert_digest(vm, subjectkey, options))) {
+		uc_crypto_raise_openssl(vm, "X509_REQ_sign");
+		ok = false;
+		goto out;
+	}
+
+	rv = uc_crypto_pem_request(vm, req);
+
+out:
+	if (exts)
+		sk_X509_EXTENSION_pop_free(exts, X509_EXTENSION_free);
+
+	if (subject)
+		X509_NAME_free(subject);
+
+	if (req)
+		X509_REQ_free(req);
+
+	if (subjectkey_owned && subjectkey)
+		EVP_PKEY_free(subjectkey);
+
+	return ok ? rv : NULL;
+}
+
 /* === SECTION MARKER === */
 
 /* -------------------------------------------------------------------------
@@ -6278,6 +7499,8 @@ static const uc_function_list_t global_fns[] = {
 	{ "createPrivateKey",uc_crypto_create_private_key },
 	{ "createPublicKey",uc_crypto_create_public_key },
 	{ "parseCertificate",uc_crypto_parse_certificate },
+	{ "createCertificate",uc_crypto_create_certificate },
+	{ "createCertificateRequest",uc_crypto_create_certificate_request },
 	{ "createSecureContext",uc_crypto_create_secure_context },
 	{ "pbkdf2",			uc_crypto_pbkdf2 },
 	{ "hkdf",			uc_crypto_hkdf },
