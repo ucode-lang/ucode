@@ -28,6 +28,7 @@
  *   - `Cipher` and `Decipher` for symmetric encryption, including AEAD modes
  *   - `Sign` and `Verify` for asymmetric signatures
  *   - `Key` for public/private keys, and `Certificate` for X.509 certificates
+ *   - `DiffieHellman` for agreeing on a shared secret with another key
  *   - `TLSContext` and `TLSSocket` for TLS client and server connections
  *
  * One-shot helpers are provided for the common cases:
@@ -59,6 +60,21 @@
  *
  *   if (crypto.verify('sha256', 'a statement', pair.publicKey, signature))
  *     print('signed by the key\n');
+ *   ```
+ *
+ * Two sides derive the same secret from their own private key and the public
+ * key of the other side, which then serves as key material for `hkdf()` or
+ * `pbkdf2()`:
+ *
+ *   ```javascript
+ *   import * as crypto from 'crypto';
+ *
+ *   let alice = crypto.diffieHellman({ type: 'x25519' });
+ *   let bob = crypto.diffieHellman({ type: 'x25519' });
+ *
+ *   let secret = alice.computeSecret(bob.publicKey());
+ *
+ *   print(secret == bob.computeSecret(alice.publicKey()), '\n');
  *   ```
  *
  * @module crypto
@@ -106,6 +122,7 @@ static uc_resource_type_t *sign_type;
 static uc_resource_type_t *verify_type;
 static uc_resource_type_t *key_type;
 static uc_resource_type_t *cert_type;
+static uc_resource_type_t *dh_type;
 static uc_resource_type_t *tlsctx_type;
 static uc_resource_type_t *tlssock_type;
 
@@ -5014,7 +5031,7 @@ out:
 /* === SECTION MARKER === */
 
 /* -------------------------------------------------------------------------
- * Asymmetric encryption and signatures (Node.js publicEncrypt, sign, verify)
+ * Asymmetric encryption and key agreement (Node.js publicEncrypt, diffieHellman)
  * ---------------------------------------------------------------------- */
 
 /* The padding OpenSSL applies when a key encrypts data. */
@@ -5468,6 +5485,500 @@ out:
 	return rv;
 }
 
+/**
+ * Agrees on a shared secret with another key.
+ *
+ * The object form generates a key pair for `namedGroup` (`ffdhe2048` by
+ * default), `curve` or the given `type` and the key generation options of
+ * `generateKeyPair()`.  With `privateKey` the agreement uses that key, with
+ * `publicKey` it already knows the key of the other side.
+ *
+ * Finite field, elliptic curve and the X25519 and X448 key types all agree on
+ * a secret the same way, so one object covers classical Diffie-Hellman as
+ * well as elliptic curve key agreement.
+ *
+ * @class module:crypto.DiffieHellman
+ * @hideconstructor
+ */
+typedef struct {
+	EVP_PKEY *pkey;
+	EVP_PKEY *peer;
+	char type[16];
+	char group[64];
+	int bits;
+	bool generatable;
+} uc_dh_t;
+
+static void
+uc_crypto_dh_destroy(void *ud)
+{
+	uc_dh_t *dh = ud;
+
+	if (dh) {
+		EVP_PKEY_free(dh->pkey);
+		EVP_PKEY_free(dh->peer);
+		free(dh);
+	}
+}
+
+/* Remembers how a generated key was made, so that generateKeys() can make
+ * another one with the same parameters. */
+static void
+uc_crypto_dh_capture(uc_dh_t *dh, EVP_PKEY *pkey, const char *type)
+{
+	char group[64] = "";
+
+	memset(dh->type, 0, sizeof(dh->type));
+	memset(dh->group, 0, sizeof(dh->group));
+
+	if (type)
+		snprintf(dh->type, sizeof(dh->type), "%s", type);
+
+	if (EVP_PKEY_get_utf8_string_param(pkey, OSSL_PKEY_PARAM_GROUP_NAME,
+	                                   group, sizeof(group), NULL))
+		snprintf(dh->group, sizeof(dh->group), "%s", group);
+
+	dh->bits = EVP_PKEY_bits(pkey);
+	dh->generatable = true;
+}
+
+/**
+ * Returns the public key of the agreement.
+ *
+ * @function module:crypto.DiffieHellman#publicKey
+ *
+ * @returns {module:crypto.Key}
+ * The public key to hand to the other side.
+ */
+static uc_value_t *
+uc_crypto_dh_public_key(uc_vm_t *vm, size_t nargs)
+{
+	uc_dh_t *dh = uc_fn_thisval("crypto.DiffieHellman");
+	EVP_PKEY *pub;
+
+	if (!dh || !dh->pkey)
+		crypto_raise(vm, "Invalid key agreement object");
+
+	pub = uc_crypto_public_pkey(dh->pkey);
+
+	if (!pub) {
+		uc_crypto_raise_openssl(vm, "Unable to extract public key");
+		return NULL;
+	}
+
+	return uc_crypto_key_wrap(vm, pub, false);
+}
+
+/**
+ * Returns the private key of the agreement.
+ *
+ * @function module:crypto.DiffieHellman#privateKey
+ *
+ * @returns {module:crypto.Key}
+ * The private key, which is never shared.
+ */
+static uc_value_t *
+uc_crypto_dh_private_key(uc_vm_t *vm, size_t nargs)
+{
+	uc_dh_t *dh = uc_fn_thisval("crypto.DiffieHellman");
+	EVP_PKEY *priv;
+
+	if (!dh || !dh->pkey)
+		crypto_raise(vm, "Invalid key agreement object");
+
+	priv = EVP_PKEY_dup(dh->pkey);
+
+	if (!priv) {
+		uc_crypto_raise_openssl(vm, "EVP_PKEY_dup");
+		return NULL;
+	}
+
+	return uc_crypto_key_wrap(vm, priv, true);
+}
+
+/**
+ * Sets the public key of the other side.
+ *
+ * @function module:crypto.DiffieHellman#setPublicKey
+ *
+ * @param {module:crypto.Key|string|object} key
+ * The public key of the peer.
+ *
+ * @returns {module:crypto.DiffieHellman}
+ * The agreement object itself.
+ */
+static uc_value_t *
+uc_crypto_dh_set_public_key(uc_vm_t *vm, size_t nargs)
+{
+	uc_dh_t *dh = uc_fn_thisval("crypto.DiffieHellman");
+	EVP_PKEY *peer = NULL;
+	EVP_PKEY *dup;
+	bool owned = false;
+
+	if (!dh)
+		crypto_raise(vm, "Invalid key agreement object");
+
+	if (!uc_crypto_get_pkey(vm, uc_fn_arg(0), false, &peer, &owned))
+		return NULL;
+
+	if (!owned) {
+		dup = EVP_PKEY_dup(peer);
+
+		if (!dup) {
+			uc_crypto_raise_openssl(vm, "EVP_PKEY_dup");
+			return NULL;
+		}
+
+		peer = dup;
+	}
+
+	EVP_PKEY_free(dh->peer);
+	dh->peer = peer;
+
+	return ucv_get(_uc_fn_this_res(vm));
+}
+
+/**
+ * Generates a new key pair for the parameters of the agreement.
+ *
+ * The previously generated private key is discarded.  An agreement created
+ * with an explicit `privateKey` keeps that key.
+ *
+ * @function module:crypto.DiffieHellman#generateKeys
+ *
+ * @returns {module:crypto.DiffieHellman}
+ * The agreement object itself.
+ */
+static uc_value_t *
+uc_crypto_dh_generate_keys(uc_vm_t *vm, size_t nargs)
+{
+	uc_dh_t *dh = uc_fn_thisval("crypto.DiffieHellman");
+	uc_value_t *options;
+	EVP_PKEY *pkey;
+
+	if (!dh)
+		crypto_raise(vm, "Invalid key agreement object");
+
+	if (!dh->generatable)
+		crypto_raise(vm, "This agreement uses a key which was given to it");
+
+	options = ucv_object_new(vm);
+
+	if (dh->group[0]) {
+		if (!strcasecmp(dh->type, "EC"))
+			ucv_object_add(options, "namedCurve", ucv_string_new(dh->group));
+		else
+			ucv_object_add(options, "namedGroup", ucv_string_new(dh->group));
+	}
+
+	pkey = uc_crypto_generate_pkey(vm, dh->type, options);
+
+	ucv_put(options);
+
+	if (!pkey)
+		return NULL;
+
+	EVP_PKEY_free(dh->pkey);
+	dh->pkey = pkey;
+	dh->bits = EVP_PKEY_bits(pkey);
+
+	return ucv_get(_uc_fn_this_res(vm));
+}
+
+/**
+ * Returns the parameters of the agreement.
+ *
+ * @function module:crypto.DiffieHellman#details
+ *
+ * @returns {object}
+ * An object with the key `type`, the `bits` of the key and, for finite field
+ * and elliptic curve keys, the name of the `group` or `curve` in use.
+ */
+static uc_value_t *
+uc_crypto_dh_details(uc_vm_t *vm, size_t nargs)
+{
+	uc_dh_t *dh = uc_fn_thisval("crypto.DiffieHellman");
+	char group[64] = "";
+	uc_value_t *rv;
+	int id;
+
+	if (!dh || !dh->pkey)
+		crypto_raise(vm, "Invalid key agreement object");
+
+	rv = ucv_object_new(vm);
+	id = EVP_PKEY_get_base_id(dh->pkey);
+
+	ucv_object_add(rv, "type", ucv_string_new(uc_crypto_pkey_type_name(id)));
+	ucv_object_add(rv, "bits", ucv_int64_new(EVP_PKEY_bits(dh->pkey)));
+
+	if (EVP_PKEY_get_utf8_string_param(dh->pkey, OSSL_PKEY_PARAM_GROUP_NAME,
+	                                   group, sizeof(group), NULL))
+		ucv_object_add(rv, (id == EVP_PKEY_EC) ? "curve" : "group",
+		               ucv_string_new(group));
+
+	return rv;
+}
+
+/**
+ * Computes the shared secret.
+ *
+ * Without an argument the secret is computed with the public key set by
+ * `setPublicKey()`.
+ *
+ * @function module:crypto.DiffieHellman#computeSecret
+ *
+ * @param {module:crypto.Key|string|object} [key]
+ * The public key of the peer.
+ *
+ * @param {string} [encoding]
+ * The encoding of the secret (`hex` by default).
+ *
+ * @returns {string}
+ * The shared secret.
+ *
+ * @example
+ * let alice = crypto.diffieHellman({ curve: 'x25519' });
+ * let bob = crypto.diffieHellman({ curve: 'x25519' });
+ *
+ * alice.setPublicKey(bob.publicKey());
+ * bob.setPublicKey(alice.publicKey());
+ *
+ * print(alice.computeSecret() == bob.computeSecret(), '\n');
+ */
+static uc_value_t *
+uc_crypto_dh_compute_secret(uc_vm_t *vm, size_t nargs)
+{
+	uc_dh_t *dh = uc_fn_thisval("crypto.DiffieHellman");
+	uc_value_t *peerval = uc_fn_arg(0);
+	uc_value_t *enc = uc_fn_arg(1);
+	EVP_PKEY_CTX *ctx = NULL;
+	EVP_PKEY *peer = NULL;
+	unsigned char *secret = NULL;
+	uc_value_t *rv = NULL;
+	size_t len = 0;
+	bool owned = false;
+
+	if (!dh || !dh->pkey)
+		crypto_raise(vm, "Invalid key agreement object");
+
+	if (peerval != NULL && ucv_type(peerval) != UC_NULL) {
+		if (!uc_crypto_get_pkey(vm, peerval, false, &peer, &owned))
+			return NULL;
+	}
+	else {
+		peer = dh->peer;
+	}
+
+	if (!peer)
+		crypto_raise(vm, "No public key of the peer is known, use setPublicKey()");
+
+	ctx = EVP_PKEY_CTX_new(dh->pkey, NULL);
+
+	if (!ctx) {
+		if (owned)
+			EVP_PKEY_free(peer);
+
+		uc_crypto_raise_openssl(vm, "EVP_PKEY_CTX_new");
+		return NULL;
+	}
+
+	if (EVP_PKEY_derive_init(ctx) <= 0 ||
+	    EVP_PKEY_derive_set_peer(ctx, peer) <= 0 ||
+	    EVP_PKEY_derive(ctx, NULL, &len) <= 0) {
+		EVP_PKEY_CTX_free(ctx);
+
+		if (owned)
+			EVP_PKEY_free(peer);
+
+		uc_crypto_raise_openssl(vm, "The keys cannot agree on a secret");
+		return NULL;
+	}
+
+	secret = xalloc(len + 1);
+
+	if (EVP_PKEY_derive(ctx, secret, &len) <= 0) {
+		EVP_PKEY_CTX_free(ctx);
+		free(secret);
+
+		if (owned)
+			EVP_PKEY_free(peer);
+
+		uc_crypto_raise_openssl(vm, "EVP_PKEY_derive");
+		return NULL;
+	}
+
+	rv = uc_crypto_encode(vm, secret, len, enc, "hex");
+
+	free(secret);
+	EVP_PKEY_CTX_free(ctx);
+
+	if (owned)
+		EVP_PKEY_free(peer);
+
+	return rv;
+}
+
+static const uc_function_list_t dh_fns[] = {
+	{ "computeSecret",	uc_crypto_dh_compute_secret },
+	{ "generateKeys",	uc_crypto_dh_generate_keys },
+	{ "setPublicKey",	uc_crypto_dh_set_public_key },
+	{ "publicKey",		uc_crypto_dh_public_key },
+	{ "privateKey",		uc_crypto_dh_private_key },
+	{ "details",		uc_crypto_dh_details },
+};
+
+/**
+ * Creates a key agreement object.
+ *
+ * @function module:crypto#diffieHellman
+ *
+ * @param {object} [options]
+ * The key to generate, or the key to use.
+ *
+ * @returns {module:crypto.DiffieHellman}
+ * The key agreement object.
+ *
+ * @example
+ * let alice = crypto.diffieHellman({ namedGroup: 'ffdhe2048' });
+ * let bob = crypto.diffieHellman({ namedGroup: 'ffdhe2048' });
+ *
+ * let secret = alice.computeSecret(bob.publicKey());
+ *
+ * printf('bits: %d\n', alice.details().bits);
+ */
+static uc_value_t *
+uc_crypto_diffie_hellman(uc_vm_t *vm, size_t nargs)
+{
+	uc_value_t *options = uc_fn_arg(0);
+	uc_value_t *keyval, *typeval, *curveval;
+	EVP_PKEY *pkey = NULL;
+	const char *type = NULL;
+	uc_dh_t *dh;
+	bool owned = false;
+
+	if (options == NULL || ucv_type(options) == UC_NULL)
+		options = ucv_object_new(vm);
+	else if (ucv_type(options) != UC_OBJECT)
+		crypto_type_raise(vm, "Key agreement options must be an object");
+
+	keyval = ucv_object_get(options, "privateKey", NULL);
+
+	if (!keyval || ucv_type(keyval) == UC_NULL)
+		keyval = ucv_object_get(options, "key", NULL);
+
+	if (keyval && ucv_type(keyval) != UC_NULL) {
+		if (!uc_crypto_get_pkey(vm, keyval, true, &pkey, &owned))
+			return NULL;
+
+		if (!uc_crypto_pkey_is_private(pkey)) {
+			if (owned)
+				EVP_PKEY_free(pkey);
+
+			uc_vm_raise_exception(vm, EXCEPTION_RUNTIME,
+				"Keys used for agreeing on a secret must be private keys");
+
+			return NULL;
+		}
+
+		switch (EVP_PKEY_get_base_id(pkey)) {
+		case EVP_PKEY_RSA:
+		case EVP_PKEY_RSA_PSS:
+		case EVP_PKEY_ED25519:
+		case EVP_PKEY_ED448:
+		case EVP_PKEY_DSA:
+			if (owned)
+				EVP_PKEY_free(pkey);
+
+			uc_vm_raise_exception(vm, EXCEPTION_RUNTIME,
+				"Keys of type %s cannot agree on a secret, use dh, ec, x25519 or x448",
+				uc_crypto_pkey_type_name(EVP_PKEY_get_base_id(pkey)));
+
+			return NULL;
+
+		default:
+			break;
+		}
+	}
+	else {
+		curveval = uc_crypto_get_string(options, "curve");
+
+		if (!curveval)
+			curveval = uc_crypto_get_string(options, "namedCurve");
+
+		typeval = uc_crypto_get_string(options, "type");
+
+		if (curveval) {
+			type = "EC";
+		}
+		else if (typeval) {
+			type = uc_crypto_key_type_name(ucv_string_get(typeval));
+
+			if (!type) {
+				uc_vm_raise_exception(vm, EXCEPTION_RUNTIME, "Unsupported key type '%s'",
+				                      ucv_string_get(typeval));
+
+				return NULL;
+			}
+		}
+		else {
+			type = "DH";
+		}
+
+		pkey = uc_crypto_generate_pkey(vm, type, options);
+
+		if (!pkey)
+			return NULL;
+
+		owned = true;
+	}
+
+	dh = xalloc(sizeof(*dh));
+
+	if (!owned) {
+		pkey = EVP_PKEY_dup(pkey);
+
+		if (!pkey) {
+			free(dh);
+
+			uc_crypto_raise_openssl(vm, "EVP_PKEY_dup");
+			return NULL;
+		}
+	}
+
+	dh->pkey = pkey;
+
+	if (owned)
+		uc_crypto_dh_capture(dh, pkey, type);
+
+	keyval = ucv_object_get(options, "publicKey", NULL);
+
+	if (keyval && ucv_type(keyval) != UC_NULL) {
+		EVP_PKEY *peer = NULL;
+		bool peer_owned = false;
+
+		if (!uc_crypto_get_pkey(vm, keyval, false, &peer, &peer_owned)) {
+			uc_crypto_dh_destroy(dh);
+			return NULL;
+		}
+
+		if (!peer_owned) {
+			EVP_PKEY *dup = EVP_PKEY_dup(peer);
+
+			if (!dup) {
+				uc_crypto_dh_destroy(dh);
+
+				uc_crypto_raise_openssl(vm, "EVP_PKEY_dup");
+				return NULL;
+			}
+
+			peer = dup;
+		}
+
+		dh->peer = peer;
+	}
+
+	return ucv_resource_new(dh_type, dh);
+}
 
 /* === SECTION MARKER === */
 
@@ -8024,6 +8535,7 @@ static const uc_function_list_t global_fns[] = {
 	{ "privateDecrypt",	uc_crypto_private_decrypt },
 	{ "sign",			uc_crypto_sign_oneshot },
 	{ "verify",			uc_crypto_verify_oneshot },
+	{ "diffieHellman",	uc_crypto_diffie_hellman },
 	{ "createCertificate",uc_crypto_create_certificate },
 	{ "createCertificateRequest",uc_crypto_create_certificate_request },
 	{ "createSecureContext",uc_crypto_create_secure_context },
@@ -8058,6 +8570,8 @@ uc_module_init(uc_vm_t *vm, uc_value_t *scope)
 	                           uc_crypto_key_destroy);
 	cert_type = uc_type_declare(vm, "crypto.Certificate", cert_fns,
 	                            uc_crypto_cert_destroy);
+	dh_type = uc_type_declare(vm, "crypto.DiffieHellman", dh_fns,
+	                          uc_crypto_dh_destroy);
 	tlsctx_type = uc_type_declare(vm, "crypto.TLSContext", tlsctx_fns,
 	                              uc_crypto_tlsctx_destroy);
 	tlssock_type = uc_type_declare(vm, "crypto.TLSSocket", tlssock_fns,
