@@ -111,6 +111,33 @@ else()
 endif()
 option(UCODE_WASM "Build static libraries for wasm32 (no CLI, no dlopen plugins)" ${UCODE_WASM_DEFAULT})
 
+# Instrument every target with the address, undefined behaviour and leak
+# sanitizers. The ucode-san test executable covers the core only, this covers
+# the dlopen'ed modules as well, so that memory errors inside a module become
+# visible to the test suite:
+#
+#   cmake -B build-san -D UNIT_TESTING=on -D BUILD_SANITIZERS=on
+#   cmake --build build-san
+#   ctest --test-dir build-san -R custom
+#
+# Such a build must not be run under valgrind, the test setup accounts for the
+# setting and runs the instrumented interpreter directly.
+option(BUILD_SANITIZERS "Instrument all targets with address, undefined and leak sanitizers" OFF)
+
+if(BUILD_SANITIZERS AND NOT UCODE_WASM)
+  # Reports are useful with frame pointers and debug information only, and the
+  # code should not be optimized down to -Os when it is being instrumented.
+  add_compile_options(
+    -g
+    -O1
+    -fno-omit-frame-pointer
+    -fsanitize=address,undefined,leak
+    -fno-sanitize-recover=all
+  )
+
+  add_link_options(-fsanitize=address,undefined,leak)
+endif()
+
 include_directories(include)
 
 option(COMPILE_SUPPORT "Support compilation from source" ON)
@@ -264,6 +291,12 @@ if(NOT UCODE_WASM)
   set(CLI_SOURCES main.c)
   add_executable(ucode ${CLI_SOURCES})
   target_link_libraries(ucode uc_defines libucode)
+
+  if(BUILD_SANITIZERS)
+    # The instrumented modules reference the sanitizer runtime without linking
+    # an instance of it themselves, so the interpreter has to export it.
+    set_property(TARGET ucode PROPERTY ENABLE_EXPORTS 1)
+  endif()
 endif()
 
 # Ensure rpath is used on macOS
@@ -649,7 +682,7 @@ if(NOT UCODE_WASM)
     add_subdirectory(tests)
     list(APPEND CMAKE_CTEST_ARGUMENTS "--output-on-failure")
 
-    if(CMAKE_C_COMPILER_ID STREQUAL "Clang")
+    if(CMAKE_C_COMPILER_ID STREQUAL "Clang" AND NOT BUILD_SANITIZERS)
       add_executable(ucode-san ${CLI_SOURCES} ${UCODE_SOURCES})
       set_property(TARGET ucode-san PROPERTY ENABLE_EXPORTS 1)
       target_link_libraries(ucode-san uc_defines ${JSONC_LINK_LIBRARIES})

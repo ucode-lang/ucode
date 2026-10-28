@@ -1,6 +1,12 @@
 variables:
   CI_ENABLE_UNIT_TESTING: 1
-  CI_TARGET_BUILD_DEPENDS: libnl-tiny ubus uci
+
+  # The SDK out of tree builds compile the modules against the staging dir of
+  # the SDK, so the libraries behind crypto, digest and ffi have to be built
+  # there as well.  libopenssl and libmd come from the base feed, libffi from
+  # the packages feed.
+  CI_FEED_BUILD_DEPENDS: base packages
+  CI_TARGET_BUILD_DEPENDS: libnl-tiny ubus uci libopenssl libmd libffi
 
 include:
   - remote: https://gitlab.com/ynezz/openwrt-ci/raw/master/openwrt-ci/gitlab/main.yml
