@@ -3672,6 +3672,7 @@ typedef struct {
 	bool own_fd;
 	bool connected;
 	bool closed;
+	bool server;
 } uc_tlssock_t;
 
 /* Maximum time in milliseconds to wait for the peer's close_notify */
@@ -4483,6 +4484,22 @@ uc_crypto_tls_handshake(uc_vm_t *vm, uc_tlssock_t *s, bool server)
 }
 
 /**
+ * Performs the TLS handshake unless it has been completed already.
+ *
+ * Sockets created with the `handshake` option disabled remain unconnected
+ * until this helper is invoked either explicitly through TLSSocket#handshake()
+ * or implicitly by the first read or write.
+ */
+static bool
+uc_crypto_tls_ensure_handshake(uc_vm_t *vm, uc_tlssock_t *s)
+{
+	if (s->connected)
+		return true;
+
+	return uc_crypto_tls_handshake(vm, s, s->server);
+}
+
+/**
  * Creates a TLS socket resource.
  *
  * When the descriptor is not owned by the new resource, `owner` is stored in
@@ -4522,6 +4539,10 @@ uc_crypto_tls_socket_new(uc_vm_t *vm, SSL *ssl, int fd, bool own_fd,
  * `fileno()` method - or a `host`/`port` pair, plus `servername`,
  * `rejectUnauthorized`, `ca`, `cert` and `key`.
  *
+ * Setting `handshake` to `false` creates the TLS socket without performing the
+ * handshake, leaving the connection in plain text until `handshake()` is called
+ * or until data is read or written, which then triggers the handshake.
+ *
  * @function module:crypto.TLSContext#connect
  *
  * @param {object} options
@@ -4535,9 +4556,9 @@ uc_crypto_tls_connect(uc_vm_t *vm, size_t nargs)
 {
 	uc_tlsctx_t *c = uc_fn_thisval("crypto.TLSContext");
 	uc_value_t *options = uc_fn_arg(0);
-	uc_value_t *sock, *host, *port, *servername, *reject;
+	uc_value_t *sock, *host, *port, *servername, *reject, *opt;
 	const char *hoststr = NULL, *portstr = NULL, *sniname = NULL;
-	bool reject_unauth, own_fd = false;
+	bool reject_unauth, own_fd = false, eager = true;
 	int fd = -1;
 	SSL *ssl;
 	uc_value_t *rv;
@@ -4556,6 +4577,11 @@ uc_crypto_tls_connect(uc_vm_t *vm, size_t nargs)
 	reject = ucv_object_get(options, "rejectUnauthorized", NULL);
 	reject_unauth = (ucv_type(reject) == UC_BOOLEAN)
 		? ucv_boolean_get(reject) : c->reject_unauthorized;
+
+	opt = ucv_object_get(options, "handshake", NULL);
+
+	if (ucv_type(opt) == UC_BOOLEAN)
+		eager = ucv_boolean_get(opt);
 
 	if (sock && ucv_type(sock) != UC_NULL) {
 		if (!uc_crypto_get_fd(vm, sock, &fd, false))
@@ -4643,7 +4669,9 @@ uc_crypto_tls_connect(uc_vm_t *vm, size_t nargs)
 		return NULL;
 	}
 
-	if (!uc_crypto_tls_handshake(vm, ts, false)) {
+	ts->server = false;
+
+	if (eager && !uc_crypto_tls_handshake(vm, ts, false)) {
 		ucv_put(rv);
 		return NULL;
 	}
@@ -4654,11 +4682,19 @@ uc_crypto_tls_connect(uc_vm_t *vm, size_t nargs)
 /**
  * Accepts a TLS connection on an already connected socket.
  *
+ * Setting the `handshake` option of the optional second argument to `false`
+ * creates the TLS socket without performing the handshake, leaving the
+ * connection in plain text until `handshake()` is called or until data is read
+ * or written.
+ *
  * @function module:crypto.TLSContext#accept
  *
  * @param {module:socket.socket|number|object} socket
  * The connected socket returned by `socket.socket#accept`, a descriptor
  * number or any object implementing a `fileno()` method.
+ *
+ * @param {object} [options]
+ * Optional connection options.
  *
  * @returns {module:crypto.TLSSocket}
  * A TLS socket in server mode.
@@ -4668,6 +4704,9 @@ uc_crypto_tls_accept(uc_vm_t *vm, size_t nargs)
 {
 	uc_tlsctx_t *c = uc_fn_thisval("crypto.TLSContext");
 	uc_value_t *sock = uc_fn_arg(0);
+	uc_value_t *options = uc_fn_arg(1);
+	uc_value_t *opt;
+	bool eager = true;
 	int fd = -1;
 	SSL *ssl;
 	uc_value_t *rv;
@@ -4675,6 +4714,16 @@ uc_crypto_tls_accept(uc_vm_t *vm, size_t nargs)
 
 	if (!c)
 		crypto_raise(vm, "Invalid TLS context");
+
+	if (nargs > 1 && ucv_type(options) != UC_OBJECT)
+		crypto_type_raise(vm, "Connection options must be an object");
+
+	if (nargs > 1) {
+		opt = ucv_object_get(options, "handshake", NULL);
+
+		if (ucv_type(opt) == UC_BOOLEAN)
+			eager = ucv_boolean_get(opt);
+	}
 
 	if (!uc_crypto_get_fd(vm, sock, &fd, false))
 		return NULL;
@@ -4718,7 +4767,9 @@ uc_crypto_tls_accept(uc_vm_t *vm, size_t nargs)
 		return NULL;
 	}
 
-	if (!uc_crypto_tls_handshake(vm, ts, true)) {
+	ts->server = true;
+
+	if (eager && !uc_crypto_tls_handshake(vm, ts, true)) {
 		ucv_put(rv);
 		return NULL;
 	}
@@ -4757,6 +4808,9 @@ uc_crypto_tlssock_read(uc_vm_t *vm, size_t nargs)
 		crypto_raise(vm, "Invalid or closed TLS socket");
 
 	if (!uc_crypto_tlssock_fd_open(vm, _uc_fn_this_res(vm), s, false))
+		return NULL;
+
+	if (!uc_crypto_tls_ensure_handshake(vm, s))
 		return NULL;
 
 	if (ucv_type(lenarg) == UC_INTEGER)
@@ -4816,6 +4870,9 @@ uc_crypto_tlssock_write(uc_vm_t *vm, size_t nargs)
 	if (!uc_crypto_tlssock_fd_open(vm, _uc_fn_this_res(vm), s, false))
 		return NULL;
 
+	if (!uc_crypto_tls_ensure_handshake(vm, s))
+		return NULL;
+
 	if (!uc_crypto_decode(vm, uc_fn_arg(0), uc_fn_arg(1), "binary",
 	                      &buf, &len, &tofree))
 		return NULL;
@@ -4840,8 +4897,10 @@ uc_crypto_tlssock_write(uc_vm_t *vm, size_t nargs)
 /**
  * Performs the TLS handshake if it has not happened yet.
  *
- * Connections created by `connect()` and `accept()` are already
- * handshaken; this method exists for symmetry with Node.js.
+ * Connections created with the `handshake` option of `connect()` or `accept()`
+ * set to `false` are returned in unconnected state and are handshaken either
+ * by this method or implicitly by the first read or write, which allows
+ * upgrading an existing plain text connection to TLS.
  *
  * @function module:crypto.TLSSocket#handshake
  *
@@ -4862,7 +4921,7 @@ uc_crypto_tlssock_handshake(uc_vm_t *vm, size_t nargs)
 	if (s->connected)
 		return ucv_boolean_new(true);
 
-	if (!uc_crypto_tls_handshake(vm, s, false))
+	if (!uc_crypto_tls_handshake(vm, s, s->server))
 		return NULL;
 
 	return ucv_boolean_new(true);
@@ -4877,7 +4936,8 @@ uc_crypto_tlssock_handshake(uc_vm_t *vm, size_t nargs)
  *
  * The close_notify alert of the peer is awaited for at most one second, after
  * which the connection is closed regardless; this prevents `close()` from
- * blocking forever against a peer which keeps the connection open.
+ * blocking forever against a peer which keeps the connection open.  Sockets
+ * which never completed a handshake are closed without a shutdown exchange.
  *
  * @function module:crypto.TLSSocket#close
  *
@@ -4897,7 +4957,9 @@ uc_crypto_tlssock_close(uc_vm_t *vm, size_t nargs)
 		return ucv_boolean_new(true);
 
 	if (s->ssl) {
-		if (uc_crypto_tlssock_fd_open(vm, _uc_fn_this_res(vm), s, true))
+		/* A connection which never completed a handshake has no session to
+		 * terminate, OpenSSL would fail SSL_shutdown() on it */
+		if (s->connected && uc_crypto_tlssock_fd_open(vm, _uc_fn_this_res(vm), s, true))
 			rc = uc_crypto_tls_shutdown(s, UC_CRYPTO_TLS_SHUTDOWN_TIMEOUT_MS);
 
 		SSL_free(s->ssl);
@@ -4938,8 +5000,8 @@ uc_crypto_tlssock_fileno(uc_vm_t *vm, size_t nargs)
  *
  * @function module:crypto.TLSSocket#protocol
  *
- * @returns {string}
- * For example `TLSv1.3`.
+ * @returns {?string}
+ * For example `TLSv1.3`, or `null` when the handshake has not completed yet.
  */
 static uc_value_t *
 uc_crypto_tlssock_protocol(uc_vm_t *vm, size_t nargs)
@@ -4948,6 +5010,9 @@ uc_crypto_tlssock_protocol(uc_vm_t *vm, size_t nargs)
 
 	if (!s || !s->ssl)
 		crypto_raise(vm, "Invalid or closed TLS socket");
+
+	if (!s->connected)
+		return NULL;
 
 	return ucv_string_new(SSL_get_version(s->ssl));
 }
