@@ -3673,7 +3673,20 @@ typedef struct {
 	bool connected;
 	bool closed;
 	bool server;
+
+	/* I/O direction an unfinished operation waits for, one of UC_TLS_WANT_* */
+	unsigned int want;
+
+	/* Plaintext of a write which the transport could not take yet.  OpenSSL
+	 * requires resuming an unfinished SSL_write() with the very same data,
+	 * so the socket retains ownership of the buffer until it is drained. */
+	unsigned char *wbuf;
+	size_t wlen;
 } uc_tlssock_t;
+
+#define UC_TLS_WANT_NONE	0
+#define UC_TLS_WANT_READ	(1u << 0)
+#define UC_TLS_WANT_WRITE	(1u << 1)
 
 /* Maximum time in milliseconds to wait for the peer's close_notify */
 #define UC_CRYPTO_TLS_SHUTDOWN_TIMEOUT_MS 1000
@@ -3699,6 +3712,8 @@ uc_crypto_tlssock_destroy(void *ud)
 
 	if (s->ssl)
 		SSL_free(s->ssl);
+
+	free(s->wbuf);
 
 	if (s->own_fd && s->fd >= 0)
 		close(s->fd);
@@ -4468,19 +4483,113 @@ uc_crypto_tls_shutdown(uc_tlssock_t *s, int timeout_ms)
 	return rc;
 }
 
+/**
+ * Advances the TLS handshake by a single step.
+ *
+ * Returns UC_TLS_HS_DONE once the handshake completed, UC_TLS_HS_PENDING when
+ * the descriptor needs more I/O first - which can only happen on a non-blocking
+ * descriptor - and UC_TLS_HS_ERROR on failure.
+ */
+enum {
+	UC_TLS_HS_DONE,
+	UC_TLS_HS_PENDING,
+	UC_TLS_HS_ERROR,
+};
+
+static int
+uc_crypto_tls_handshake_step(uc_tlssock_t *s)
+{
+	int rc, err;
+
+	rc = s->server ? SSL_accept(s->ssl) : SSL_connect(s->ssl);
+
+	if (rc == 1) {
+		s->connected = true;
+		s->want = UC_TLS_WANT_NONE;
+
+		return UC_TLS_HS_DONE;
+	}
+
+	err = SSL_get_error(s->ssl, rc);
+
+	if (err == SSL_ERROR_WANT_READ)
+		s->want = UC_TLS_WANT_READ;
+	else if (err == SSL_ERROR_WANT_WRITE)
+		s->want = UC_TLS_WANT_WRITE;
+	else
+		return UC_TLS_HS_ERROR;
+
+	return UC_TLS_HS_PENDING;
+}
+
+/**
+ * Hands OpenSSL the pending plaintext of a non-blocking write.
+ *
+ * Returns true when everything has been handed over, false while the transport
+ * is not ready yet and raises an exception on failure.
+ */
+static bool
+uc_crypto_tls_write_drain(uc_vm_t *vm, uc_tlssock_t *s)
+{
+	int rc, err;
+
+	if (!s->wlen)
+		return true;
+
+	rc = SSL_write(s->ssl, s->wbuf, (int)s->wlen);
+
+	if (rc == (int)s->wlen) {
+		free(s->wbuf);
+		s->wbuf = NULL;
+		s->wlen = 0;
+		s->want = UC_TLS_WANT_NONE;
+
+		return true;
+	}
+
+	err = SSL_get_error(s->ssl, rc);
+
+	if (err == SSL_ERROR_WANT_READ)
+		s->want = UC_TLS_WANT_READ;
+	else if (err == SSL_ERROR_WANT_WRITE)
+		s->want = UC_TLS_WANT_WRITE;
+	else
+		goto err;
+
+	return false;
+
+err:
+	free(s->wbuf);
+	s->wbuf = NULL;
+	s->wlen = 0;
+	s->want = UC_TLS_WANT_NONE;
+
+	uc_crypto_raise_openssl(vm, "SSL_write");
+
+	return false;
+}
+
+/**
+ * Completes the TLS handshake.
+ *
+ * On a non-blocking descriptor a pending handshake is reported as success with
+ * the required I/O direction recorded, so that callers do not mistake it for a
+ * connection failure.
+ */
 static bool
 uc_crypto_tls_handshake(uc_vm_t *vm, uc_tlssock_t *s, bool server)
 {
-	int rc = server ? SSL_accept(s->ssl) : SSL_connect(s->ssl);
+	s->server = server;
 
-	if (rc != 1) {
+	switch (uc_crypto_tls_handshake_step(s)) {
+	case UC_TLS_HS_DONE:
+	case UC_TLS_HS_PENDING:
+		return true;
+
+	default:
 		uc_crypto_raise_openssl(vm, "TLS handshake");
 		return false;
 	}
-
-	s->connected = true;
-
-	return true;
 }
 
 /**
@@ -4496,7 +4605,18 @@ uc_crypto_tls_ensure_handshake(uc_vm_t *vm, uc_tlssock_t *s)
 	if (s->connected)
 		return true;
 
-	return uc_crypto_tls_handshake(vm, s, s->server);
+	switch (uc_crypto_tls_handshake_step(s)) {
+	case UC_TLS_HS_DONE:
+		return true;
+
+	case UC_TLS_HS_PENDING:
+		/* the handshake needs more I/O, no data can be exchanged yet */
+		return false;
+
+	default:
+		uc_crypto_raise_openssl(vm, "TLS handshake");
+		return false;
+	}
 }
 
 /**
@@ -4524,6 +4644,7 @@ uc_crypto_tls_socket_new(uc_vm_t *vm, SSL *ssl, int fd, bool own_fd,
 	s->own_fd = own_fd;
 	s->connected = false;
 	s->closed = false;
+	s->want = UC_TLS_WANT_NONE;
 
 	if (!own_fd)
 		ucv_resource_value_set(rv, 0, ucv_get(owner));
@@ -4785,7 +4906,9 @@ static const uc_function_list_t tlsctx_fns[] = {
 /**
  * Reads decrypted data from the TLS socket.
  *
- * Returns `null` on a clean connection close.
+ * Returns `null` on a clean connection close, as well as when the socket is
+ * non-blocking and no decrypted data is available yet; `wanted()` tells the two
+ * cases apart, since it reports the I/O direction the socket waits for.
  *
  * @function module:crypto.TLSSocket#read
  *
@@ -4826,24 +4949,46 @@ uc_crypto_tlssock_read(uc_vm_t *vm, size_t nargs)
 		uc_value_t *rv = ucv_string_new_length((char *)buf, (size_t)n);
 
 		free(buf);
+		s->want = UC_TLS_WANT_NONE;
 
 		return rv;
 	}
 
 	free(buf);
 
-	int err = SSL_get_error(s->ssl, n);
+	switch (SSL_get_error(s->ssl, n)) {
+	case SSL_ERROR_ZERO_RETURN:
+		/* the peer closed the connection cleanly */
+		s->want = UC_TLS_WANT_NONE;
 
-	if (err == SSL_ERROR_ZERO_RETURN)
 		return NULL;
 
-	uc_crypto_raise_openssl(vm, "SSL_read");
+	case SSL_ERROR_WANT_READ:
+		s->want = UC_TLS_WANT_READ;
 
-	return NULL;
+		return NULL;
+
+	case SSL_ERROR_WANT_WRITE:
+		s->want = UC_TLS_WANT_WRITE;
+
+		return NULL;
+
+	default:
+		s->want = UC_TLS_WANT_NONE;
+		uc_crypto_raise_openssl(vm, "SSL_read");
+
+		return NULL;
+	}
 }
 
 /**
  * Writes plaintext to the TLS socket.
+ *
+ * The data is taken over by the socket, the return value is the number of bytes
+ * accepted for transmission.  When the socket is non-blocking and the transport
+ * could not take the data yet, it is retained by the socket, `wanted()` reports
+ * `write` and the data is handed over by `flush()`; writing again before the
+ * socket drained fails.
  *
  * @function module:crypto.TLSSocket#write
  *
@@ -4854,7 +4999,7 @@ uc_crypto_tlssock_read(uc_vm_t *vm, size_t nargs)
  * The encoding of `data` (`binary` by default).
  *
  * @returns {number}
- * The number of bytes written.
+ * The number of bytes accepted.
  */
 static uc_value_t *
 uc_crypto_tlssock_write(uc_vm_t *vm, size_t nargs)
@@ -4862,7 +5007,7 @@ uc_crypto_tlssock_write(uc_vm_t *vm, size_t nargs)
 	uc_tlssock_t *s = uc_fn_thisval("crypto.TLSSocket");
 	const unsigned char *buf;
 	unsigned char *tofree;
-	size_t len, written = 0;
+	size_t len;
 
 	if (!s || !s->ssl || s->closed)
 		crypto_raise(vm, "Invalid or closed TLS socket");
@@ -4877,21 +5022,30 @@ uc_crypto_tlssock_write(uc_vm_t *vm, size_t nargs)
 	                      &buf, &len, &tofree))
 		return NULL;
 
-	while (written < len) {
-		int n = SSL_write(s->ssl, buf + written, (int)(len - written));
+	if (s->wlen) {
+		free(tofree);
+		crypto_raise(vm, "The TLS socket still has unsent data, flush it first");
 
-		if (n <= 0) {
-			free(tofree);
-			uc_crypto_raise_openssl(vm, "SSL_write");
-			return NULL;
-		}
-
-		written += (size_t)n;
+		return NULL;
 	}
+
+	if (len == 0) {
+		free(tofree);
+
+		return ucv_int64_new(0);
+	}
+
+	/* OpenSSL insists on the original buffer for an unfinished write */
+	s->wbuf = xalloc(len);
+	memcpy(s->wbuf, buf, len);
+	s->wlen = len;
 
 	free(tofree);
 
-	return ucv_int64_new((int64_t)written);
+	if (!uc_crypto_tls_write_drain(vm, s))
+		return ucv_int64_new(0);
+
+	return ucv_int64_new((int64_t)len);
 }
 
 /**
@@ -4902,10 +5056,18 @@ uc_crypto_tlssock_write(uc_vm_t *vm, size_t nargs)
  * by this method or implicitly by the first read or write, which allows
  * upgrading an existing plain text connection to TLS.
  *
+ * On a non-blocking descriptor the handshake may need more I/O before it
+ * completes; `null` is returned in that case and `wanted()` reports the
+ * direction to wait for.  Calling this method again resumes the handshake.
+ *
+ * On a socket which is connected already this is a no-op returning `true`, so
+ * a callback run repeatedly by an event loop can call it for every event, or
+ * test `protocol()` first, which reports `null` for exactly this state.
+ *
  * @function module:crypto.TLSSocket#handshake
  *
- * @returns {boolean}
- * Always `true` on success.
+ * @returns {?boolean}
+ * `true` once the handshake completed, `null` while it is still in progress.
  */
 static uc_value_t *
 uc_crypto_tlssock_handshake(uc_vm_t *vm, size_t nargs)
@@ -4921,10 +5083,95 @@ uc_crypto_tlssock_handshake(uc_vm_t *vm, size_t nargs)
 	if (s->connected)
 		return ucv_boolean_new(true);
 
-	if (!uc_crypto_tls_handshake(vm, s, s->server))
+	switch (uc_crypto_tls_handshake_step(s)) {
+	case UC_TLS_HS_DONE:
+		return ucv_boolean_new(true);
+
+	case UC_TLS_HS_PENDING:
 		return NULL;
 
-	return ucv_boolean_new(true);
+	default:
+		uc_crypto_raise_openssl(vm, "TLS handshake");
+
+		return NULL;
+	}
+}
+
+/**
+ * Reports the I/O direction an unfinished operation waits for.
+ *
+ * The return value is `read` when the socket needs to receive, `write` when it
+ * has data left to send, and `null` when the socket made progress or has no
+ * pending operation.  It is what an event loop has to watch the descriptor for.
+ *
+ * @function module:crypto.TLSSocket#wanted
+ *
+ * @returns {?string}
+ * Either `read`, `write` or `null`.
+ */
+static uc_value_t *
+uc_crypto_tlssock_wanted(uc_vm_t *vm, size_t nargs)
+{
+	uc_tlssock_t *s = uc_fn_thisval("crypto.TLSSocket");
+
+	if (!s || !s->ssl)
+		crypto_raise(vm, "Invalid or closed TLS socket");
+
+	if (s->want == UC_TLS_WANT_READ)
+		return ucv_string_new("read");
+
+	if (s->want == UC_TLS_WANT_WRITE)
+		return ucv_string_new("write");
+
+	return NULL;
+}
+
+/**
+ * Returns the amount of decrypted data already buffered by the socket.
+ *
+ * Data reported here was read from the descriptor during an earlier operation
+ * and can be obtained with read() without the descriptor becoming readable
+ * again.
+ *
+ * @function module:crypto.TLSSocket#pending
+ *
+ * @returns {number}
+ * The number of buffered plaintext bytes.
+ */
+static uc_value_t *
+uc_crypto_tlssock_pending(uc_vm_t *vm, size_t nargs)
+{
+	uc_tlssock_t *s = uc_fn_thisval("crypto.TLSSocket");
+
+	if (!s || !s->ssl)
+		crypto_raise(vm, "Invalid or closed TLS socket");
+
+	return ucv_int64_new(SSL_pending(s->ssl));
+}
+
+/**
+ * Hands the data retained by an unfinished write to the transport.
+ *
+ * @function module:crypto.TLSSocket#flush
+ *
+ * @returns {boolean}
+ * Whether the socket has no data left to send.
+ */
+static uc_value_t *
+uc_crypto_tlssock_flush(uc_vm_t *vm, size_t nargs)
+{
+	uc_tlssock_t *s = uc_fn_thisval("crypto.TLSSocket");
+
+	if (!s || !s->ssl || s->closed)
+		crypto_raise(vm, "Invalid or closed TLS socket");
+
+	if (!uc_crypto_tlssock_fd_open(vm, _uc_fn_this_res(vm), s, false))
+		return NULL;
+
+	if (!uc_crypto_tls_ensure_handshake(vm, s))
+		return ucv_boolean_new(s->connected && s->wlen == 0);
+
+	return ucv_boolean_new(uc_crypto_tls_write_drain(vm, s));
 }
 
 /**
@@ -4970,6 +5217,11 @@ uc_crypto_tlssock_close(uc_vm_t *vm, size_t nargs)
 		close(s->fd);
 		s->fd = -1;
 	}
+
+	free(s->wbuf);
+	s->wbuf = NULL;
+	s->wlen = 0;
+	s->want = UC_TLS_WANT_NONE;
 
 	s->closed = true;
 
@@ -5185,6 +5437,9 @@ static const uc_function_list_t tlssock_fns[] = {
 	{ "read",			uc_crypto_tlssock_read },
 	{ "write",			uc_crypto_tlssock_write },
 	{ "handshake",		uc_crypto_tlssock_handshake },
+	{ "wanted",			uc_crypto_tlssock_wanted },
+	{ "pending",			uc_crypto_tlssock_pending },
+	{ "flush",			uc_crypto_tlssock_flush },
 	{ "close",			uc_crypto_tlssock_close },
 	{ "fileno",			uc_crypto_tlssock_fileno },
 	{ "protocol",		uc_crypto_tlssock_protocol },
