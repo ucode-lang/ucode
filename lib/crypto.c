@@ -56,7 +56,9 @@
 #include <strings.h>
 #include <unistd.h>
 #include <fcntl.h>
+#include <poll.h>
 #include <sys/socket.h>
+#include <time.h>
 #include <netdb.h>
 #include <arpa/inet.h>
 
@@ -2458,6 +2460,7 @@ uc_crypto_generate_ffc_pkey(uc_vm_t *vm, const char *name, uc_value_t *options)
 
 	return pkey;
 }
+
 static EVP_PKEY *
 uc_crypto_generate_pkey(uc_vm_t *vm, const char *type, uc_value_t *options)
 {
@@ -3669,8 +3672,10 @@ typedef struct {
 	bool own_fd;
 	bool connected;
 	bool closed;
-	uc_value_t *sockref;
 } uc_tlssock_t;
+
+/* Maximum time in milliseconds to wait for the peer's close_notify */
+#define UC_CRYPTO_TLS_SHUTDOWN_TIMEOUT_MS 1000
 
 static void
 uc_crypto_tlsctx_destroy(void *ud)
@@ -3688,16 +3693,14 @@ uc_crypto_tlssock_destroy(void *ud)
 {
 	uc_tlssock_t *s = ud;
 
-	if (s) {
-		if (s->ssl)
-			SSL_free(s->ssl);
+	if (!s)
+		return;
 
-		if (s->own_fd && s->fd >= 0)
-			close(s->fd);
+	if (s->ssl)
+		SSL_free(s->ssl);
 
-		ucv_put(s->sockref);
-		free(s);
-	}
+	if (s->own_fd && s->fd >= 0)
+		close(s->fd);
 }
 
 static int
@@ -4063,6 +4066,407 @@ uc_crypto_tcp_connect(const char *host, const char *port)
 	return fd;
 }
 
+/* -------------------------------------------------------------------------
+ * Socket BIO
+ *
+ * OpenSSL's built-in socket BIO sends with plain send(), which raises
+ * SIGPIPE and thereby kills the interpreter when a peer has already
+ * closed the connection.  The socket module avoids this by using
+ * MSG_NOSIGNAL, so TLS uses a custom BIO method doing the same.
+ * ---------------------------------------------------------------------- */
+
+#ifndef MSG_NOSIGNAL
+# define MSG_NOSIGNAL 0
+#endif
+
+typedef struct {
+	int fd;
+} uc_bio_fd_t;
+
+static BIO_METHOD *tls_bio_method = NULL;
+
+static int
+uc_crypto_bio_create(BIO *bio)
+{
+	uc_bio_fd_t *d = calloc(1, sizeof(*d));
+
+	if (!d)
+		return 0;
+
+	d->fd = -1;
+
+	BIO_set_init(bio, 1);
+	BIO_set_data(bio, d);
+	BIO_set_shutdown(bio, 0);
+
+	return 1;
+}
+
+static int
+uc_crypto_bio_destroy(BIO *bio)
+{
+	uc_bio_fd_t *d;
+
+	if (!bio)
+		return 0;
+
+	d = BIO_get_data(bio);
+
+	/* the descriptor is owned by ucode, it is never closed from here */
+	free(d);
+	BIO_set_data(bio, NULL);
+
+	return 1;
+}
+
+static int
+uc_crypto_bio_read(BIO *bio, char *buf, int len)
+{
+	uc_bio_fd_t *d = BIO_get_data(bio);
+	ssize_t r;
+
+	if (!d || !buf || len <= 0)
+		return 0;
+
+	r = recv(d->fd, buf, (size_t)len, 0);
+
+	if (r < 0) {
+		if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK)
+			BIO_set_flags(bio, BIO_FLAGS_READ | BIO_FLAGS_SHOULD_RETRY);
+
+		return -1;
+	}
+
+	return (int)r;
+}
+
+static int
+uc_crypto_bio_write(BIO *bio, const char *buf, int len)
+{
+	uc_bio_fd_t *d = BIO_get_data(bio);
+	ssize_t r;
+
+	if (!d || d->fd < 0 || !buf || len <= 0)
+		return 0;
+
+	r = send(d->fd, buf, (size_t)len, MSG_NOSIGNAL);
+
+	if (r < 0) {
+		if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK)
+			BIO_set_flags(bio, BIO_FLAGS_WRITE | BIO_FLAGS_SHOULD_RETRY);
+
+		return -1;
+	}
+
+	return (int)r;
+}
+
+static int
+uc_crypto_bio_puts(BIO *bio, const char *str)
+{
+	if (!str)
+		return -1;
+
+	return uc_crypto_bio_write(bio, str, (int)strlen(str));
+}
+
+static long
+uc_crypto_bio_ctrl(BIO *bio, int cmd, long arg1, void *arg2)
+{
+	uc_bio_fd_t *d = BIO_get_data(bio);
+
+	if (!d)
+		return -1;
+
+	switch (cmd) {
+	case BIO_C_SET_FD:
+		/* BIO_set_fd() passes the close flag in arg1 and the descriptor in arg2 */
+		if (arg2)
+			d->fd = *(int *)arg2;
+		else
+			d->fd = (int)arg1;
+
+		BIO_set_init(bio, 1);
+
+		return 1;
+
+	case BIO_C_GET_FD:
+		if (arg2)
+			*(int *)arg2 = d->fd;
+
+		return d->fd;
+
+	case BIO_CTRL_GET_CLOSE:
+		return BIO_get_shutdown(bio);
+
+	case BIO_CTRL_SET_CLOSE:
+		BIO_set_shutdown(bio, (int)arg1);
+
+		return 1;
+
+	case BIO_CTRL_PENDING:
+	case BIO_CTRL_WPENDING:
+	case BIO_CTRL_EOF:
+		return 0;
+
+	case BIO_CTRL_FLUSH:
+	case BIO_CTRL_PUSH:
+	case BIO_CTRL_POP:
+		return 1;
+
+	default:
+		return 0;
+	}
+}
+
+static const BIO_METHOD *
+uc_crypto_bio_method(void)
+{
+	BIO_METHOD *m;
+
+	if (tls_bio_method)
+		return tls_bio_method;
+
+	m = BIO_meth_new(BIO_TYPE_DESCRIPTOR, "ucode_tls");
+
+	if (!m)
+		return NULL;
+
+	BIO_meth_set_create(m, uc_crypto_bio_create);
+	BIO_meth_set_destroy(m, uc_crypto_bio_destroy);
+	BIO_meth_set_read(m, uc_crypto_bio_read);
+	BIO_meth_set_write(m, uc_crypto_bio_write);
+	BIO_meth_set_puts(m, uc_crypto_bio_puts);
+	BIO_meth_set_gets(m, NULL);
+	BIO_meth_set_ctrl(m, uc_crypto_bio_ctrl);
+
+	tls_bio_method = m;
+
+	return tls_bio_method;
+}
+
+/**
+ * Attaches the file descriptor to the SSL session.
+ *
+ * Unlike SSL_set_fd() this uses the SIGPIPE suppressing BIO method above.
+ * On platforms without MSG_NOSIGNAL SIGPIPE is disabled on the socket
+ * itself instead.  The descriptor stays owned by ucode in either case.
+ */
+static bool
+uc_crypto_tls_set_fd(uc_vm_t *vm, SSL *ssl, int fd)
+{
+	const BIO_METHOD *method = uc_crypto_bio_method();
+	BIO *bio;
+
+	if (!method) {
+		uc_crypto_raise_openssl(vm, "BIO_meth_new");
+		return false;
+	}
+
+#if defined(SO_NOSIGPIPE)
+	int on = 1;
+
+	setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &on, sizeof(on));
+#endif
+
+	bio = BIO_new(method);
+
+	if (!bio) {
+		uc_crypto_raise_openssl(vm, "BIO_new");
+		return false;
+	}
+
+	BIO_set_fd(bio, fd, BIO_NOCLOSE);
+
+	/* SSL_set_bio() takes ownership of bio, even on failure */
+	SSL_set_bio(ssl, bio, bio);
+
+	return true;
+}
+
+/**
+ * Resolves a file descriptor number from the given value.
+ *
+ * Accepts plain descriptor numbers as well as any value implementing a
+ * `fileno()` method - which includes `socket` module resources - following the
+ * convention shared by the socket, serial and uloop modules.  A `fileno()`
+ * method not returning an integer (such as the `null` reported by closed
+ * sockets) is rejected.
+ *
+ * When `quiet` is true, no exception is raised on invalid inputs.  Exceptions
+ * raised by a user supplied `fileno()` method are propagated in any case.
+ */
+static bool
+uc_crypto_get_fd(uc_vm_t *vm, uc_value_t *val, int *fd, bool quiet)
+{
+	uc_value_t *fn, *rv;
+	int64_t n;
+
+	fn = ucv_property_get(val, "fileno");
+	errno = 0;
+
+	if (ucv_is_callable(fn)) {
+		uc_vm_stack_push(vm, ucv_get(val));
+		uc_vm_stack_push(vm, ucv_get(fn));
+
+		if (uc_vm_call(vm, true, 0) != EXCEPTION_NONE)
+			return false;
+
+		rv = uc_vm_stack_pop(vm);
+		n = ucv_int64_get(rv);
+
+		if (ucv_type(rv) != UC_INTEGER)
+			n = -1;
+
+		ucv_put(rv);
+	}
+	else {
+		ucv_get(val);
+		n = ucv_int64_get(val);
+		ucv_put(val);
+	}
+
+	if (errno != 0 || n < 0 || n > (int64_t)INT_MAX) {
+		if (!quiet)
+			uc_vm_raise_exception(vm, EXCEPTION_TYPE, "Invalid file descriptor number");
+
+		return false;
+	}
+
+	*fd = (int)n;
+
+	return true;
+}
+
+/**
+ * Checks that the descriptor backing a TLS socket is still valid.
+ *
+ * TLS sockets which do not own their descriptor derive it from the value they
+ * have been created from - a socket resource or an object carrying a
+ * `fileno()` method.  Since the BIO of the SSL object refers to a bare
+ * descriptor number, a descriptor closed through that value would make
+ * subsequent TLS operations act on a possibly recycled descriptor, so such
+ * sockets are refused unless the value still reports the very same descriptor
+ * and that descriptor is open.
+ *
+ * When `quiet` is true, no exception is raised for a stale descriptor.
+ */
+static bool
+uc_crypto_tlssock_fd_open(uc_vm_t *vm, uc_value_t *self, uc_tlssock_t *s, bool quiet)
+{
+	int fd;
+
+	if (s->own_fd)
+		return true;
+
+	if (!uc_crypto_get_fd(vm, ucv_resource_value_get(self, 0), &fd, quiet))
+		return false;
+
+	if (fd != s->fd || fcntl(fd, F_GETFD) == -1) {
+		if (!quiet)
+			uc_vm_raise_exception(vm, EXCEPTION_TYPE, "The wrapped socket has been closed");
+
+		return false;
+	}
+
+	return true;
+}
+
+/**
+ * Checks whether the given descriptor refers to a listening socket.
+ */
+static bool
+uc_crypto_tls_fd_listening(int fd)
+{
+	int listening = 0;
+	socklen_t len = sizeof(listening);
+
+	if (getsockopt(fd, SOL_SOCKET, SO_ACCEPTCONN, &listening, &len) < 0)
+		return false;
+
+	return listening;
+}
+
+/**
+ * Waits at most the given number of milliseconds until the given descriptor
+ * becomes readable, or writable when `for_write` is set.
+ */
+static bool
+uc_crypto_tls_fd_wait(int fd, int timeout_ms, bool for_write)
+{
+	struct pollfd pfd = {
+		.fd = fd,
+		.events = for_write ? POLLOUT : POLLIN
+	};
+
+	int rc;
+
+	do {
+		rc = poll(&pfd, 1, timeout_ms);
+	} while (rc < 0 && errno == EINTR);
+
+	return rc > 0;
+}
+
+/**
+ * Returns the number of milliseconds elapsed since an arbitrary monotonic
+ * reference point.
+ */
+static uint64_t
+uc_crypto_monotonic_ms(void)
+{
+	struct timespec ts;
+
+	if (clock_gettime(CLOCK_MONOTONIC, &ts) < 0)
+		return 0;
+
+	return (uint64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+}
+
+/**
+ * Performs the TLS shutdown handshake, giving up once the given timeout expires.
+ *
+ * OpenSSL blocks in SSL_shutdown() while waiting for the close_notify alert of
+ * the peer. To keep closing a TLS socket bounded, the descriptor is temporarily
+ * put into non-blocking mode and the shutdown is retried as long as the peer
+ * keeps responding within the remaining time.
+ */
+static int
+uc_crypto_tls_shutdown(uc_tlssock_t *s, int timeout_ms)
+{
+	uint64_t deadline = uc_crypto_monotonic_ms() + timeout_ms;
+	int orig_flags;
+	int rc;
+
+	orig_flags = fcntl(s->fd, F_GETFL);
+
+	if (orig_flags == -1 || (orig_flags & O_NONBLOCK))
+		return SSL_shutdown(s->ssl);
+
+	if (fcntl(s->fd, F_SETFL, orig_flags | O_NONBLOCK) < 0)
+		return SSL_shutdown(s->ssl);
+
+	while ((rc = SSL_shutdown(s->ssl)) < 0) {
+		int err = SSL_get_error(s->ssl, rc);
+		uint64_t now;
+
+		if (err != SSL_ERROR_WANT_READ && err != SSL_ERROR_WANT_WRITE)
+			break;
+
+		now = uc_crypto_monotonic_ms();
+
+		if (now >= deadline)
+			break;
+
+		if (!uc_crypto_tls_fd_wait(s->fd, (int)(deadline - now), err == SSL_ERROR_WANT_WRITE))
+			break;
+	}
+
+	fcntl(s->fd, F_SETFL, orig_flags);
+
+	return rc;
+}
+
 static bool
 uc_crypto_tls_handshake(uc_vm_t *vm, uc_tlssock_t *s, bool server)
 {
@@ -4078,28 +4482,45 @@ uc_crypto_tls_handshake(uc_vm_t *vm, uc_tlssock_t *s, bool server)
 	return true;
 }
 
+/**
+ * Creates a TLS socket resource.
+ *
+ * When the descriptor is not owned by the new resource, `owner` is stored in
+ * the first value slot of the resource which both keeps the descriptor source
+ * alive for as long as the TLS socket exists and allows checking that the
+ * descriptor is still open.
+ */
 static uc_value_t *
 uc_crypto_tls_socket_new(uc_vm_t *vm, SSL *ssl, int fd, bool own_fd,
-                         uc_value_t *sockref)
+                         uc_value_t *owner)
 {
-	uc_tlssock_t *s = xalloc(sizeof(*s));
+	uc_tlssock_t *s = NULL;
+	uc_value_t *rv;
+
+	rv = ucv_resource_create_ex(vm, "crypto.TLSSocket", (void **)&s, 1, sizeof(*s));
+
+	if (!rv)
+		return NULL;
 
 	s->ssl = ssl;
 	s->fd = fd;
 	s->own_fd = own_fd;
 	s->connected = false;
 	s->closed = false;
-	s->sockref = sockref ? ucv_get(sockref) : NULL;
 
-	return ucv_resource_new(tlssock_type, s);
+	if (!own_fd)
+		ucv_resource_value_set(rv, 0, ucv_get(owner));
+
+	return rv;
 }
 
 /**
  * Connects to a TLS peer.
  *
- * The options object accepts either an existing `socket` resource or a
- * `host`/`port` pair, plus `servername`, `rejectUnauthorized`, `ca`, `cert`
- * and `key`.
+ * The options object accepts either an existing descriptor source - a
+ * `socket` module resource, a descriptor number or an object with a
+ * `fileno()` method - or a `host`/`port` pair, plus `servername`,
+ * `rejectUnauthorized`, `ca`, `cert` and `key`.
  *
  * @function module:crypto.TLSContext#connect
  *
@@ -4137,12 +4558,8 @@ uc_crypto_tls_connect(uc_vm_t *vm, size_t nargs)
 		? ucv_boolean_get(reject) : c->reject_unauthorized;
 
 	if (sock && ucv_type(sock) != UC_NULL) {
-		intptr_t *fdptr = (intptr_t *)ucv_resource_dataptr(sock, "socket");
-
-		if (!fdptr || *fdptr == -1)
-			crypto_type_raise(vm, "socket option is not a valid socket resource");
-
-		fd = (int)*fdptr;
+		if (!uc_crypto_get_fd(vm, sock, &fd, false))
+			return NULL;
 	}
 	else {
 		if (ucv_type(host) != UC_STRING)
@@ -4185,12 +4602,11 @@ uc_crypto_tls_connect(uc_vm_t *vm, size_t nargs)
 
 	SSL_set_connect_state(ssl);
 
-	if (!SSL_set_fd(ssl, fd)) {
+	if (!uc_crypto_tls_set_fd(vm, ssl, fd)) {
 		SSL_free(ssl);
 		if (own_fd)
 			close(fd);
 
-		uc_crypto_raise_openssl(vm, "SSL_set_fd");
 		return NULL;
 	}
 
@@ -4236,12 +4652,13 @@ uc_crypto_tls_connect(uc_vm_t *vm, size_t nargs)
 }
 
 /**
- * Accepts a TLS connection on an already-connected socket.
+ * Accepts a TLS connection on an already connected socket.
  *
  * @function module:crypto.TLSContext#accept
  *
- * @param {module:socket.socket} socket
- * The connected socket returned by `socket.socket#accept`.
+ * @param {module:socket.socket|number|object} socket
+ * The connected socket returned by `socket.socket#accept`, a descriptor
+ * number or any object implementing a `fileno()` method.
  *
  * @returns {module:crypto.TLSSocket}
  * A TLS socket in server mode.
@@ -4251,8 +4668,7 @@ uc_crypto_tls_accept(uc_vm_t *vm, size_t nargs)
 {
 	uc_tlsctx_t *c = uc_fn_thisval("crypto.TLSContext");
 	uc_value_t *sock = uc_fn_arg(0);
-	intptr_t *fdptr;
-	int fd;
+	int fd = -1;
 	SSL *ssl;
 	uc_value_t *rv;
 	uc_tlssock_t *ts;
@@ -4260,15 +4676,14 @@ uc_crypto_tls_accept(uc_vm_t *vm, size_t nargs)
 	if (!c)
 		crypto_raise(vm, "Invalid TLS context");
 
-	if (!sock || ucv_type(sock) != UC_RESOURCE)
-		crypto_type_raise(vm, "Argument is not a valid socket resource");
+	if (!uc_crypto_get_fd(vm, sock, &fd, false))
+		return NULL;
 
-	fdptr = (intptr_t *)ucv_resource_dataptr(sock, "socket");
-
-	if (!fdptr || *fdptr == -1)
-		crypto_type_raise(vm, "Argument is not a valid socket resource");
-
-	fd = (int)*fdptr;
+	/* Wrapping a listening socket in accept state would make the handshake
+	 * block forever since no peer stream is attached to it yet. */
+	if (uc_crypto_tls_fd_listening(fd))
+		crypto_raise(vm, "The socket is in listening state, pass the peer socket "
+			"returned by socket.socket#accept()");
 
 	ssl = SSL_new(c->ctx);
 
@@ -4279,9 +4694,8 @@ uc_crypto_tls_accept(uc_vm_t *vm, size_t nargs)
 
 	SSL_set_accept_state(ssl);
 
-	if (!SSL_set_fd(ssl, fd)) {
+	if (!uc_crypto_tls_set_fd(vm, ssl, fd)) {
 		SSL_free(ssl);
-		uc_crypto_raise_openssl(vm, "SSL_set_fd");
 		return NULL;
 	}
 
@@ -4342,6 +4756,9 @@ uc_crypto_tlssock_read(uc_vm_t *vm, size_t nargs)
 	if (!s || !s->ssl || s->closed)
 		crypto_raise(vm, "Invalid or closed TLS socket");
 
+	if (!uc_crypto_tlssock_fd_open(vm, _uc_fn_this_res(vm), s, false))
+		return NULL;
+
 	if (ucv_type(lenarg) == UC_INTEGER)
 		len = (size_t)ucv_int64_get(lenarg);
 
@@ -4396,6 +4813,9 @@ uc_crypto_tlssock_write(uc_vm_t *vm, size_t nargs)
 	if (!s || !s->ssl || s->closed)
 		crypto_raise(vm, "Invalid or closed TLS socket");
 
+	if (!uc_crypto_tlssock_fd_open(vm, _uc_fn_this_res(vm), s, false))
+		return NULL;
+
 	if (!uc_crypto_decode(vm, uc_fn_arg(0), uc_fn_arg(1), "binary",
 	                      &buf, &len, &tofree))
 		return NULL;
@@ -4436,6 +4856,9 @@ uc_crypto_tlssock_handshake(uc_vm_t *vm, size_t nargs)
 	if (!s || !s->ssl || s->closed)
 		crypto_raise(vm, "Invalid or closed TLS socket");
 
+	if (!uc_crypto_tlssock_fd_open(vm, _uc_fn_this_res(vm), s, false))
+		return NULL;
+
 	if (s->connected)
 		return ucv_boolean_new(true);
 
@@ -4452,10 +4875,14 @@ uc_crypto_tlssock_handshake(uc_vm_t *vm, size_t nargs)
  * When wrapping an existing `socket` resource the descriptor remains owned
  * by that resource.
  *
+ * The close_notify alert of the peer is awaited for at most one second, after
+ * which the connection is closed regardless; this prevents `close()` from
+ * blocking forever against a peer which keeps the connection open.
+ *
  * @function module:crypto.TLSSocket#close
  *
  * @returns {boolean}
- * Whether the shutdown succeeded.
+ * Whether the shutdown completed without errors.
  */
 static uc_value_t *
 uc_crypto_tlssock_close(uc_vm_t *vm, size_t nargs)
@@ -4470,10 +4897,8 @@ uc_crypto_tlssock_close(uc_vm_t *vm, size_t nargs)
 		return ucv_boolean_new(true);
 
 	if (s->ssl) {
-		rc = SSL_shutdown(s->ssl);
-
-		if (rc == 0)
-			rc = SSL_shutdown(s->ssl);
+		if (uc_crypto_tlssock_fd_open(vm, _uc_fn_this_res(vm), s, true))
+			rc = uc_crypto_tls_shutdown(s, UC_CRYPTO_TLS_SHUTDOWN_TIMEOUT_MS);
 
 		SSL_free(s->ssl);
 		s->ssl = NULL;
