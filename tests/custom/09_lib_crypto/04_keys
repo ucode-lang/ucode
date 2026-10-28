@@ -1,5 +1,8 @@
 Key objects support generation, PEM export/import, public-key derivation,
-equality checks and signing/verification with RSA, EC and Ed25519 keys.
+equality checks and signing/verification with RSA, EC and Ed25519 keys.  A
+derived public key never carries private key material and DH as well as DSA
+keys can be generated with either predefined or freshly generated group
+parameters.
 
 -- Args --
 -R
@@ -51,4 +54,106 @@ ec verify: true
 ed verify: true
 rsa verify: true
 rsa sig len: 512
+-- End --
+
+-- Testcase --
+import * as crypto from 'crypto';
+
+let pair = crypto.generateKeyPair('ed25519');
+let pub = pair.privateKey.publicKey();
+
+print("public type: ", pub.type(), " private: ", pub.details().private, "\n");
+print("public pem: ", split(pub.export('pem'), "\n")[0], "\n");
+print("pair public pem: ", split(pair.publicKey.export('pem'), "\n")[0], "\n");
+print("parsed equals: ", crypto.createPublicKey(pair.privateKey.export('pem')).equals(pub), "\n");
+
+let s = crypto.createSign(null);
+s.update('message');
+let sig = s.sign(pair.privateKey, 'hex');
+let v = crypto.createVerify(null);
+v.update('message');
+print("verify with publicKey(): ", v.verify(pub, sig), "\n");
+
+try {
+	let bad = crypto.createSign(null);
+	bad.update('message');
+	bad.sign(pub, 'hex');
+
+	print("signed with public key: true\n");
+}
+catch (e) {
+	print("public key cannot sign: ", e.type, "\n");
+}
+-- End --
+
+-- Args --
+-R
+-- End --
+
+-- Expect stdout --
+public type: public private: false
+public pem: -----BEGIN PUBLIC KEY-----
+pair public pem: -----BEGIN PUBLIC KEY-----
+parsed equals: true
+verify with publicKey(): true
+public key cannot sign: Runtime error
+-- End --
+
+-- Testcase --
+import * as crypto from 'crypto';
+
+function error(fn) {
+	try {
+		fn();
+		return "no error";
+	}
+	catch (e) {
+		return e.message;
+	}
+}
+
+function errtype(fn) {
+	try {
+		fn();
+		return "no error";
+	}
+	catch (e) {
+		return e.type;
+	}
+}
+
+let dh = crypto.generateKey('dh');
+print("dh: ", dh.type(), " ", dh.details().type, " ", dh.details().bits, " public: ", dh.publicKey().details().bits, "\n");
+
+let group = crypto.generateKeyPair('dh', { namedGroup: 'ffdhe3072' });
+print("dh group: ", group.privateKey.details().bits, " ", group.publicKey.type(), "\n");
+
+let params = crypto.generateKey('dh', { modulusLength: 512, generator: 5 });
+print("dh params: ", params.details().bits, " ", split(params.export('pem'), "\n")[0], "\n");
+
+let dsa = crypto.generateKey('dsa', { modulusLength: 1024 });
+let s = crypto.createSign('sha256');
+s.update('message');
+let sig = s.sign(dsa, 'hex');
+let v = crypto.createVerify('sha256');
+v.update('message');
+print("dsa: ", dsa.details().type, " ", dsa.details().bits, " verify: ", v.verify(dsa.publicKey(), sig), "\n");
+
+print("dh size: ", error(() => crypto.generateKey('dh', { modulusLength: 128 })), "\n");
+print("dh group: ", errtype(() => crypto.generateKey('dh', { namedGroup: 'bogus' })), "\n");
+print("dsa size: ", error(() => crypto.generateKey('dsa', { modulusLength: 512 })), "\n");
+-- End --
+
+-- Args --
+-R
+-- End --
+
+-- Expect stdout --
+dh: private dh 2048 public: 2048
+dh group: 3072 public
+dh params: 512 -----BEGIN PRIVATE KEY-----
+dsa: dsa 1024 verify: true
+dh size: DH key size must be between 256 and 16384 bits
+dh group: Runtime error
+dsa size: DSA key size must be between 1024 and 3072 bits
 -- End --

@@ -2344,6 +2344,120 @@ uc_crypto_create_public_key(uc_vm_t *vm, size_t nargs)
 	return uc_crypto_key_wrap(vm, pub, false);
 }
 
+/**
+ * Generates a finite field (DH or DSA) private key.
+ *
+ * Since OpenSSL 3 the public parameters of finite field keys must be
+ * generated first through EVP_PKEY_paramgen(); calling EVP_PKEY_keygen() on
+ * a freshly created context fails with a provider keymgmt error otherwise.
+ * DH keys using a named group are exempt from this since their parameters
+ * are predefined.
+ */
+static EVP_PKEY *
+uc_crypto_generate_ffc_pkey(uc_vm_t *vm, const char *name, uc_value_t *options)
+{
+	bool is_dh = (strcasecmp(name, "DH") == 0);
+	uc_value_t *arg = ucv_object_get(options, "modulusLength", NULL);
+	uc_value_t *alt = ucv_object_get(options, "bits", NULL);
+	uc_value_t *group = ucv_object_get(options, "namedGroup", NULL);
+	uc_value_t *genarg = ucv_object_get(options, "generator", NULL);
+	EVP_PKEY_CTX *ctx, *kctx;
+	EVP_PKEY *params = NULL, *pkey = NULL;
+	const char *groupname = NULL;
+	int bits = 2048;
+	int generator = 2;
+
+	if (ucv_type(arg) != UC_INTEGER && ucv_type(alt) == UC_INTEGER)
+		arg = alt;
+
+	if (ucv_type(arg) == UC_INTEGER)
+		bits = (int)ucv_int64_get(arg);
+
+	if (ucv_type(genarg) == UC_INTEGER)
+		generator = (int)ucv_int64_get(genarg);
+
+	if (ucv_type(group) == UC_STRING) {
+		groupname = ucv_string_get(group);
+	}
+	else if (ucv_type(arg) == UC_INTEGER) {
+		/* an explicit key size asks for freshly generated parameters */
+		if (is_dh) {
+			if (bits < 256 || bits > 16384)
+				crypto_raise(vm, "DH key size must be between 256 and 16384 bits");
+
+			if (generator < 2)
+				crypto_raise(vm, "DH generator must be 2 or larger");
+		}
+		else if (bits < 1024 || bits > 3072) {
+			crypto_raise(vm, "DSA key size must be between 1024 and 3072 bits");
+		}
+	}
+	else if (is_dh) {
+		/* fall back to the predefined RFC 7919 group */
+		groupname = "ffdhe2048";
+	}
+
+	if (groupname) {
+		ctx = EVP_PKEY_CTX_new_from_name(NULL, name, NULL);
+
+		if (!ctx) {
+			uc_crypto_raise_openssl(vm, "EVP_PKEY_CTX_new_from_name");
+			return NULL;
+		}
+
+		if (EVP_PKEY_keygen_init(ctx) <= 0 ||
+		    EVP_PKEY_CTX_set_group_name(ctx, groupname) <= 0 ||
+		    EVP_PKEY_keygen(ctx, &pkey) <= 0) {
+			EVP_PKEY_CTX_free(ctx);
+			uc_crypto_raise_openssl(vm, "DH key generation");
+			return NULL;
+		}
+
+		EVP_PKEY_CTX_free(ctx);
+
+		return pkey;
+	}
+
+	ctx = EVP_PKEY_CTX_new_from_name(NULL, name, NULL);
+
+	if (!ctx) {
+		uc_crypto_raise_openssl(vm, "EVP_PKEY_CTX_new_from_name");
+		return NULL;
+	}
+
+	if (EVP_PKEY_paramgen_init(ctx) <= 0 ||
+	    (is_dh && (EVP_PKEY_CTX_set_dh_paramgen_prime_len(ctx, bits) <= 0 ||
+	               EVP_PKEY_CTX_set_dh_paramgen_generator(ctx, generator) <= 0)) ||
+	    (!is_dh && EVP_PKEY_CTX_set_dsa_paramgen_bits(ctx, bits) <= 0) ||
+	    EVP_PKEY_paramgen(ctx, &params) <= 0) {
+		EVP_PKEY_CTX_free(ctx);
+		uc_crypto_raise_openssl(vm, is_dh ? "DH key parameter setup" : "DSA key parameter setup");
+		return NULL;
+	}
+
+	EVP_PKEY_CTX_free(ctx);
+
+	kctx = EVP_PKEY_CTX_new(params, NULL);
+
+	if (!kctx) {
+		EVP_PKEY_free(params);
+		uc_crypto_raise_openssl(vm, "EVP_PKEY_CTX_new");
+		return NULL;
+	}
+
+	if (EVP_PKEY_keygen_init(kctx) <= 0 ||
+	    EVP_PKEY_keygen(kctx, &pkey) <= 0) {
+		EVP_PKEY_CTX_free(kctx);
+		EVP_PKEY_free(params);
+		uc_crypto_raise_openssl(vm, "EVP_PKEY_keygen");
+		return NULL;
+	}
+
+	EVP_PKEY_CTX_free(kctx);
+	EVP_PKEY_free(params);
+
+	return pkey;
+}
 static EVP_PKEY *
 uc_crypto_generate_pkey(uc_vm_t *vm, const char *type, uc_value_t *options)
 {
@@ -2353,6 +2467,10 @@ uc_crypto_generate_pkey(uc_vm_t *vm, const char *type, uc_value_t *options)
 
 	if (!name)
 		crypto_raise(vm, "Unsupported key type '%s'", type);
+
+	/* finite field algorithms need a separate parameter generation step */
+	if (!strcasecmp(name, "DH") || !strcasecmp(name, "DSA"))
+		return uc_crypto_generate_ffc_pkey(vm, name, options);
 
 	ctx = EVP_PKEY_CTX_new_from_name(NULL, name, NULL);
 
@@ -2415,7 +2533,15 @@ uc_crypto_generate_pkey(uc_vm_t *vm, const char *type, uc_value_t *options)
  *
  * Supported types are `rsa`, `ec`, `ed25519`, `ed448`, `x25519`, `x448`,
  * `dsa` and `dh`.  For RSA the options object accepts `modulusLength`
- * (default `2048`); for EC it accepts `namedCurve` (default `prime256v1`).
+ * (default `2048`); for EC it accepts `namedCurve` (default `prime256v1`);
+ * for DH it accepts `namedGroup` (default `ffdhe2048`) or `modulusLength`
+ * (256 - 16384) together with `generator` (default `2`); for DSA it accepts
+ * `modulusLength` or `bits` (1024 - 3072, default `2048`).
+ *
+ * Specifying a key size for DH or DSA makes OpenSSL generate a fresh set of
+ * group parameters which can take considerable time for large key sizes.
+ * Predefined DH groups are used when `namedGroup` is given or when no key
+ * size was requested at all.
  *
  * @function module:crypto#generateKeyPair
  *
