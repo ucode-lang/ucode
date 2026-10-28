@@ -14,7 +14,10 @@ contrib/lemon
 *.so*
 tests/cram/*.t.err
 tests/cram/.venv
-examples/
+examples/*
+!examples/*.c
+!examples/*.uc
+!/examples/ffi/
 /docs/*
 !/docs/*.md
 !/docs/CNAME
