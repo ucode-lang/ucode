@@ -1,0 +1,381 @@
+TLS sockets keep their own buffers, so an event loop can only drive them by
+asking which direction they are waiting for and re-arming the handle watched
+for that direction. The tests below run a TLS server over uloop: one accepting
+a client connection, one transferring bulk data over a nonblocking socket pair
+until the write side blocks and has to be re-armed for writing.
+
+-- File client.uc --
+import * as crypto from 'crypto';
+
+let ctx = crypto.createSecureContext({ rejectUnauthorized: false });
+let tls = ctx.connect({ host: CLIENT_HOST, port: CLIENT_PORT, servername: 'test.example.com' });
+
+let protocol = tls.protocol();
+let written = tls.write('ping');
+let reply = tls.read(64);
+let closed = tls.close();
+
+print("client protocol: ", protocol, "\n");
+print("client write: ", written, "\n");
+print("client reply: ", reply, "\n");
+print("client closed: ", closed, "\n");
+
+-- End --
+
+-- File cert.pem --
+-----BEGIN CERTIFICATE-----
+MIIDTjCCAjagAwIBAgIUKtPI6cvYdHOLclNdMfCv8A0Ga6IwDQYJKoZIhvcNAQEL
+BQAwGzEZMBcGA1UEAwwQdGVzdC5leGFtcGxlLmNvbTAeFw0yNjEwMjUyMjIyNDZa
+Fw0yNzEwMjUyMjIyNDZaMBsxGTAXBgNVBAMMEHRlc3QuZXhhbXBsZS5jb20wggEi
+MA0GCSqGSIb3DQEBAQUAA4IBDwAwggEKAoIBAQC3FnmKoc0JD876+Ks59zWcyvwF
+Qdqkc2jzmPRfdro08s2Reaq9WpLcMCINAWOwkRMUeep6bU3tINdEw6NrcyqnwRqN
+9RZgiSWp+rfmy7FW33erBAWQjcE82qhTcl0fn+GUfuXjvggNaGJZZRMiOW4deUBV
+Pe/Wc9tRcGJSvPmimj+TA9wmZaY/1Z5U6tDAjaJ/rzPzAg9OYqSKI//ssGlVZkJ2
+Yelic1SMdMhCIgU9i0Qfwu5Yvc1qIXC9eU2022jwlldKUytko9vwIGZd/2Den/m8
+h0dgSjfvb+cwnLc3UjmuPMbgU6qI3XAfIuox8pCbUt2vYrfNOhF1hQ9fvM2VAgMB
+AAGjgYkwgYYwHQYDVR0OBBYEFHa9wraQSVM+XvBqE7aqo0ZZEjrFMB8GA1UdIwQY
+MBaAFHa9wraQSVM+XvBqE7aqo0ZZEjrFMA8GA1UdEwEB/wQFMAMBAf8wMwYDVR0R
+BCwwKoIQdGVzdC5leGFtcGxlLmNvbYcEfwAAAYEQdGVzdEBleGFtcGxlLmNvbTAN
+BgkqhkiG9w0BAQsFAAOCAQEAUwCkou8Zl0mDmz7a4Qm1CUsM5p6NilyKu9tR/UYq
+mADRzRWTQi2w+zDonsqNTP1MAWOihtOw2zCVOG1EY+9dlO30KxeDy5050d+bs59Y
+j3Sp730Gt1KS/wVhInEbu9r76GEIO1PZq7Q4kmtTb1ekS0fPwjSJmTfoS1ifKeqO
+MPYJ7waQ99STgHEm1EhtjSvjaFYNrlynT/eHIO+JDDCSgQE65xiUXn+Tg5IuVe8Q
+EVdm6cyc40Y47HXbIkN1ROXkiY7HTC7XQsdVcII+LssIftYAa6qZZCs/tVPz3iKO
+zZzBmHXFoe1e343swK0MywA8Q+/2e79JUS2jTQYxgX60WA==
+-----END CERTIFICATE-----
+-- End --
+-- File key.pem --
+-----BEGIN PRIVATE KEY-----
+MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC3FnmKoc0JD876
++Ks59zWcyvwFQdqkc2jzmPRfdro08s2Reaq9WpLcMCINAWOwkRMUeep6bU3tINdE
+w6NrcyqnwRqN9RZgiSWp+rfmy7FW33erBAWQjcE82qhTcl0fn+GUfuXjvggNaGJZ
+ZRMiOW4deUBVPe/Wc9tRcGJSvPmimj+TA9wmZaY/1Z5U6tDAjaJ/rzPzAg9OYqSK
+I//ssGlVZkJ2Yelic1SMdMhCIgU9i0Qfwu5Yvc1qIXC9eU2022jwlldKUytko9vw
+IGZd/2Den/m8h0dgSjfvb+cwnLc3UjmuPMbgU6qI3XAfIuox8pCbUt2vYrfNOhF1
+hQ9fvM2VAgMBAAECggEAKkScBq9YAJGPvU0ParBxxiLuj+AmM/UY87QKJsfoMTUk
+1EL8cf6pDQBnvAzoEOlNOFr1ERKO/QGp8QwhfDr4TAY+tSsx4VOISHfDYRsBdAbf
+P7IL/tVbGUt5tNogOZ7Vm0y4kh1bCo1gtzaodixACbnmakeESUQyC9kgOe26zBjg
+KFbx8rV9KdOO/pa+pw+LlX4p0zXu87PXw1kVlGsZD4AHGdV+w2Y544d1ThX29fFN
+0Z4gHylflCKEgI/gNbRXz0au5ifq2SJvIBZLZAnsu9FWLp6uzUM/NipfP8rdGUHi
+wS3R6lyseg8MYmtYMWEjt61AWsSg37gLe/faqiKX+QKBgQDiZ65a6OQJ1HhPMGDo
+jHpLb/bVtjIGTZaHYABSBXKmbUwZLtKeLtxhlGFGgeidDUUTZg2jPm8LpFsfJjvE
+VXxSLQa2rZmO2Y9iXq7BR4p+dN/F4kdmZ0ZIPSXMizP2we/OLVcmoKj4t2lyxinE
+ATenNG/l1qhyYuGrzzGp6Q02uwKBgQDPBT7LFcmf80mrBBcrExyrRZBhdoOWdfAp
+oaXp+lDJzMZc9KQ7C3BILrSA8kk59vHUxDMUzTHYUX+mYC0cctHzRaru8A8tDmzl
+AGGluZxuLUcFdWQ7mOinOJLnaNVlqeM3CI1RmfErU04uzAAKzS8Zk4oAiwxONTwW
+IBftvNlP7wKBgAv3fve/J459dH57CCRCiJRELr/NCYfbwgEVye6L6ytwy3zpRKin
+wW5G8X1QkIL8mJIV6tKeEjCDV22mD7Ko8hFF3/z34A304edJKeN9bIySkOFcvHll
+LAnVcZIGKZD5Xzt+mgSoqUW8LA6s+rgpeE+WLfPwDKc/Ir56DR31+4TRAoGAUtF8
+X25l7NE9RWcrhZXtwC7iJbttxQGFhIIgh8wWCcUcDg/oq55V2uqkV3mWBdRexol/
+DfFQ4YMpF/wdz+W3TCUwzsnGqHW+5pYSemQYypLeeLaP1K/FUzB0xJLR3Avs1BVd
+w6lcK8L14g7GbYvMLeUyLilyUM9HLGrGZ9tG7I0CgYEAkHYJLq2uN0DJEo1catI5
+O92YDXHRiCUDiaa+Fk/LBDOprBS62CfE6dhtc4Puc5ZwRHZucKWAnUupmi5gC0ge
+VzMjFSaOWepNNVt269vqlwClCdzAP7VAIUkvd9E/HeHiEHVbR9/UjUU01V/6BOMQ
+tAVj4mQm83DF6VznmK9z+cY=
+-----END PRIVATE KEY-----
+-- End --
+-- Args --
+-R
+-- End --
+
+-- Testcase --
+import * as uloop from 'uloop';
+import * as crypto from 'crypto';
+import * as socket from 'socket';
+import * as fs from 'fs';
+
+let libdir = null;
+
+for (let pattern in REQUIRE_SEARCH_PATH) {
+	let hit = filter(fs.glob(pattern), p => match(fs.basename(p), /^crypto\.(so|dylib|uc)$/))[0];
+
+	if (hit != null) {
+		libdir = fs.dirname(hit);
+		break;
+	}
+}
+
+if (libdir == null || UCODE_BIN == null)
+	exit(77);
+
+let server = crypto.createSecureContext({
+	cert: `${TESTFILES_PATH}/cert.pem`,
+	key: `${TESTFILES_PATH}/key.pem`,
+});
+
+let listener = socket.listen('127.0.0.1', 0);
+let port = listener.sockname().port;
+
+/* UCODE_BIN may be a command line (e.g. a valgrind wrapper) rather than a
+ * plain executable path, so split it into individual argv entries */
+let argv = filter(split(UCODE_BIN, /\s+/), a => a != '');
+let child = argv[0] != null ? fs.popen([
+	...argv, '-R', '-L', libdir,
+	'-D', `CLIENT_HOST=127.0.0.1`,
+	'-D', `CLIENT_PORT=${port}`,
+	`${TESTFILES_PATH}/client.uc`,
+], 'r') : null;
+
+if (child == null) {
+	listener.close();
+
+	exit(77);
+}
+
+uloop.init();
+
+let steps = 0;
+let request = '';
+let flushed = null;
+let failed = false;
+let pendingBefore = null;
+let listening = null;
+let connection = null;
+
+/* watch for whatever the TLS socket needs next */
+function rearm(handle, tls) {
+	let want = tls.wanted();
+
+	if (want === 'read')
+		handle.events(uloop.ULOOP_READ);
+	else if (want === 'write')
+		handle.events(uloop.ULOOP_WRITE);
+	else
+		handle.events(uloop.ULOOP_READ);
+}
+
+function serve(peer) {
+	let tls = server.accept(peer, { handshake: false });
+
+	connection = uloop.handle(peer, () => {
+		if (++steps > 50) {
+			failed = true;
+			uloop.end();
+			return;
+		}
+
+		/* the handshake is stepped by the events arriving on the socket */
+		if (tls.protocol() == null) {
+			pendingBefore = true;
+
+			if (tls.handshake() == null) {
+				rearm(connection, tls);
+				return;
+			}
+		}
+
+		while (request === '') {
+			let chunk = tls.read(64);
+
+			if (chunk == null)
+				break;
+
+			request += chunk;
+		}
+
+		if (request !== '' && flushed == null) {
+			tls.write(request);
+			flushed = tls.flush();
+		}
+
+		if (request !== '' && flushed) {
+			tls.close();
+			peer.close();
+			uloop.end();
+			return;
+		}
+
+		rearm(connection, tls);
+	}, uloop.ULOOP_READ);
+}
+
+/* registering the listening socket makes uloop take it over as nonblocking one */
+listening = uloop.handle(listener, () => {
+	let peer = listener.accept();
+
+	if (peer == null)
+		return;
+
+	/* stop watching for connections without deleting the handle */
+	listening.events(0);
+
+	serve(peer);
+}, uloop.ULOOP_READ);
+
+uloop.timer(15000, () => {
+	failed = true;
+	uloop.end();
+});
+
+uloop.run();
+
+let detached = listening.events() == uloop.ULOOP_ERROR_CB;
+
+listening.delete();
+
+if (connection != null)
+	connection.delete();
+
+listener.close();
+
+uloop.done();
+
+let out = child.read('all');
+let code = child.close();
+
+print("server failed: ", failed, "\n");
+print("server handshake steps: ", steps > 1, "\n");
+print("server protocol pending: ", pendingBefore, "\n");
+print("server request: ", request, "\n");
+print("server echo flushed: ", flushed, "\n");
+print("server detached: ", detached, "\n");
+print("client exit: ", code, "\n");
+print(out);
+
+-- End --
+
+-- Expect stdout --
+server failed: false
+server handshake steps: true
+server protocol pending: true
+server request: ping
+server echo flushed: true
+server detached: true
+client exit: 0
+client protocol: TLSv1.3
+client write: 4
+client reply: ping
+client closed: true
+-- End --
+-- Testcase --
+import * as uloop from 'uloop';
+import * as crypto from 'crypto';
+import * as socket from 'socket';
+
+let server = crypto.createSecureContext({
+	cert: `${TESTFILES_PATH}/cert.pem`,
+	key: `${TESTFILES_PATH}/key.pem`,
+});
+
+let client = crypto.createSecureContext({ rejectUnauthorized: false });
+
+let pair = socket.pair(socket.SOCK_STREAM | socket.SOCK_NONBLOCK);
+let conn = client.connect({ socket: pair[0], servername: 'test.example.com', handshake: false });
+let peer = server.accept(pair[1], { handshake: false });
+
+uloop.init();
+
+let payload = '0123456789abcdef';
+
+while (length(payload) < 288 * 1024)
+	payload += payload;
+
+let total = length(payload);
+let received = 0;
+let reply = null;
+let waiting = null;
+let arms = 0;
+let drained = false;
+let queued = null;
+let keeps = false;
+let sender = null;
+let reader = null;
+
+/* pump the handshake before any bulk data is queued */
+let rounds = 0;
+
+while (rounds++ < 40 && (conn.protocol() == null || peer.protocol() == null)) {
+	conn.handshake();
+	peer.handshake();
+}
+
+/* the socket buffers are far too small to take this at once */
+queued = conn.write(payload) == 0;
+
+sender = uloop.handle(pair[0], () => {
+	keeps = sender.handle() === pair[0];
+
+	/* keep handing the retained data to the transport until it is gone */
+	if (!conn.flush()) {
+		arms++;
+		sender.events(uloop.ULOOP_WRITE);
+		return;
+	}
+
+	drained = true;
+
+	let chunk = conn.read(64);
+
+	if (chunk != null) {
+		reply = chunk;
+		sender.events(0);
+		uloop.end();
+		return;
+	}
+
+	/* nothing arrived yet, so wait for the answer of the peer now */
+	waiting = conn.wanted();
+	sender.events(uloop.ULOOP_READ);
+}, uloop.ULOOP_WRITE);
+
+reader = uloop.handle(pair[1], () => {
+	while (received < total) {
+		let chunk = peer.read(65536);
+
+		if (chunk == null)
+			break;
+
+		received += length(chunk);
+	}
+
+	if (received == total) {
+		peer.write('done');
+		peer.flush();
+		reader.events(0);
+		return;
+	}
+
+	reader.events(uloop.ULOOP_READ);
+}, uloop.ULOOP_READ);
+
+uloop.timer(15000, () => uloop.end());
+
+uloop.run();
+
+sender.delete();
+reader.delete();
+
+uloop.done();
+
+conn.close();
+peer.close();
+pair[0].close();
+pair[1].close();
+
+print("bulk write queued: ", queued, "\n");
+print("write re-armed: ", arms > 0, "\n");
+print("bulk data arrived: ", received == total, "\n");
+print("drained after flushing: ", drained, "\n");
+print("waiting for reply: ", waiting === 'read', "\n");
+print("reply: ", reply, "\n");
+print("handle keeps descriptor source: ", keeps, "\n");
+print("reader detached: ", reader.events() == uloop.ULOOP_ERROR_CB, "\n");
+print("sender detached: ", sender.events() == uloop.ULOOP_ERROR_CB, "\n");
+
+-- End --
+
+-- Args --
+-R
+-- End --
+
+-- Expect stdout --
+bulk write queued: true
+write re-armed: true
+bulk data arrived: true
+drained after flushing: true
+waiting for reply: true
+reply: done
+handle keeps descriptor source: true
+reader detached: true
+sender detached: true
+-- End --
