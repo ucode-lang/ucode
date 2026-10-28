@@ -39,9 +39,8 @@
  *   curl -k https://127.0.0.1:8443/slow
  *   curl -k --data '{"hello":"world"}' https://127.0.0.1:8443/echo
  *
- * The generate mode makes the private key with the crypto module and runs
- * openssl(1) for the self signing step, since the crypto module parses and
- * verifies certificates but does not issue them.
+ * The generate mode writes a fresh private key and a matching self signed
+ * certificate, both made by the crypto module.
  */
 import * as socket from 'socket';
 import * as crypto from 'crypto';
@@ -746,54 +745,45 @@ function shutdown_start(signal) {
 /*
  * Certificate generation
  *
- * The private key comes from the crypto module; openssl is used for the self
- * signing step only, since the module cannot write certificates.
+ * The private key and the self signed certificate both come from the crypto
+ * module, so running the example needs no external tool.
  */
 function generate_self_signed() {
-	let pair = null;
+	let created = null;
 
 	try {
-		pair = crypto.generateKeyPair('rsa', { modulusLength: 2048 });
+		created = crypto.createCertificate({
+			type: 'ec',
+			namedCurve: 'prime256v1',
+			subject: cfg.name,
+			altNames: [cfg.name, cfg.host],
+			extendedKeyUsage: ['serverAuth']
+		});
 	}
 	catch (e) {
-		fail(`Unable to generate a private key: ${e.message ?? e}\n`);
+		fail(`Unable to create a certificate: ${e.message ?? e}\n`);
 	}
 
-	if (pair == null || pair.privateKey == null)
-		fail('Unable to generate a private key\n');
+	if (created == null || created.privateKey == null)
+		fail('Unable to create a certificate\n');
 
-	if (!fs.writefile(cfg.key, pair.privateKey.export()))
+	if (!fs.writefile(cfg.key, created.privateKey.export()))
 		fail(`Unable to write ${cfg.key}\n`);
 
 	/* the private key is readable by its owner only */
 	fs.chmod(cfg.key, 0o600);
 
-	let proc = fs.popen([
-		'openssl', 'req', '-x509', '-new', '-key', cfg.key,
-		'-out', cfg.cert, '-days', '365',
-		'-subj', `/CN=${cfg.name}`,
-		'-addext', `subjectAltName=DNS:${cfg.name},IP:${cfg.host}`
-	], 'r');
-
-	if (proc == null)
-		fail(`Unable to run openssl: ${fs.error()}\n`);
-
-	let output = proc.read();
-	let rc = proc.close();
-
-	if (rc != 0)
-		return fail(`openssl failed with status ${rc}\n`);
+	if (!fs.writefile(cfg.cert, created.certificate.toPEM()))
+		fail(`Unable to write ${cfg.cert}\n`);
 
 	/* the generated material is checked the way serving would use it */
 	if (context_new() == null)
 		return fail(`The generated certificate is not usable: ${context_error}\n`);
 
-	let cert = server_cert;
-
 	printf('Wrote %s and %s\n', cfg.key, cfg.cert);
-	printf('  subject: %s\n', cert.subject());
-	printf('  expires: %s\n', cert.validTo());
-	printf('  sha256:  %s\n', cert.fingerprint());
+	printf('  subject: %s\n', server_cert.subject());
+	printf('  expires: %s\n', server_cert.validTo());
+	printf('  sha256:  %s\n', server_cert.fingerprint());
 }
 
 /*
