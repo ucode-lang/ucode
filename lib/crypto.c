@@ -77,6 +77,23 @@
  *   print(secret == bob.computeSecret(alice.publicKey()), '\n');
  *   ```
  *
+ * A TLS connection is made from a context, and the session it establishes can
+ * be handed to a later connection of the same context to resume it:
+ *
+ *   ```javascript
+ *   import * as crypto from 'crypto';
+ *
+ *   let ctx = crypto.createSecureContext({ ca: caPem });
+ *   let first = ctx.connect({ host: 'example.com', port: 443 });
+ *   let session = first.getSession();
+ *
+ *   first.close();
+ *
+ *   let later = ctx.connect({ host: 'example.com', port: 443, session: session });
+ *
+ *   print(later.resumed(), '\n');
+ *   ```
+ *
  * @module crypto
  */
 
@@ -6388,6 +6405,12 @@ typedef struct {
 	 * so the socket retains ownership of the buffer until it is drained. */
 	unsigned char *wbuf;
 	size_t wlen;
+
+	/* Plaintext the peer sent after the handshake which was read to take in
+	 * the session tickets of a TLS 1.3 connection, kept until read() hands it
+	 * over. */
+	unsigned char *rbuf;
+	size_t rlen, rcap;
 } uc_tlssock_t;
 
 #define UC_TLS_WANT_NONE	0
@@ -6493,6 +6516,7 @@ uc_crypto_tlssock_destroy(void *ud)
 		SSL_free(s->ssl);
 
 	free(s->wbuf);
+	free(s->rbuf);
 
 	if (s->own_fd && s->fd >= 0)
 		close(s->fd);
@@ -6704,6 +6728,13 @@ uc_crypto_tls_load_key(uc_vm_t *vm, SSL_CTX *ctx, uc_value_t *keyval,
  *   - `ciphers` / `ciphersuites`: OpenSSL cipher selection strings
  *   - `alpnProtocols`: preferred application protocols, e.g. `['h2', 'http/1.1']`
  *   - `verifyDepth`: maximum depth of the peer certificate chain
+ *   - `sessionTimeout`: seconds a session of this context may be resumed for,
+ *     `7200` by default
+ *
+ * A context hands out sessions its peer can resume later, which
+ * `TLSSocket#getSession()` returns and `TLSContext#connect()` accepts again.
+ * Resuming needs the context which issued the session, the tickets a server
+ * sends are tied to it.
  *
  * @function module:crypto#createSecureContext
  *
@@ -6737,6 +6768,11 @@ uc_crypto_create_secure_context(uc_vm_t *vm, size_t nargs)
 
 	SSL_CTX_set_options(ctx, SSL_OP_NO_COMPRESSION);
 	SSL_CTX_set_verify(ctx, SSL_VERIFY_NONE, NULL);
+
+	/* A server hands out sessions a peer can resume only when it has a session
+	 * id context, which the tickets a TLS 1.3 server sends need as well. */
+	SSL_CTX_set_session_id_context(ctx, (const unsigned char *)"ucode",
+	                               sizeof("ucode") - 1);
 
 	c = xalloc(sizeof(*c));
 	c->ctx = ctx;
@@ -6831,6 +6867,12 @@ uc_crypto_create_secure_context(uc_vm_t *vm, size_t nargs)
 
 		if (ucv_type(v) == UC_INTEGER)
 			SSL_CTX_set_verify_depth(ctx, (int)ucv_int64_get(v));
+
+		/* how long a session of this context stays resumable */
+		v = ucv_object_get(options, "sessionTimeout", NULL);
+
+		if (ucv_type(v) == UC_INTEGER && ucv_int64_get(v) >= 0)
+			SSL_CTX_set_timeout(ctx, (long)ucv_int64_get(v));
 
 		v = ucv_object_get(options, "alpnProtocols", NULL);
 
@@ -7425,6 +7467,89 @@ uc_crypto_tls_ensure_handshake(uc_vm_t *vm, uc_tlssock_t *s)
 	}
 }
 
+/* A TLS 1.3 peer sends the tickets which make a session resumable after the
+ * handshake completed, so a session taken right after connecting is not
+ * resumable until the records carrying them were read.  Read whatever is
+ * already waiting for us without blocking, up to a limit; plaintext which the
+ * peer sent as application data is kept until read() hands it over. */
+#define UC_TLS_TICKET_DRAIN_LIMIT	(64 * 1024)
+
+static void
+uc_crypto_tls_take_tickets(uc_tlssock_t *s)
+{
+	struct pollfd pfd = { .fd = s->fd, .events = POLLIN };
+	unsigned char buf[4096];
+	int orig_flags, n;
+
+	if (!s->connected || s->server || !s->ssl || s->fd < 0)
+		return;
+
+	/* a TLS 1.2 peer sends its ticket as part of the handshake */
+	if (SSL_version(s->ssl) < TLS1_3_VERSION)
+		return;
+
+	orig_flags = fcntl(s->fd, F_GETFL);
+
+	if (orig_flags < 0)
+		return;
+
+	if (!(orig_flags & O_NONBLOCK) &&
+	    fcntl(s->fd, F_SETFL, orig_flags | O_NONBLOCK) < 0)
+		return;
+
+	while (s->rlen < UC_TLS_TICKET_DRAIN_LIMIT &&
+	       (SSL_pending(s->ssl) > 0 || poll(&pfd, 1, 0) == 1)) {
+		n = SSL_read(s->ssl, buf, sizeof(buf));
+
+		if (n <= 0)
+			break;
+
+		if (s->rlen + (size_t)n > s->rcap) {
+			s->rcap = s->rlen + (size_t)n;
+			s->rbuf = xrealloc(s->rbuf, s->rcap);
+		}
+
+		memcpy(s->rbuf + s->rlen, buf, (size_t)n);
+		s->rlen += (size_t)n;
+	}
+
+	if (!(orig_flags & O_NONBLOCK))
+		fcntl(s->fd, F_SETFL, orig_flags);
+
+	s->want = UC_TLS_WANT_NONE;
+
+	/* a record which could not be completed yet is one this helper retries
+	 * with the next read of the socket */
+	ERR_clear_error();
+}
+
+/* Hands over the plaintext read ahead by uc_crypto_tls_take_tickets(). */
+static uc_value_t *
+uc_crypto_tls_read_buffered(uc_tlssock_t *s, size_t len)
+{
+	uc_value_t *rv;
+	size_t take;
+
+	if (!s->rlen)
+		return NULL;
+
+	take = s->rlen < len ? s->rlen : len;
+	rv = ucv_string_new_length((char *)s->rbuf, take);
+
+	s->rlen -= take;
+
+	if (!s->rlen) {
+		free(s->rbuf);
+		s->rbuf = NULL;
+		s->rcap = 0;
+	}
+	else {
+		memmove(s->rbuf, s->rbuf + take, s->rlen);
+	}
+
+	return rv;
+}
+
 /**
  * Creates a TLS socket resource.
  *
@@ -7464,7 +7589,11 @@ uc_crypto_tls_socket_new(uc_vm_t *vm, SSL *ssl, int fd, bool own_fd,
  * The options object accepts either an existing descriptor source - a
  * `socket` module resource, a descriptor number or an object with a
  * `fileno()` method - or a `host`/`port` pair, plus `servername`,
- * `rejectUnauthorized`, `ca`, `cert` and `key`.
+ * `rejectUnauthorized`, `ca`, `cert`, `key` and `session`.
+ *
+ * A `session` is one a previous connection handed out through
+ * `TLSSocket#getSession()`; giving one asks the peer to resume that session
+ * instead of negotiating a new one.
  *
  * Setting `handshake` to `false` creates the TLS socket without performing the
  * handshake, leaving the connection in plain text until `handshake()` is called
@@ -7477,15 +7606,27 @@ uc_crypto_tls_socket_new(uc_vm_t *vm, SSL *ssl, int fd, bool own_fd,
  *
  * @returns {module:crypto.TLSSocket}
  * A connected TLS socket.
+ *
+ * @example
+ * let first = ctx.connect({ host: 'example.com', port: 443 });
+ * let session = first.getSession();
+ *
+ * first.close();
+ *
+ * let second = ctx.connect({ host: 'example.com', port: 443, session: session });
+ *
+ * print(second.resumed(), '\n');
  */
 static uc_value_t *
 uc_crypto_tls_connect(uc_vm_t *vm, size_t nargs)
 {
 	uc_tlsctx_t *c = uc_fn_thisval("crypto.TLSContext");
 	uc_value_t *options = uc_fn_arg(0);
-	uc_value_t *sock, *host, *port, *servername, *reject, *opt;
+	uc_value_t *sock, *host, *port, *servername, *reject, *opt, *session;
 	const char *hoststr = NULL, *portstr = NULL, *sniname = NULL;
 	bool reject_unauth, own_fd = false, eager = true;
+	SSL_SESSION *sess = NULL;
+	const unsigned char *p;
 	int fd = -1;
 	SSL *ssl;
 	uc_value_t *rv;
@@ -7512,6 +7653,27 @@ uc_crypto_tls_connect(uc_vm_t *vm, size_t nargs)
 
 	if (ucv_type(opt) == UC_BOOLEAN)
 		eager = ucv_boolean_get(opt);
+
+	/* decode a session before a connection is opened, a value which is not a
+	 * session should not leave an unused connection behind */
+	session = ucv_object_get(options, "session", NULL);
+
+	if (session && ucv_type(session) != UC_NULL) {
+		if (ucv_type(session) != UC_STRING) {
+			crypto_type_raise(vm, "TLS session must be a string");
+
+			return NULL;
+		}
+
+		p = (const unsigned char *)ucv_string_get(session);
+		sess = d2i_SSL_SESSION(NULL, &p, (long)ucv_string_length(session));
+
+		if (!sess) {
+			uc_crypto_raise_openssl(vm, "Invalid TLS session");
+
+			return NULL;
+		}
+	}
 
 	if (sock && ucv_type(sock) != UC_NULL) {
 		if (!uc_crypto_get_fd(vm, sock, &fd, false))
@@ -7557,6 +7719,23 @@ uc_crypto_tls_connect(uc_vm_t *vm, size_t nargs)
 	}
 
 	SSL_set_connect_state(ssl);
+
+	if (sess) {
+		/* the session takes a reference of its own, so it can be released */
+		if (SSL_set_session(ssl, sess) != 1) {
+			SSL_SESSION_free(sess);
+			SSL_free(ssl);
+
+			if (own_fd)
+				close(fd);
+
+			uc_crypto_raise_openssl(vm, "SSL_set_session");
+
+			return NULL;
+		}
+
+		SSL_SESSION_free(sess);
+	}
 
 	if (!uc_crypto_tls_set_fd(vm, ssl, fd)) {
 		SSL_free(ssl);
@@ -7813,6 +7992,7 @@ uc_crypto_tlssock_read(uc_vm_t *vm, size_t nargs)
 	uc_value_t *lenarg = uc_fn_arg(0);
 	size_t len = 16384;
 	unsigned char *buf;
+	uc_value_t *rv;
 	int n;
 
 	if (!s || !s->ssl || s->closed)
@@ -7830,11 +8010,16 @@ uc_crypto_tlssock_read(uc_vm_t *vm, size_t nargs)
 	if (len == 0 || len > (1 << 20))
 		crypto_raise(vm, "Invalid read length");
 
+	rv = uc_crypto_tls_read_buffered(s, len);
+
+	if (rv != NULL)
+		return rv;
+
 	buf = xalloc(len + 1);
 	n = SSL_read(s->ssl, buf, (int)len);
 
 	if (n > 0) {
-		uc_value_t *rv = ucv_string_new_length((char *)buf, (size_t)n);
+		rv = ucv_string_new_length((char *)buf, (size_t)n);
 
 		free(buf);
 		s->want = UC_TLS_WANT_NONE;
@@ -8034,7 +8219,7 @@ uc_crypto_tlssock_pending(uc_vm_t *vm, size_t nargs)
 	if (!s || !s->ssl)
 		crypto_raise(vm, "Invalid or closed TLS socket");
 
-	return ucv_int64_new(SSL_pending(s->ssl));
+	return ucv_int64_new(SSL_pending(s->ssl) + (int)s->rlen);
 }
 
 /**
@@ -8109,6 +8294,10 @@ uc_crypto_tlssock_close(uc_vm_t *vm, size_t nargs)
 	free(s->wbuf);
 	s->wbuf = NULL;
 	s->wlen = 0;
+	free(s->rbuf);
+	s->rbuf = NULL;
+	s->rlen = 0;
+	s->rcap = 0;
 	s->want = UC_TLS_WANT_NONE;
 
 	s->closed = true;
@@ -8350,6 +8539,95 @@ uc_crypto_tlssock_verify_result(uc_vm_t *vm, size_t nargs)
 	return ucv_string_new(X509_verify_cert_error_string(rc));
 }
 
+/**
+ * Returns the session of the connection in the form which allows resuming it.
+ *
+ * Pass the value to the `session` option of `TLSContext#connect()` to resume
+ * the connection instead of negotiating a new one.  A session belongs to the
+ * peer which issued it and to the version of OpenSSL which encoded it, so it
+ * is worth keeping for as long as the same peer is connected to.
+ *
+ * A TLS 1.3 peer sends the tickets a resumable session needs after the
+ * handshake completed, which this method waits for before returning.
+ *
+ * @function module:crypto.TLSSocket#getSession
+ *
+ * @returns {?string}
+ * The encoded session, or `null` when the connection has no session which can
+ * be resumed.
+ *
+ * @example
+ * let ctx = crypto.createSecureContext({ ca: caPem });
+ * let first = ctx.connect({ host: 'example.com', port: 443 });
+ * let session = first.getSession();
+ *
+ * first.close();
+ *
+ * let second = ctx.connect({ host: 'example.com', port: 443, session: session });
+ *
+ * print(second.resumed(), '\n');
+ */
+static uc_value_t *
+uc_crypto_tlssock_get_session(uc_vm_t *vm, size_t nargs)
+{
+	uc_tlssock_t *s = uc_fn_thisval("crypto.TLSSocket");
+	SSL_SESSION *session;
+	uc_value_t *rv;
+	unsigned char *der;
+	const unsigned char *p;
+	int len;
+
+	if (!s || !s->ssl)
+		crypto_raise(vm, "Invalid or closed TLS socket");
+
+	if (!s->connected)
+		return NULL;
+
+	uc_crypto_tls_take_tickets(s);
+
+	/* the reference taken here keeps the session alive for as long as it is
+	 * used, independent of the socket it was taken from */
+	session = SSL_get1_session(s->ssl);
+
+	if (!session)
+		return NULL;
+
+	der = NULL;
+	len = i2d_SSL_SESSION(session, &der);
+	SSL_SESSION_free(session);
+
+	if (len <= 0 || !der) {
+		uc_crypto_raise_openssl(vm, "i2d_SSL_SESSION");
+		return NULL;
+	}
+
+	p = der;
+	rv = ucv_string_new_length((char *)p, (size_t)len);
+
+	OPENSSL_free(der);
+
+	return rv;
+}
+
+/**
+ * Returns whether the peer resumed a session instead of negotiating a new one.
+ *
+ * @function module:crypto.TLSSocket#resumed
+ *
+ * @returns {boolean}
+ * Whether the connection runs on a resumed session.
+ */
+static uc_value_t *
+uc_crypto_tlssock_resumed(uc_vm_t *vm, size_t nargs)
+{
+	uc_tlssock_t *s = uc_fn_thisval("crypto.TLSSocket");
+
+	if (!s || !s->ssl)
+		crypto_raise(vm, "Invalid or closed TLS socket");
+
+	return ucv_boolean_new(s->connected && SSL_session_reused(s->ssl) == 1);
+}
+
 static const uc_function_list_t tlssock_fns[] = {
 	{ "read",			uc_crypto_tlssock_read },
 	{ "write",			uc_crypto_tlssock_write },
@@ -8366,6 +8644,8 @@ static const uc_function_list_t tlssock_fns[] = {
 	{ "verify",			uc_crypto_tlssock_verify },
 	{ "authorized",		uc_crypto_tlssock_authorized },
 	{ "verifyResult",	uc_crypto_tlssock_verify_result },
+	{ "getSession",		uc_crypto_tlssock_get_session },
+	{ "resumed",			uc_crypto_tlssock_resumed },
 };
 
 /* === SECTION MARKER === */
