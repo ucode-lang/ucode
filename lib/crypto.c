@@ -6071,6 +6071,281 @@ uc_crypto_diffie_hellman(uc_vm_t *vm, size_t nargs)
 /* === SECTION MARKER === */
 
 /* -------------------------------------------------------------------------
+ * Available algorithms (Node.js getHashes, getCiphers, getCurves)
+ * ---------------------------------------------------------------------- */
+
+static int
+uc_crypto_curve_cmp(const void *k1, const void *k2)
+{
+	uc_value_t * const *v1 = k1;
+	uc_value_t * const *v2 = k2;
+	uc_value_t *n1 = ucv_object_get(*v1, "name", NULL);
+	uc_value_t *n2 = ucv_object_get(*v2, "name", NULL);
+
+	return strcmp(ucv_string_get(n1), ucv_string_get(n2));
+}
+
+static int
+uc_crypto_name_cmp(const void *k1, const void *k2)
+{
+	uc_value_t * const *v1 = k1;
+	uc_value_t * const *v2 = k2;
+
+	return strcmp(ucv_string_get(*v1), ucv_string_get(*v2));
+}
+
+static bool
+uc_crypto_name_known(uc_value_t *names, const char *name)
+{
+	size_t i;
+
+	for (i = 0; i < ucv_array_length(names); i++) {
+		uc_value_t *known = ucv_array_get(names, i);
+
+		if (!strcmp(ucv_string_get(known), name))
+			return true;
+	}
+
+	return false;
+}
+
+/* Providers list the algorithms they implement, which is not the same as the
+ * names OpenSSL knows: the name tables also list the algorithms of providers
+ * which are not loaded.  Only the algorithms which both a provider implements
+ * and the module can look up are worth reporting. */
+static void
+uc_crypto_md_iter(EVP_MD *md, void *arg)
+{
+	uc_value_t *names = arg;
+	const char *name;
+
+	if (!md)
+		return;
+
+	name = EVP_MD_get0_name(md);
+
+	/* The extendable functions have no digest of their own, they need a
+	 * requested length, which the hash objects of this module do not take. */
+	if (!name || EVP_MD_get_size(md) <= 0 || !uc_crypto_digest(name) ||
+	    uc_crypto_name_known(names, name))
+		return;
+
+	ucv_array_push(names, ucv_string_new(name));
+}
+
+/**
+ * Lists the digest algorithms which are available.
+ *
+ * The names are the ones the module accepts for `createHash()`, `hash()`,
+ * `hmac()` and the digest options of the other functions.  Each algorithm is
+ * listed once, under the name its provider reports, which is not necessarily
+ * the shortest name it goes by; `SHA2-256` is also accepted as `sha256` for
+ * example.  The list depends on the version of OpenSSL in use and on the
+ * providers it loaded.
+ *
+ * @function module:crypto#getHashes
+ *
+ * @returns {string[]}
+ * The names of the available digest algorithms.
+ *
+ * @example
+ * let hashes = crypto.getHashes();
+ *
+ * print(index(hashes, 'SHA2-256') >= 0, '\n');
+ */
+static uc_value_t *
+uc_crypto_get_hashes(uc_vm_t *vm, size_t nargs)
+{
+	uc_value_t *names = ucv_array_new(vm);
+
+	EVP_MD_do_all_provided(NULL, uc_crypto_md_iter, names);
+	ucv_array_sort(names, uc_crypto_name_cmp);
+
+	return names;
+}
+
+static void
+uc_crypto_cipher_iter(EVP_CIPHER *cipher, void *arg)
+{
+	uc_value_t *names = arg;
+	const char *name;
+	int mode;
+
+	if (!cipher)
+		return;
+
+	name = EVP_CIPHER_get0_name(cipher);
+
+	if (!name || !uc_crypto_cipher(name) || uc_crypto_name_known(names, name))
+		return;
+
+	mode = EVP_CIPHER_get_mode(cipher);
+
+	/* The CCM variants take an initialisation vector which carries their own
+	 * parameters and the ones which authenticate in CBC mode work per record,
+	 * which is more setup than update() and final() can express, so they are
+	 * not offered. */
+	if (mode == EVP_CIPH_CCM_MODE ||
+	    (mode == EVP_CIPH_CBC_MODE && (EVP_CIPHER_get_flags(cipher) & EVP_CIPH_FLAG_AEAD_CIPHER)))
+		return;
+
+	ucv_array_push(names, ucv_string_new(name));
+}
+
+/**
+ * Lists the cipher algorithms which are available.
+ *
+ * The names are the ones the module accepts for `createCipheriv()`,
+ * `createDecipheriv()` and `getCipherInfo()`.  Each algorithm is listed under
+ * the name its provider reports, the aliases of the algorithms are accepted
+ * too, `aes-256-gcm` for `AES-256-GCM` for example.
+ *
+ * The algorithms which need more setup than the cipher objects of this module
+ * provide are left out, which are the CCM variants and the ones which
+ * authenticate in CBC mode.
+ *
+ * @function module:crypto#getCiphers
+ *
+ * @returns {string[]}
+ * The names of the available cipher algorithms.
+ *
+ * @example
+ * let ciphers = crypto.getCiphers();
+ *
+ * print(index(ciphers, 'AES-256-GCM') >= 0, '\n');
+ */
+static uc_value_t *
+uc_crypto_get_ciphers(uc_vm_t *vm, size_t nargs)
+{
+	uc_value_t *names = ucv_array_new(vm);
+
+	EVP_CIPHER_do_all_provided(NULL, uc_crypto_cipher_iter, names);
+	ucv_array_sort(names, uc_crypto_name_cmp);
+
+	return names;
+}
+
+/**
+ * Reports the sizes a cipher algorithm works with.
+ *
+ * The lengths are in bytes.  `aead` tells whether the algorithm appends an
+ * authentication tag, for which `authTagLength` of `createCipheriv()` sets the
+ * size.
+ *
+ * The algorithms of the default provider are known by many aliases, `name` is
+ * the algorithm name as given, `standardName` the one the implementing
+ * provider reports for it.
+ *
+ * @function module:crypto#getCipherInfo
+ *
+ * @param {string} algorithm
+ * The name of a cipher algorithm.
+ *
+ * @returns {?object}
+ * The properties `name`, `standardName`, `keyLength`, `ivLength`,
+ * `blockLength` and `aead`, or null when no loaded provider implements the
+ * algorithm.
+ *
+ * @example
+ * let info = crypto.getCipherInfo('aes-256-gcm');
+ *
+ * printf('%s key %d iv %d\n', info.name, info.keyLength, info.ivLength);
+ */
+static uc_value_t *
+uc_crypto_cipher_info(uc_vm_t *vm, size_t nargs)
+{
+	uc_value_t *alg = uc_fn_arg(0);
+	const EVP_CIPHER *cipher;
+	uc_value_t *rv;
+
+	if (ucv_type(alg) != UC_STRING)
+		crypto_type_raise(vm, "Cipher algorithm must be a string");
+
+	cipher = uc_crypto_cipher(ucv_string_get(alg));
+
+	if (!cipher)
+		return NULL;
+
+	rv = ucv_object_new(vm);
+
+	ucv_object_add(rv, "name", ucv_string_new(ucv_string_get(alg)));
+	ucv_object_add(rv, "standardName", ucv_string_new(EVP_CIPHER_get0_name(cipher)));
+	ucv_object_add(rv, "keyLength", ucv_int64_new(EVP_CIPHER_get_key_length(cipher)));
+	ucv_object_add(rv, "ivLength", ucv_int64_new(EVP_CIPHER_get_iv_length(cipher)));
+	ucv_object_add(rv, "blockLength", ucv_int64_new(EVP_CIPHER_get_block_size(cipher)));
+	ucv_object_add(rv, "aead", ucv_boolean_new(uc_crypto_is_aead(cipher)));
+
+	return rv;
+}
+
+/**
+ * Lists the elliptic curves which are available.
+ *
+ * The names are the ones accepted for `curve` and `namedCurve` of
+ * `generateKeyPair()` and `diffieHellman()`.  The `alias` is the name the
+ * curves are known by outside of OpenSSL, which is null for the curves without
+ * one.  The curves of the key types `x25519` and `x448` are selected through
+ * the key type instead.
+ *
+ * @function module:crypto#getCurves
+ *
+ * @returns {object[]}
+ * The properties `name`, `alias` and `bits` of each available curve.
+ *
+ * @example
+ * for (let curve in crypto.getCurves())
+ * 	printf('%s %d\n', curve.name, curve.bits);
+ */
+static uc_value_t *
+uc_crypto_get_curves(uc_vm_t *vm, size_t nargs)
+{
+	EC_builtin_curve *curves = NULL;
+	uc_value_t *rv, *entry;
+	EC_GROUP *group;
+	const char *alias;
+	size_t n, i;
+
+	rv = ucv_array_new(vm);
+
+	/* asking without a buffer gives the number of curves available */
+	n = EC_get_builtin_curves(NULL, 0);
+
+	if (n > 0)
+		curves = xalloc(n * sizeof(*curves));
+
+	if (!curves || EC_get_builtin_curves(curves, n) <= 0) {
+		free(curves);
+		return rv;
+	}
+
+	for (i = 0; i < n; i++) {
+		group = EC_GROUP_new_by_curve_name(curves[i].nid);
+
+		if (!group)
+			continue;
+
+		entry = ucv_object_new(vm);
+		alias = EC_curve_nid2nist(curves[i].nid);
+
+		ucv_object_add(entry, "name", ucv_string_new(OBJ_nid2sn(curves[i].nid)));
+		ucv_object_add(entry, "alias", alias ? ucv_string_new(alias) : NULL);
+		ucv_object_add(entry, "bits", ucv_int64_new(EC_GROUP_get_degree(group)));
+
+		EC_GROUP_free(group);
+
+		ucv_array_push(rv, entry);
+	}
+
+	free(curves);
+
+	ucv_array_sort(rv, uc_crypto_curve_cmp);
+
+	return rv;
+}
+
+/* === SECTION MARKER === */
+
+/* -------------------------------------------------------------------------
  * TLS (Node.js tls.createSecureContext / tls.connect, Python ssl)
  * ---------------------------------------------------------------------- */
 
@@ -8631,6 +8906,10 @@ static const uc_function_list_t global_fns[] = {
 	{ "hkdf",			uc_crypto_hkdf },
 	{ "scrypt",			uc_crypto_scrypt },
 	{ "timingSafeEqual",uc_crypto_timing_safe_equal },
+	{ "getHashes",		uc_crypto_get_hashes },
+	{ "getCiphers",		uc_crypto_get_ciphers },
+	{ "getCipherInfo",	uc_crypto_cipher_info },
+	{ "getCurves",		uc_crypto_get_curves },
 	{ "hash",			uc_crypto_hash_oneshot },
 	{ "hmac",			uc_crypto_hmac_oneshot },
 	{ "version",		uc_crypto_version },
