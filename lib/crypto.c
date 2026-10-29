@@ -2642,7 +2642,6 @@ uc_crypto_generate_pkey(uc_vm_t *vm, const char *type, uc_value_t *options)
 	else if (!strcasecmp(name, "EC")) {
 		const char *curve = "prime256v1";
 		uc_value_t *c = ucv_object_get(options, "namedCurve", NULL);
-		int nid;
 
 		if (!c || ucv_type(c) != UC_STRING)
 			c = ucv_object_get(options, "curve", NULL);
@@ -2650,13 +2649,12 @@ uc_crypto_generate_pkey(uc_vm_t *vm, const char *type, uc_value_t *options)
 		if (ucv_type(c) == UC_STRING)
 			curve = ucv_string_get(c);
 
-		nid = OBJ_txt2nid(curve);
-
-		if (nid == NID_undef ||
-		    EVP_PKEY_CTX_set_ec_paramgen_curve_nid(ctx, nid) <= 0 ||
-		    EVP_PKEY_CTX_set_ec_param_enc(ctx, OPENSSL_EC_NAMED_CURVE) <= 0) {
+		/* the provider group name API accepts curve names, aliases and OIDs */
+		if (EVP_PKEY_CTX_set_group_name(ctx, curve) <= 0) {
 			EVP_PKEY_CTX_free(ctx);
-			uc_crypto_raise_openssl(vm, "EC key parameter setup");
+			ERR_clear_error();
+			crypto_raise(vm, "Unknown elliptic curve '%s'", curve);
+
 			return NULL;
 		}
 	}
