@@ -126,12 +126,19 @@ static uc_resource_type_t *dh_type;
 static uc_resource_type_t *tlsctx_type;
 static uc_resource_type_t *tlssock_type;
 
+/* OpenSSL keeps the reasons for a failed operation in a queue belonging to
+ * the thread.  A function which rejects an operation on its own leaves the
+ * reasons of an earlier failed operation in it, which the next function to
+ * report one would then present as its own reason, so rejecting anything
+ * clears the queue. */
 #define crypto_raise(vm, ...) do { \
+	ERR_clear_error(); \
 	uc_vm_raise_exception((vm), EXCEPTION_RUNTIME, __VA_ARGS__); \
 	return NULL; \
 } while (0)
 
 #define crypto_type_raise(vm, ...) do { \
+	ERR_clear_error(); \
 	uc_vm_raise_exception((vm), EXCEPTION_TYPE, __VA_ARGS__); \
 	return NULL; \
 } while (0)
@@ -433,68 +440,147 @@ uc_crypto_decode(uc_vm_t *vm, uc_value_t *val, uc_value_t *encval,
 	return false;
 }
 
+/* OpenSSL caches the algorithms it fetched, the module only has to remember
+ * which algorithm belongs to which name.  It has no teardown which knows when
+ * a script stops using an algorithm, so the fetched algorithms are kept for
+ * the lifetime of the process.  The number of names is bounded by the number
+ * of algorithms the loaded providers implement. */
+struct uc_crypto_md {
+	struct uc_crypto_md *next;
+	char *name;
+	EVP_MD *md;
+};
+
+struct uc_crypto_cipher {
+	struct uc_crypto_cipher *next;
+	char *name;
+	EVP_CIPHER *cipher;
+};
+
+static struct uc_crypto_md *uc_crypto_md_cache;
+static struct uc_crypto_cipher *uc_crypto_cipher_cache;
+
+/* Fetching asks the loaded providers, which makes it the lookup which decides
+ * whether an algorithm can be used: the name tables of OpenSSL also know the
+ * algorithms of providers which are not loaded. */
+static EVP_MD *
+uc_crypto_md_fetch(const char *name)
+{
+	struct uc_crypto_md *e;
+
+	for (e = uc_crypto_md_cache; e; e = e->next)
+		if (!strcasecmp(e->name, name))
+			return e->md;
+
+	EVP_MD *md = EVP_MD_fetch(NULL, name, NULL);
+
+	if (!md) {
+		/* a failed lookup is handled here, its reason is not meant for the
+		 * script; leaving it in the queue would make it surface as the reason
+		 * of some later failed operation */
+		ERR_clear_error();
+
+		return NULL;
+	}
+
+	e = xalloc(sizeof(*e));
+	e->name = xstrdup(name);
+	e->md = md;
+	e->next = uc_crypto_md_cache;
+	uc_crypto_md_cache = e;
+
+	return md;
+}
+
+static EVP_CIPHER *
+uc_crypto_cipher_fetch(const char *name)
+{
+	struct uc_crypto_cipher *e;
+
+	for (e = uc_crypto_cipher_cache; e; e = e->next)
+		if (!strcasecmp(e->name, name))
+			return e->cipher;
+
+	EVP_CIPHER *cipher = EVP_CIPHER_fetch(NULL, name, NULL);
+
+	if (!cipher) {
+		ERR_clear_error();
+
+		return NULL;
+	}
+
+	e = xalloc(sizeof(*e));
+	e->name = xstrdup(name);
+	e->cipher = cipher;
+	e->next = uc_crypto_cipher_cache;
+	uc_crypto_cipher_cache = e;
+
+	return cipher;
+}
+
 static const EVP_MD *
 uc_crypto_digest(const char *name)
 {
 	const EVP_MD *md = EVP_get_digestbyname(name);
+	const char *canonical;
 	char buf[64];
 	size_t i;
 
-	if (md)
-		return md;
+	if (!md && strlen(name) < sizeof(buf)) {
+		for (i = 0; name[i]; i++)
+			buf[i] = (char)((name[i] >= 'a' && name[i] <= 'z') ? name[i] - 32 : name[i]);
 
-	if (strlen(name) >= sizeof(buf))
-		return NULL;
+		buf[i] = '\0';
 
-	for (i = 0; name[i]; i++)
-		buf[i] = (char)((name[i] >= 'a' && name[i] <= 'z') ? name[i] - 32 : name[i]);
+		md = EVP_get_digestbyname(buf);
 
-	buf[i] = '\0';
+		if (!md) {
+			char collapsed[64];
+			size_t j = 0;
 
-	md = EVP_get_digestbyname(buf);
+			for (i = 0; buf[i]; i++)
+				if (buf[i] != '-' && buf[i] != '_')
+					collapsed[j++] = buf[i];
 
-	if (md)
-		return md;
+			collapsed[j] = '\0';
 
-	char collapsed[64];
-	size_t j = 0;
+			/* Removing all separators would also collapse names like SHA3-256
+			 * into SHA3256, which OpenSSL does not know.  Only try the collapsed
+			 * form for the classic SHA-1/SHA-2 spellings. */
+			if (!strcmp(collapsed, "SHA256") || !strcmp(collapsed, "SHA1") ||
+			    !strcmp(collapsed, "SHA512") || !strcmp(collapsed, "SHA384") ||
+			    !strcmp(collapsed, "SHA224"))
+				md = EVP_get_digestbyname(collapsed);
+		}
+	}
 
-	for (i = 0; buf[i]; i++)
-		if (buf[i] != '-' && buf[i] != '_')
-			collapsed[j++] = buf[i];
+	/* the name tables know aliases the providers do not, the providers know
+	 * algorithms the tables of older OpenSSL versions do not */
+	canonical = md ? EVP_MD_get0_name(md) : NULL;
 
-	collapsed[j] = '\0';
-
-	/* Removing all separators would also collapse names like SHA3-256 into
-	 * SHA3256, which OpenSSL does not know.  Only try the collapsed form for
-	 * the classic SHA-1/SHA-2 spellings. */
-	if (!strcmp(collapsed, "SHA256") || !strcmp(collapsed, "SHA1") ||
-	    !strcmp(collapsed, "SHA512") || !strcmp(collapsed, "SHA384") ||
-	    !strcmp(collapsed, "SHA224"))
-		return EVP_get_digestbyname(collapsed);
-
-	return NULL;
+	return uc_crypto_md_fetch(canonical ? canonical : name);
 }
 
 static const EVP_CIPHER *
 uc_crypto_cipher(const char *name)
 {
 	const EVP_CIPHER *cipher = EVP_get_cipherbyname(name);
+	const char *canonical;
 	char buf[64];
 	size_t i;
 
-	if (cipher)
-		return cipher;
+	if (!cipher && strlen(name) < sizeof(buf)) {
+		for (i = 0; name[i]; i++)
+			buf[i] = (char)((name[i] >= 'a' && name[i] <= 'z') ? name[i] - 32 : name[i]);
 
-	if (strlen(name) >= sizeof(buf))
-		return NULL;
+		buf[i] = '\0';
 
-	for (i = 0; name[i]; i++)
-		buf[i] = (char)((name[i] >= 'a' && name[i] <= 'z') ? name[i] - 32 : name[i]);
+		cipher = EVP_get_cipherbyname(buf);
+	}
 
-	buf[i] = '\0';
+	canonical = cipher ? EVP_CIPHER_get0_name(cipher) : NULL;
 
-	return EVP_get_cipherbyname(buf);
+	return uc_crypto_cipher_fetch(canonical ? canonical : name);
 }
 
 static const char *

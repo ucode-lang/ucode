@@ -230,7 +230,7 @@ ed25519 verify digest Runtime error because own digest
 streaming ed25519    Runtime error because own digest
 unknown digest       Runtime error because Unknown digest
 digest not a string  Type error because must be a string
-sign public key      Runtime error EVP_DigestSign: error:02000068:rsa routines::bad signature
+sign public key      Runtime error because missing private key
 sign no key          Type error because Key must be
 signature not hex    Runtime error because hexadecimal
 verify no data       Type error because must be a string
