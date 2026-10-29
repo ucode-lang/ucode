@@ -1230,7 +1230,11 @@ uc_crypto_cipher_update(uc_vm_t *vm, size_t nargs)
 		return NULL;
 
 	block_size = EVP_CIPHER_get_block_size(c->cipher);
-	out = xalloc(len + (size_t)block_size + 1);
+
+	/* EVP_CipherUpdate() may add a partial block to the output and the
+	 * ciphers which authenticate while encrypting add a MAC as well, so the
+	 * output is not bounded by the length of the input. */
+	out = xalloc(len + (size_t)block_size + EVP_MAX_MD_SIZE + EVP_MAX_BLOCK_LENGTH + 1);
 
 	if (!EVP_CipherUpdate(c->ctx, out, &outlen, buf, (int)len)) {
 		free(out);
@@ -1280,7 +1284,7 @@ uc_crypto_cipher_final(uc_vm_t *vm, size_t nargs)
 		crypto_raise(vm, "Cipher has already been finalized");
 
 	block_size = EVP_CIPHER_get_block_size(c->cipher);
-	out = xalloc((size_t)block_size + 1);
+	out = xalloc((size_t)block_size + EVP_MAX_MD_SIZE + EVP_MAX_BLOCK_LENGTH + 1);
 
 	if (!EVP_CipherFinal_ex(c->ctx, out, &outlen)) {
 		free(out);
