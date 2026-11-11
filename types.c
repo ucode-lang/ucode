@@ -963,6 +963,11 @@ ucv_array_set(uc_value_t *uv, size_t index, uc_value_t *item)
 
 	if (index >= array->count) {
 		uc_vector_extend_init(array, UC_ARRAY_INIT_SIZE, index + 1 - array->count);
+
+		/* the slots above count hold the pointers of removed elements */
+		memset(&array->entries[array->count], 0,
+		       (index - array->count) * sizeof(array->entries[0]));
+
 		array->count = index + 1;
 	}
 	else {

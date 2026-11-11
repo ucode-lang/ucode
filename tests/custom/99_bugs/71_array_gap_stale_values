@@ -1,0 +1,65 @@
+When an array shrank, the slots above its length kept the pointers of the
+removed elements. A later store above the length did not clear the gap
+below the new element, so that the array held values that were freed.
+
+-- Testcase --
+{%
+	let a = [];
+
+	for (let i = 0; i < 10; i++)
+		push(a, { [`k${i}`]: `a value that the VM keeps on the heap ${i}` });
+
+	pop(a);
+	a[10] = 1;
+
+	print(slice(a, 8), "\n");
+%}
+-- End --
+
+-- Expect stdout --
+[ { "k8": "a value that the VM keeps on the heap 8" }, null, 1 ]
+-- End --
+
+
+splice() moves the elements behind the inserted ones with stores above the
+length.
+
+-- Testcase --
+{%
+	let a = [];
+
+	for (let i = 0; i < 10; i++)
+		push(a, { [`k${i}`]: `a value that the VM keeps on the heap ${i}` });
+
+	pop(a);
+	splice(a, 8, 0, "x", "y");
+
+	print(slice(a, 7), "\n");
+%}
+-- End --
+
+-- Expect stdout --
+[ { "k7": "a value that the VM keeps on the heap 7" }, "x", "y", { "k8": "a value that the VM keeps on the heap 8" } ]
+-- End --
+
+
+A removed element that the script still holds showed up again in the gap.
+
+-- Testcase --
+{%
+	let a = [];
+
+	for (let i = 0; i < 10; i++)
+		push(a, { id: i });
+
+	let last = pop(a);
+
+	a[10] = 1;
+
+	print(a[9] == null, " ", last, "\n");
+%}
+-- End --
+
+-- Expect stdout --
+true { "id": 9 }
+-- End --
