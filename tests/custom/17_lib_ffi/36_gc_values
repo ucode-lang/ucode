@@ -1,0 +1,227 @@
+The symbol cache of a library and the references that a cast keeps were
+values that the garbage collector did not find. A collection freed them
+while the library and the cast value still used them.
+
+-- Testcase --
+{%
+import * as ffi from 'ffi';
+
+ffi.cdef('int abs(int); typedef void *ptr;');
+
+gc();
+
+let abs = ffi.C.wrap('abs');
+let sym = ffi.C.dlsym('abs');
+
+gc();
+
+print(abs(-3), " ", sym != null, " ", ffi.C.dlsym('abs') != null, "\n");
+
+let p = ffi.cast('ptr', ffi.ctype('int', 42));
+let before = gc("count");
+
+gc();
+
+// the collection finds no value to free
+print(p != null, " ", gc("count") - before, "\n");
+-- End --
+
+-- Expect stdout --
+3 true true
+true 0
+-- End --
+
+
+A cast of a closure keeps the closure in its references. A collection must
+not free the closure while the cast value is in use, and the closure goes
+away with the last cast value.
+
+-- Testcase --
+{%
+import * as ffi from 'ffi';
+
+ffi.cdef('typedef int (*cb_t)(int); typedef void *ptr;');
+
+function closure_cast() {
+	return ffi.cast('ptr', ffi.closure('cb_t', function(x) { return x + 1; }));
+}
+
+gc();
+
+let before = gc("count");
+let p = closure_cast();
+
+gc();
+
+print(gc("count") > before, " ", p != null, "\n");
+
+p = null;
+gc();
+
+print(gc("count") == before, "\n");
+-- End --
+
+-- Expect stdout --
+true true
+true
+-- End --
+
+
+A pointer that a cast made from a closure is valid after a collection, also
+when the closure has no other reference.
+
+-- Testcase --
+{%
+import * as ffi from 'ffi';
+
+ffi.cdef('typedef int (*cmp_t)(const void *, const void *); void qsort(void *, size_t, size_t, cmp_t);');
+
+function closure_cast() {
+	return ffi.cast('void *', ffi.closure('cmp_t', (a, b) => a.deref('int') - b.deref('int')));
+}
+
+let p = closure_cast();
+
+gc();
+
+let qsort = ffi.C.wrap('qsort');
+let arr = ffi.ctype('int[5]', [ 56, 4, 12, 1, 5 ]);
+
+qsort(arr.ptr(), 5, 4, ffi.cast('cmp_t', p));
+gc();
+qsort(arr.ptr(), 5, 4, ffi.cast('cmp_t', ffi.cast('void *', ffi.cast('cmp_t', p))));
+
+print(arr.get(), "\n");
+-- End --
+
+-- Expect stdout --
+[ 1, 4, 5, 12, 56 ]
+-- End --
+
+
+A cast does not keep its source closure alive after the cast value is
+gone, and the collector frees a cycle that leads through a cast value.
+
+-- Testcase --
+{%
+import * as ffi from 'ffi';
+
+ffi.cdef('typedef int (*cb_t)(int); typedef void *ptr;');
+
+function cycle_with_dropped_cast() {
+	let holder = {};
+	let c = ffi.closure('cb_t', function(x) { return holder; });
+
+	holder.c = c;
+	ffi.cast('ptr', c);
+}
+
+function cycle_through_cast() {
+	let p;
+	let c = ffi.closure('cb_t', function(x) { return p; });
+
+	p = ffi.cast('ptr', ffi.cast('cb_t', ffi.cast('ptr', c)));
+}
+
+function leaked(fn) {
+	fn();
+	gc();
+
+	let before = gc("count");
+
+	for (let i = 0; i < 10; i++)
+		fn();
+
+	gc();
+
+	return gc("count") - before;
+}
+
+print(leaked(cycle_with_dropped_cast), " ", leaked(cycle_through_cast), "\n");
+-- End --
+
+-- Expect stdout --
+0 0
+-- End --
+
+
+The `cast()` method of a closure keeps the closure in the references of
+its result, like `ffi.cast()` does. The result is valid after a collection,
+it goes away with the closure, and a cast to another type than a pointer
+fails.
+
+-- Testcase --
+{%
+import * as ffi from 'ffi';
+
+ffi.cdef('typedef int (*cmp_t)(const void *, const void *); void qsort(void *, size_t, size_t, cmp_t);');
+
+function compare(a, b) {
+	return a.deref('int') - b.deref('int');
+}
+
+function closure_cast() {
+	return ffi.closure('cmp_t', compare).cast('void *');
+}
+
+function held(make) {
+	gc();
+
+	let before = gc("count");
+	let p = make();
+
+	gc();
+
+	return gc("count") - before;
+}
+
+function leaked(fn) {
+	fn();
+	gc();
+
+	let before = gc("count");
+
+	for (let i = 0; i < 10; i++)
+		fn();
+
+	gc();
+
+	return gc("count") - before;
+}
+
+function cycle_through_cast() {
+	let p;
+	let c = ffi.closure('cmp_t', function(a, b) { return p; });
+
+	p = c.cast('void *');
+}
+
+print(held(closure_cast) - held(() => ffi.cast('void *', ffi.closure('cmp_t', compare))), " ",
+      leaked(closure_cast), " ", leaked(cycle_through_cast), "\n");
+
+let p = closure_cast();
+
+gc();
+
+let qsort = ffi.C.wrap('qsort');
+let arr = ffi.ctype('int[5]', [ 56, 4, 12, 1, 5 ]);
+
+qsort(arr.ptr(), 5, 4, ffi.cast('cmp_t', p));
+
+let c = ffi.closure('cmp_t', compare);
+
+print(arr.get(), " ", c.cast('cmp_t') == c, "\n");
+
+try {
+	c.cast('int');
+}
+catch (e) {
+	print(e.message, "\n");
+}
+-- End --
+
+-- Expect stdout --
+0 0 0
+[ 1, 4, 5, 12, 56 ] true
+invalid cast to type 'int', can only cast to pointer types
+-- End --
