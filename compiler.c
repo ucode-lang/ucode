@@ -174,7 +174,7 @@ uc_compiler_current_source(uc_compiler_t *compiler)
 	return uc_program_function_source(compiler->function);
 }
 
-__attribute__((format(printf, 3, 0))) static void
+__attribute__((format(printf, 3, 4))) static void
 uc_compiler_syntax_error(uc_compiler_t *compiler, size_t off, const char *fmt, ...)
 {
 	uc_source_t *source = uc_compiler_current_source(compiler);

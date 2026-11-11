@@ -1482,7 +1482,7 @@ uc_vm_exit_pending(uc_vm_t *vm)
 	return vm->exception.type == EXCEPTION_EXIT && vm->callframes.count > 0;
 }
 
-void __attribute__((format(printf, 3, 0)))
+void __attribute__((format(printf, 3, 4)))
 uc_vm_raise_exception(uc_vm_t *vm, uc_exception_type_t type, const char *fmt, ...)
 {
 	va_list ap;
@@ -2658,14 +2658,15 @@ uc_vm_insn_nobj(uc_vm_t *vm, uc_vm_insn_t insn)
 static void
 uc_vm_insn_stcall(uc_vm_t *vm, uc_vm_insn_t insn)
 {
-	uc_cfn_ptr_t fptr = uc_stdlib_function_by_slot(vm->arg.u32 >> 16);
+	size_t slot = vm->arg.u32 >> 16;
+	uc_cfn_ptr_t fptr = uc_stdlib_function_by_slot(slot);
 	size_t nargs = vm->arg.u32 & 0xffff;
 	size_t keep = vm->stack.count - nargs;
 	uc_value_t *res = NULL;
 
 	if (!fptr) {
 		uc_vm_raise_exception(vm, EXCEPTION_RUNTIME,
-		                      "unknown standard library slot %zu", vm->arg.u32 >> 16);
+		                      "unknown standard library slot %zu", slot);
 	}
 	else {
 		res = fptr(vm, nargs);

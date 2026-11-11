@@ -163,7 +163,7 @@ static void cp_newline(CPState *cp)
 	cp->linenumber++;
 }
 
-static void __attribute__((format(printf, 3, 0)))
+static void __attribute__((format(printf, 3, 4)))
 cp_errmsg(CPState *cp, CPToken tok, const char *em, ...)
 {
 	const char *tokstr;
@@ -200,7 +200,7 @@ cp_errmsg(CPState *cp, CPToken tok, const char *em, ...)
 	}
 	if (cp->linenumber > 1)
 	{
-		xasprintf(&s, "%s at line %d", msg, cp->linenumber);
+		xasprintf(&s, "%s at line %zu", msg, cp->linenumber);
 		free(msg);
 		msg = s;
 	}
