@@ -2201,7 +2201,7 @@ uc_uloop_task(uc_vm_t *vm, size_t nargs)
 
 		p = ucv_resource_create(vm, "uloop.pipe", tpipe);
 
-		uc_vm_stack_push(vm, func);
+		uc_vm_stack_push(vm, ucv_get(func));
 		uc_vm_stack_push(vm, ucv_get(p));
 
 		if (uc_uloop_vm_call(vm, false, 1)) {
