@@ -180,6 +180,23 @@ __hidden void ucv_unref(uc_weakref_t *);
 __hidden void ucv_ref(uc_weakref_t *, uc_weakref_t *);
 __hidden void ucv_freeall(uc_vm_t *);
 
+static inline bool
+ucv_is_small_integer(uc_value_t *uv)
+{
+	return ((uintptr_t)uv & 3) == UC_INTEGER;
+}
+
+static inline int64_t
+ucv_small_integer_get(uc_value_t *uv)
+{
+	uintptr_t pv = (uintptr_t)uv;
+
+	if (((pv >> 2) & 1) == 0)
+		return (int64_t)(pv >> 3);
+
+	return -(int64_t)(pv >> 3);
+}
+
 /* Type-cast helpers */
 #define ucv_as_integer(v)   ((uc_integer_t *)   (v))
 #define ucv_as_double(v)    ((uc_double_t *)    (v))
