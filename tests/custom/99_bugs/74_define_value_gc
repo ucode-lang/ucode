@@ -1,0 +1,52 @@
+The arrays and objects of a -D or -F definition were not registered with
+the collector, so that a reference cycle through such a value was never
+freed.
+
+-- Testcase --
+{%
+	x.a.self = x;
+	x.list[0] = x.list;
+	x = null;
+
+	let count = gc("count");
+
+	gc();
+	print(count - gc("count"), "\n");
+%}
+-- End --
+
+-- Args --
+-D
+x={"a":{},"list":[1]}
+-- End --
+
+-- Expect stdout --
+3
+-- End --
+
+
+-- Testcase --
+{%
+	y.a.self = y;
+	y.list[0] = y.list;
+	y = null;
+
+	let count = gc("count");
+
+	gc();
+	print(count - gc("count"), "\n");
+%}
+-- End --
+
+-- File define.json --
+{"y":{"a":{},"list":[1]}}
+-- End --
+
+-- Args --
+-F
+files/define.json
+-- End --
+
+-- Expect stdout --
+3
+-- End --

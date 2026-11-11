@@ -457,8 +457,9 @@ parse_compile_flags(char *opt, char **interp, uc_search_path_t *dynlink_list,
 }
 
 static bool
-parse_define_file(char *opt, uc_value_t *globals)
+parse_define_file(char *opt, uc_vm_t *vm)
 {
+	uc_value_t *globals = uc_vm_scope_get(vm);
 	enum json_tokener_error err = json_tokener_continue;
 	char buf[128], *name = NULL, *p;
 	struct json_tokener *tok;
@@ -525,11 +526,11 @@ parse_define_file(char *opt, uc_value_t *globals)
 	}
 
 	if (name && *name) {
-		ucv_object_add(globals, name, ucv_from_json(NULL, jso));
+		ucv_object_add(globals, name, ucv_from_json(vm, jso));
 	}
 	else {
 		json_object_object_foreach(jso, key, val)
-			ucv_object_add(globals, key, ucv_from_json(NULL, val));
+			ucv_object_add(globals, key, ucv_from_json(vm, val));
 	}
 
 	json_object_put(jso);
@@ -538,8 +539,9 @@ parse_define_file(char *opt, uc_value_t *globals)
 }
 
 static bool
-parse_define_string(char *opt, uc_value_t *globals)
+parse_define_string(char *opt, uc_vm_t *vm)
 {
+	uc_value_t *globals = uc_vm_scope_get(vm);
 	enum json_tokener_error err;
 	struct json_tokener *tok;
 	json_object *jso = NULL;
@@ -589,12 +591,12 @@ parse_define_string(char *opt, uc_value_t *globals)
 	}
 
 	if (name && *name) {
-		ucv_object_add(globals, name, ucv_from_json(NULL, jso));
+		ucv_object_add(globals, name, ucv_from_json(vm, jso));
 		rv = true;
 	}
 	else if (json_object_is_type(jso, json_type_object)) {
 		json_object_object_foreach(jso, key, val)
-			ucv_object_add(globals, key, ucv_from_json(NULL, val));
+			ucv_object_add(globals, key, ucv_from_json(vm, val));
 		rv = true;
 	}
 	else {
@@ -784,7 +786,7 @@ main(int argc, char **argv)
 			break;
 
 		case 'D':
-			if (!parse_define_string(optarg, uc_vm_scope_get(&vm))) {
+			if (!parse_define_string(optarg, &vm)) {
 				rv = 1;
 				goto out;
 			}
@@ -792,7 +794,7 @@ main(int argc, char **argv)
 			break;
 
 		case 'F':
-			if (!parse_define_file(optarg, uc_vm_scope_get(&vm))) {
+			if (!parse_define_file(optarg, &vm)) {
 				rv = 1;
 				goto out;
 			}
