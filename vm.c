@@ -2181,6 +2181,90 @@ upow64(uint64_t base, uint64_t exponent)
 	return result;
 }
 
+/* Computes with two integers that the pointers hold. Returns false for what
+ * uc_vm_value_arith() must handle: other operations, a product that does not
+ * fit and a division by zero. */
+static inline bool
+uc_vm_small_integer_arith(uc_vm_insn_t operation, uc_value_t *value, uc_value_t *operand,
+                          uc_value_t **res)
+{
+	int64_t n1 = ucv_small_integer_get(value);
+	int64_t n2 = ucv_small_integer_get(operand);
+	int64_t n;
+
+	switch (operation) {
+	case I_ADD:
+	case I_PLUS:
+		n = n1 + n2;
+		break;
+
+	case I_SUB:
+	case I_MINUS:
+		n = n1 - n2;
+		break;
+
+	case I_MUL:
+		if (__builtin_mul_overflow(n1, n2, &n))
+			return false;
+
+		break;
+
+	case I_DIV:
+		if (n2 == 0)
+			return false;
+
+		n = n1 / n2;
+		break;
+
+	case I_MOD:
+		if (n2 == 0)
+			return false;
+
+		n = n1 % n2;
+		break;
+
+	default:
+		return false;
+	}
+
+	*res = (n < 0) ? ucv_int64_new(n) : ucv_uint64_new(n);
+
+	return true;
+}
+
+/* Compares two integers that the pointers hold, for the relational and the
+ * equality operations */
+static inline bool
+uc_vm_small_integer_compare(uc_vm_insn_t operation, uc_value_t *v1, uc_value_t *v2)
+{
+	int64_t n1 = ucv_small_integer_get(v1);
+	int64_t n2 = ucv_small_integer_get(v2);
+
+	switch (operation) {
+	case I_LT:  return n1 < n2;
+	case I_LE:  return n1 <= n2;
+	case I_GT:  return n1 > n2;
+	case I_GE:  return n1 >= n2;
+	case I_EQ:
+	case I_EQS: return n1 == n2;
+	default:    return n1 != n2;
+	}
+}
+
+/* ucv_is_truish(), without a call for null and the booleans, which most
+ * conditions test */
+static inline bool
+uc_vm_value_truish(uc_value_t *v)
+{
+	if (v == NULL)
+		return false;
+
+	if (((uintptr_t)v & 3) == UC_BOOLEAN)
+		return ((uintptr_t)v >> 2) & 1;
+
+	return ucv_is_truish(v);
+}
+
 static uc_value_t *
 uc_vm_value_arith(uc_vm_t *vm, uc_vm_insn_t operation, uc_value_t *value, uc_value_t *operand)
 {
@@ -2188,6 +2272,10 @@ uc_vm_value_arith(uc_vm_t *vm, uc_vm_insn_t operation, uc_value_t *value, uc_val
 	uint64_t u1, u2;
 	int64_t n1, n2;
 	double d1, d2;
+
+	if (ucv_is_small_integer(value) && ucv_is_small_integer(operand) &&
+	    uc_vm_small_integer_arith(operation, value, operand, &rv))
+		return rv;
 
 	if (operation == I_LSHIFT || operation == I_RSHIFT ||
 	    operation == I_BAND || operation == I_BXOR || operation == I_BOR)
@@ -2859,13 +2947,22 @@ uc_vm_insn_complement(uc_vm_t *vm, uc_vm_insn_t insn)
 	ucv_put(v);
 }
 
+static bool
+uc_vm_value_compare(uc_vm_insn_t operation, uc_value_t *v1, uc_value_t *v2)
+{
+	if (ucv_is_small_integer(v1) && ucv_is_small_integer(v2))
+		return uc_vm_small_integer_compare(operation, v1, v2);
+
+	return ucv_compare(operation, v1, v2, NULL);
+}
+
 static void
 uc_vm_insn_rel(uc_vm_t *vm, uc_vm_insn_t insn)
 {
 	uc_value_t *r2 = uc_vm_stack_pop(vm);
 	uc_value_t *r1 = uc_vm_stack_pop(vm);
 
-	bool res = ucv_compare(insn, r1, r2, NULL);
+	bool res = uc_vm_value_compare(insn, r1, r2);
 
 	ucv_put(r1);
 	ucv_put(r2);
@@ -2934,17 +3031,30 @@ uc_vm_insn_in(uc_vm_t *vm, uc_vm_insn_t insn)
 	uc_vm_stack_push(vm, ucv_boolean_new(found));
 }
 
+static bool
+uc_vm_value_equality(uc_vm_insn_t operation, uc_value_t *v1, uc_value_t *v2)
+{
+	bool equal;
+
+	if (ucv_is_small_integer(v1) && ucv_is_small_integer(v2))
+		return uc_vm_small_integer_compare(operation, v1, v2);
+
+	equal = uc_vm_test_strict_equality(v1, v2, false);
+
+	return (operation == I_EQS) ? equal : !equal;
+}
+
 static void
 uc_vm_insn_equality(uc_vm_t *vm, uc_vm_insn_t insn)
 {
 	uc_value_t *r2 = uc_vm_stack_pop(vm);
 	uc_value_t *r1 = uc_vm_stack_pop(vm);
-	bool equal = uc_vm_test_strict_equality(r1, r2, false);
+	bool equal = uc_vm_value_equality(insn, r1, r2);
 
 	ucv_put(r1);
 	ucv_put(r2);
 
-	uc_vm_stack_push(vm, ucv_boolean_new((insn == I_EQS) ? equal : !equal));
+	uc_vm_stack_push(vm, ucv_boolean_new(equal));
 }
 
 static void
@@ -2994,7 +3104,7 @@ uc_vm_insn_jmpz(uc_vm_t *vm, uc_vm_insn_t insn)
 
 	v = uc_vm_stack_pop(vm);
 
-	if (!ucv_is_truish(v))
+	if (!uc_vm_value_truish(v))
 		frame->ip += addr;
 
 	ucv_put(v);
