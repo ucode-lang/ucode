@@ -110,6 +110,15 @@ extern const int8_t uc_vm_insn_format[__I_MAX];
 
 int8_t uc_vm_insn_to_argtype(uc_vm_insn_t insn);
 
+static inline int8_t
+uc_vm_insn_argtype(uc_vm_insn_t insn)
+{
+	if (insn < 0 || insn >= __I_MAX)
+		return 0;
+
+	return uc_vm_insn_format[insn];
+}
+
 __hidden void uc_vm_raise_exception_trace(uc_vm_t *vm, uc_exception_type_t type,
                                           const char *message, uc_value_t *stacktrace);
 

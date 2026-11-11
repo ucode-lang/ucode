@@ -105,10 +105,7 @@ uc_vm_insn_to_name(uc_vm_insn_t insn)
 int8_t
 uc_vm_insn_to_argtype(uc_vm_insn_t insn)
 {
-	if (insn < 0 || insn >= __I_MAX)
-		return 0;
-
-	return uc_vm_insn_format[insn];
+	return uc_vm_insn_argtype(insn);
 }
 
 #define UC_VM_CAPACITY_UNIT 8
@@ -453,7 +450,7 @@ uc_vm_decode_insn(uc_vm_t *vm, uc_callframe_t *frame, uc_chunk_t *chunk)
 	insn = frame->ip[0];
 	frame->ip++;
 
-	argtype = uc_vm_insn_to_argtype(insn);
+	argtype = uc_vm_insn_argtype(insn);
 
 	assert(frame->ip + abs(argtype) <= end);
 
