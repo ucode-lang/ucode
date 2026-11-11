@@ -3835,6 +3835,16 @@ uc_vm_exception_type_to_status(uc_vm_t *vm)
 	}
 }
 
+static inline bool
+uc_vm_signal_pending(uc_vm_t *vm)
+{
+	for (size_t i = 0; i < ARRAY_SIZE(vm->signal.raised); i++)
+		if (vm->signal.raised[i])
+			return true;
+
+	return false;
+}
+
 static uc_vm_status_t
 uc_vm_execute_chunk(uc_vm_t *vm)
 {
@@ -4166,7 +4176,8 @@ exception:
 			break;
 
 		/* run handler for signal(s) delivered during previous instruction */
-		if (uc_vm_signal_dispatch(vm) != EXCEPTION_NONE) {
+		if (uc_vm_signal_pending(vm) &&
+		    uc_vm_signal_dispatch(vm) != EXCEPTION_NONE) {
 			between = true;
 
 			goto exception;
