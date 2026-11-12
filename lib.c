@@ -2569,7 +2569,7 @@ uc_printf_common(uc_vm_t *vm, size_t nargs, uc_stringbuf_t *buf)
 
 	for (last = p = fstr; *p; p++) {
 		if (*p == '%') {
-			ucv_stringbuf_addstr(buf, last, p - last);
+			ucv_stringbuf_add_checked(vm, buf, last, p - last);
 
 			last = p++;
 
@@ -2750,7 +2750,7 @@ parse_precision:
 
 			switch (conv) {
 			case FMT_C_NONE:
-				ucv_stringbuf_addstr(buf, cfmt, strlen(cfmt));
+				ucv_stringbuf_add_checked(vm, buf, cfmt, strlen(cfmt));
 				break;
 
 			case FMT_C_INT:
@@ -2761,7 +2761,7 @@ parse_precision:
 				if (errno == ERANGE)
 					n = (int64_t)ucv_to_unsigned(arg);
 
-				ucv_stringbuf_printf(buf, sfmt, n);
+				ucv_stringbuf_printf_checked(vm, buf, sfmt, n);
 				break;
 
 			case FMT_C_UINT:
@@ -2772,19 +2772,19 @@ parse_precision:
 				if (errno == ERANGE)
 					u = (uint64_t)ucv_to_integer(arg);
 
-				ucv_stringbuf_printf(buf, sfmt, u);
+				ucv_stringbuf_printf_checked(vm, buf, sfmt, u);
 				break;
 
 			case FMT_C_DBL:
 				argidx++;
 				d = ucv_to_double(uc_fn_arg(argpos));
-				ucv_stringbuf_printf(buf, sfmt, d);
+				ucv_stringbuf_printf_checked(vm, buf, sfmt, d);
 				break;
 
 			case FMT_C_CHR:
 				argidx++;
 				n = ucv_to_integer(uc_fn_arg(argpos));
-				ucv_stringbuf_printf(buf, sfmt, (int)n);
+				ucv_stringbuf_printf_checked(vm, buf, sfmt, (int)n);
 				break;
 
 			case FMT_C_STR:
@@ -2793,16 +2793,16 @@ parse_precision:
 
 				switch (ucv_type(arg)) {
 				case UC_STRING:
-					ucv_stringbuf_printf(buf, sfmt, ucv_string_get(arg));
+					ucv_stringbuf_printf_checked(vm, buf, sfmt, ucv_string_get(arg));
 					break;
 
 				case UC_NULL:
-					ucv_stringbuf_append(buf, "(null)");
+					ucv_stringbuf_append_checked(vm, buf, "(null)");
 					break;
 
 				default:
 					s = ucv_to_string(vm, arg);
-					ucv_stringbuf_printf(buf, sfmt, s ? s : "(null)");
+					ucv_stringbuf_printf_checked(vm, buf, sfmt, s ? s : "(null)");
 					free(s);
 				}
 
@@ -2815,7 +2815,7 @@ parse_precision:
 					precision > 0 ? (precision > 1 ? ' ' : '\t') : '\0',
 					precision > 0 ? (precision > 1 ? precision - 1 : 1) : 0);
 
-				ucv_stringbuf_printf(buf, sfmt, s ? s : "null");
+				ucv_stringbuf_printf_checked(vm, buf, sfmt, s ? s : "null");
 				free(s);
 				break;
 			}
@@ -2824,7 +2824,7 @@ parse_precision:
 		}
 	}
 
-	ucv_stringbuf_addstr(buf, last, p - last);
+	ucv_stringbuf_add_checked(vm, buf, last, p - last);
 }
 
 /**
@@ -5048,7 +5048,7 @@ uc_b64dec(uc_vm_t *vm, size_t nargs)
 	const char *src;
 	unsigned int ch;
 	uint8_t val;
-	size_t off;
+	size_t off, len;
 
 	if (ucv_type(str) != UC_STRING)
 		return NULL;
@@ -5056,12 +5056,14 @@ uc_b64dec(uc_vm_t *vm, size_t nargs)
 	buf = ucv_stringbuf_new();
 	src = ucv_string_get(str);
 	off = printbuf_length(buf);
+	len = ((ucv_string_length(str) + 3) / 4) * 3;
 
 	state = BYTE1;
 
 	/* memset the last expected output char to pre-grow the output buffer */
-	if (printbuf_memset(buf, off + ((ucv_string_length(str) + 3) / 4) * 3, 0, 1)) {
+	if (len > INT_MAX - off || printbuf_memset(buf, off + len, 0, 1)) {
 		printbuf_free(buf);
+		ucv_stringbuf_overflow(vm);
 
 		return NULL;
 	}
@@ -5205,9 +5207,16 @@ uc_b64enc(uc_vm_t *vm, size_t nargs)
 	if (ucv_type(str) != UC_STRING)
 		return NULL;
 
+	len = ucv_string_length(str);
+
+	if ((len + 2) / 3 > (INT_MAX - 1) / 4) {
+		ucv_stringbuf_overflow(vm);
+
+		return NULL;
+	}
+
 	buf = ucv_stringbuf_new();
 	src = ucv_string_get(str);
-	len = ucv_string_length(str);
 
 	while (2 < len) {
 		input[0] = (unsigned char)*src++;
@@ -5930,7 +5939,12 @@ uc_hexenc(uc_vm_t *vm, size_t nargs)
 	len = printbuf_length(buf) - off;
 
 	/* memset the last expected output char to grow the output buffer */
-	printbuf_memset(buf, off + len * 2, 0, 1);
+	if (len > (INT_MAX - off) / 2 || printbuf_memset(buf, off + len * 2, 0, 1)) {
+		printbuf_free(buf);
+		ucv_stringbuf_overflow(vm);
+
+		return NULL;
+	}
 
 	/* translate string into hex back to front to reuse the same buffer */
 	while (len > 0) {
@@ -6011,7 +6025,12 @@ uc_hexdec(uc_vm_t *vm, size_t nargs)
 	off = printbuf_length(buf);
 
 	/* preallocate the output buffer */
-	printbuf_memset(buf, off, 0, n / 2 + 1);
+	if (n / 2 >= INT_MAX || printbuf_memset(buf, off, 0, n / 2 + 1)) {
+		printbuf_free(buf);
+		ucv_stringbuf_overflow(vm);
+
+		return NULL;
+	}
 
 	for (i = 0, n = 0; i < len; i++) {
 		if (!isxdigit(p[i]))

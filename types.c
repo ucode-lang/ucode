@@ -18,6 +18,7 @@
 #include <stdlib.h>
 #include <assert.h>
 #include <errno.h>
+#include <limits.h>
 #include <math.h>
 #include <float.h>
 
@@ -2972,13 +2973,31 @@ utf8_sequence_length(const char *s, size_t len)
 	return size;
 }
 
+void
+ucv_stringbuf_overflow(uc_vm_t *vm)
+{
+	if (vm != NULL && vm->exception.type == EXCEPTION_NONE)
+		uc_vm_raise_exception(vm, EXCEPTION_RUNTIME, "String too long");
+}
+
+void
+ucv_stringbuf_add_checked(uc_vm_t *vm, uc_stringbuf_t *pb, const char *str, size_t len)
+{
+	int before = printbuf_length(pb);
+
+	_ucv_stringbuf_append(pb, str, len);
+
+	if ((size_t)(printbuf_length(pb) - before) != len)
+		ucv_stringbuf_overflow(vm);
+}
+
 static void
-ucv_to_string_json_encoded(uc_stringbuf_t *pb, const char *s, size_t len, bool regexp)
+ucv_to_string_json_encoded(uc_vm_t *vm, uc_stringbuf_t *pb, const char *s, size_t len, bool regexp)
 {
 	size_t i, size = 0;
 
 	if (!regexp)
-		ucv_stringbuf_append(pb, "\"");
+		ucv_stringbuf_append_checked(vm, pb, "\"");
 
 	for (i = 0; s != NULL && i < len; i++) {
 		/* index-based rather than advancing `s` alongside `i`, since the
@@ -2988,46 +3007,46 @@ ucv_to_string_json_encoded(uc_stringbuf_t *pb, const char *s, size_t len, bool r
 
 		switch (*b) {
 		case '"':
-			ucv_stringbuf_append(pb, "\\\"");
+			ucv_stringbuf_append_checked(vm, pb, "\\\"");
 			break;
 
 		case '\\':
-			ucv_stringbuf_append(pb, "\\\\");
+			ucv_stringbuf_append_checked(vm, pb, "\\\\");
 			break;
 
 		case '\b':
-			ucv_stringbuf_append(pb, "\\b");
+			ucv_stringbuf_append_checked(vm, pb, "\\b");
 			break;
 
 		case '\f':
-			ucv_stringbuf_append(pb, "\\f");
+			ucv_stringbuf_append_checked(vm, pb, "\\f");
 			break;
 
 		case '\n':
-			ucv_stringbuf_append(pb, "\\n");
+			ucv_stringbuf_append_checked(vm, pb, "\\n");
 			break;
 
 		case '\r':
-			ucv_stringbuf_append(pb, "\\r");
+			ucv_stringbuf_append_checked(vm, pb, "\\r");
 			break;
 
 		case '\t':
-			ucv_stringbuf_append(pb, "\\t");
+			ucv_stringbuf_append_checked(vm, pb, "\\t");
 			break;
 
 		case '/':
-			ucv_stringbuf_append(pb, "/");
+			ucv_stringbuf_append_checked(vm, pb, "/");
 			break;
 
 		default:
 			if (*b < 0x20) {
-				ucv_stringbuf_printf(pb, "\\u%04x", *b);
+				ucv_stringbuf_printf_checked(vm, pb, "\\u%04x", *b);
 
 				break;
 			}
 
 			if (*b < 0x80) {
-				ucv_stringbuf_addstr(pb, s + i, 1);
+				ucv_stringbuf_add_checked(vm, pb, s + i, 1);
 
 				break;
 			}
@@ -3041,19 +3060,19 @@ ucv_to_string_json_encoded(uc_stringbuf_t *pb, const char *s, size_t len, bool r
 			size = utf8_sequence_length(s + i, len - i);
 
 			if (size > 0) {
-				ucv_stringbuf_addstr(pb, s + i, size);
+				ucv_stringbuf_add_checked(vm, pb, s + i, size);
 
 				i += size - 1;
 			}
 			else
-				ucv_stringbuf_addstr(pb, "\\ufffd", 6);
+				ucv_stringbuf_add_checked(vm, pb, "\\ufffd", 6);
 
 			break;
 		}
 	}
 
 	if (!regexp)
-		ucv_stringbuf_append(pb, "\"");
+		ucv_stringbuf_append_checked(vm, pb, "\"");
 }
 
 static bool
@@ -3087,12 +3106,12 @@ ucv_call_tostring(uc_vm_t *vm, uc_stringbuf_t *pb, uc_value_t *uv, bool json)
 		l = ucv_string_length(str);
 
 		if (json)
-			ucv_to_string_json_encoded(pb, s, l, false);
+			ucv_to_string_json_encoded(vm, pb, s, l, false);
 		else if (s)
-			ucv_stringbuf_addstr(pb, s, l);
+			ucv_stringbuf_add_checked(vm, pb, s, l);
 	}
 	else if (json) {
-		ucv_stringbuf_append(pb, "\"\"");
+		ucv_stringbuf_append_checked(vm, pb, "\"\"");
 	}
 
 	ucv_put(str);
@@ -3103,25 +3122,37 @@ ucv_call_tostring(uc_vm_t *vm, uc_stringbuf_t *pb, uc_value_t *uv, bool json)
 void
 _ucv_stringbuf_append(uc_stringbuf_t *pb, const char *str, size_t len)
 {
+	/* printbuf takes an int length; a longer append cannot succeed */
+	if (len > INT_MAX)
+		return;
+
 	printbuf_memappend_fast(pb, str, (int)len);
 }
 
 static void
-ucv_to_stringbuf_add_padding(uc_stringbuf_t *pb, char pad_char, size_t pad_size)
+ucv_to_stringbuf_add_padding(uc_vm_t *vm, uc_stringbuf_t *pb, char pad_char, size_t pad_size)
 {
 	if (pad_char != '\0' && pad_char != '\1') {
-		ucv_stringbuf_append(pb, "\n");
-		printbuf_memset(pb, -1, pad_char, pad_size);
+		ucv_stringbuf_append_checked(vm, pb, "\n");
+
+		if (printbuf_memset(pb, -1, pad_char, pad_size) < 0)
+			ucv_stringbuf_overflow(vm);
 	}
 	else {
-		ucv_stringbuf_append(pb, " ");
+		ucv_stringbuf_append_checked(vm, pb, " ");
 	}
 }
 
 static void
-ucv_to_stringbuf_add_double(uc_stringbuf_t *pb, double val, bool json)
+ucv_to_stringbuf_add_double(uc_vm_t *vm, uc_stringbuf_t *pb, double val, bool json)
 {
 	int len = ucv_stringbuf_printf(pb, "%.14g", val);
+
+	if (len < 0) {
+		ucv_stringbuf_overflow(vm);
+
+		return;
+	}
 
 	if (!json)
 		return;
@@ -3130,7 +3161,7 @@ ucv_to_stringbuf_add_double(uc_stringbuf_t *pb, double val, bool json)
 		if (*p == '.' || *p == 'e')
 			return;
 
-	ucv_stringbuf_append(pb, ".0");
+	ucv_stringbuf_append_checked(vm, pb, ".0");
 }
 
 void
@@ -3152,7 +3183,7 @@ ucv_to_stringbuf_formatted(uc_vm_t *vm, uc_stringbuf_t *pb, uc_value_t *uv, size
 	char *s;
 
 	if (ucv_is_marked(uv)) {
-		ucv_stringbuf_append(pb, "null");
+		ucv_stringbuf_append_checked(vm, pb, "null");
 
 		return;
 	}
@@ -3183,40 +3214,40 @@ ucv_to_stringbuf_formatted(uc_vm_t *vm, uc_stringbuf_t *pb, uc_value_t *uv, size
 
 	switch (ucv_type(uv)) {
 	case UC_NULL:
-		ucv_stringbuf_append(pb, "null");
+		ucv_stringbuf_append_checked(vm, pb, "null");
 		break;
 
 	case UC_BOOLEAN:
 		if (ucv_boolean_get(uv))
-			ucv_stringbuf_append(pb, "true");
+			ucv_stringbuf_append_checked(vm, pb, "true");
 		else
-			ucv_stringbuf_append(pb, "false");
+			ucv_stringbuf_append_checked(vm, pb, "false");
 		break;
 
 	case UC_INTEGER:
 		if (ucv_is_u64(uv))
-			ucv_stringbuf_printf(pb, "%" PRIu64, ucv_uint64_get(uv));
+			ucv_stringbuf_printf_checked(vm, pb, "%" PRIu64, ucv_uint64_get(uv));
 		else
-			ucv_stringbuf_printf(pb, "%" PRId64, ucv_int64_get(uv));
+			ucv_stringbuf_printf_checked(vm, pb, "%" PRId64, ucv_int64_get(uv));
 		break;
 
 	case UC_DOUBLE:
 		d = ucv_double_get(uv);
 
 		if (json && isnan(d))
-			ucv_stringbuf_append(pb, "\"NaN\"");
+			ucv_stringbuf_append_checked(vm, pb, "\"NaN\"");
 		else if (json && d == INFINITY)
-			ucv_stringbuf_append(pb, "1e309");
+			ucv_stringbuf_append_checked(vm, pb, "1e309");
 		else if (json && d == -INFINITY)
-			ucv_stringbuf_append(pb, "-1e309");
+			ucv_stringbuf_append_checked(vm, pb, "-1e309");
 		else if (isnan(d))
-			ucv_stringbuf_append(pb, "NaN");
+			ucv_stringbuf_append_checked(vm, pb, "NaN");
 		else if (d == INFINITY)
-			ucv_stringbuf_append(pb, "Infinity");
+			ucv_stringbuf_append_checked(vm, pb, "Infinity");
 		else if (d == -INFINITY)
-			ucv_stringbuf_append(pb, "-Infinity");
+			ucv_stringbuf_append_checked(vm, pb, "-Infinity");
 		else
-			ucv_to_stringbuf_add_double(pb, d, json);
+			ucv_to_stringbuf_add_double(vm, pb, d, json);
 
 		break;
 
@@ -3226,9 +3257,9 @@ ucv_to_stringbuf_formatted(uc_vm_t *vm, uc_stringbuf_t *pb, uc_value_t *uv, size
 
 		if (s) {
 			if (json)
-				ucv_to_string_json_encoded(pb, s, l, false);
+				ucv_to_string_json_encoded(vm, pb, s, l, false);
 			else
-				ucv_stringbuf_addstr(pb, s, l);
+				ucv_stringbuf_add_checked(vm, pb, s, l);
 		}
 
 		break;
@@ -3236,68 +3267,68 @@ ucv_to_stringbuf_formatted(uc_vm_t *vm, uc_stringbuf_t *pb, uc_value_t *uv, size
 	case UC_ARRAY:
 		array = ucv_as_array(uv);
 
-		ucv_stringbuf_append(pb, "[");
+		ucv_stringbuf_append_checked(vm, pb, "[");
 
 		for (i = 0; i < array->count; i++) {
 			if (i)
-				ucv_stringbuf_append(pb, ",");
+				ucv_stringbuf_append_checked(vm, pb, ",");
 
-			ucv_to_stringbuf_add_padding(pb, pad_char, (depth + 1) * pad_size);
+			ucv_to_stringbuf_add_padding(vm, pb, pad_char, (depth + 1) * pad_size);
 			ucv_to_stringbuf_formatted(vm, pb, array->entries[i], depth + 1, pad_char ? pad_char : '\1', pad_size);
 
 			if (vm != NULL && !pending && vm->exception.type != EXCEPTION_NONE)
 				break;
 		}
 
-		ucv_to_stringbuf_add_padding(pb, pad_char, depth * pad_size);
-		ucv_stringbuf_append(pb, "]");
+		ucv_to_stringbuf_add_padding(vm, pb, pad_char, depth * pad_size);
+		ucv_stringbuf_append_checked(vm, pb, "]");
 		break;
 
 	case UC_OBJECT:
-		ucv_stringbuf_append(pb, "{");
+		ucv_stringbuf_append_checked(vm, pb, "{");
 
 		i = 0;
 		ucv_object_foreach(uv, key, val) {
 			if (i++)
-				ucv_stringbuf_append(pb, ",");
+				ucv_stringbuf_append_checked(vm, pb, ",");
 
-			ucv_to_stringbuf_add_padding(pb, pad_char, (depth + 1) * pad_size);
-			ucv_to_string_json_encoded(pb, key, strlen(key), false);
-			ucv_stringbuf_append(pb, ": ");
+			ucv_to_stringbuf_add_padding(vm, pb, pad_char, (depth + 1) * pad_size);
+			ucv_to_string_json_encoded(vm, pb, key, strlen(key), false);
+			ucv_stringbuf_append_checked(vm, pb, ": ");
 			ucv_to_stringbuf_formatted(vm, pb, val, depth + 1, pad_char ? pad_char : '\1', pad_size);
 
 			if (vm != NULL && !pending && vm->exception.type != EXCEPTION_NONE)
 				break;
 		}
 
-		ucv_to_stringbuf_add_padding(pb, pad_char, depth * pad_size);
-		ucv_stringbuf_append(pb, "}");
+		ucv_to_stringbuf_add_padding(vm, pb, pad_char, depth * pad_size);
+		ucv_stringbuf_append_checked(vm, pb, "}");
 		break;
 
 	case UC_REGEXP:
 		regexp = ucv_as_regexp(uv);
 
 		if (json)
-			ucv_stringbuf_append(pb, "\"");
+			ucv_stringbuf_append_checked(vm, pb, "\"");
 
-		ucv_stringbuf_append(pb, "/");
-		ucv_to_string_json_encoded(pb, regexp->source, strlen(regexp->source), true);
-		ucv_stringbuf_append(pb, "/");
+		ucv_stringbuf_append_checked(vm, pb, "/");
+		ucv_to_string_json_encoded(vm, pb, regexp->source, strlen(regexp->source), true);
+		ucv_stringbuf_append_checked(vm, pb, "/");
 
 		if (regexp->global)
-			ucv_stringbuf_append(pb, "g");
+			ucv_stringbuf_append_checked(vm, pb, "g");
 
 		if (regexp->icase)
-			ucv_stringbuf_append(pb, "i");
+			ucv_stringbuf_append_checked(vm, pb, "i");
 
 		if (regexp->newline)
-			ucv_stringbuf_append(pb, "s");
+			ucv_stringbuf_append_checked(vm, pb, "s");
 
 		if (regexp->multiline)
-			ucv_stringbuf_append(pb, "m");
+			ucv_stringbuf_append_checked(vm, pb, "m");
 
 		if (json)
-			ucv_stringbuf_append(pb, "\"");
+			ucv_stringbuf_append_checked(vm, pb, "\"");
 
 		break;
 
@@ -3306,44 +3337,44 @@ ucv_to_stringbuf_formatted(uc_vm_t *vm, uc_stringbuf_t *pb, uc_value_t *uv, size
 		function = closure->function;
 
 		if (json)
-			ucv_stringbuf_append(pb, "\"");
+			ucv_stringbuf_append_checked(vm, pb, "\"");
 
 		if (!closure->is_arrow) {
-			ucv_stringbuf_append(pb, "function");
+			ucv_stringbuf_append_checked(vm, pb, "function");
 
 			if (function->name[0]) {
-				ucv_stringbuf_append(pb, " ");
-				ucv_stringbuf_addstr(pb, function->name, strlen(function->name));
+				ucv_stringbuf_append_checked(vm, pb, " ");
+				ucv_stringbuf_add_checked(vm, pb, function->name, strlen(function->name));
 			}
 		}
 
-		ucv_stringbuf_append(pb, "(");
+		ucv_stringbuf_append_checked(vm, pb, "(");
 
 		for (i = 1; i <= function->nargs; i++) {
 			argname = uc_chunk_debug_get_variable(&function->chunk, i - 1, i, false);
 
 			if (i > 1)
-				ucv_stringbuf_append(pb, ", ");
+				ucv_stringbuf_append_checked(vm, pb, ", ");
 
 			if (i == function->nargs && function->vararg)
-				ucv_stringbuf_append(pb, "...");
+				ucv_stringbuf_append_checked(vm, pb, "...");
 
 			if (argname) {
 				s = ucv_string_get(argname);
 				l = ucv_string_length(argname);
 
 				if (s)
-					ucv_stringbuf_addstr(pb, s, l);
+					ucv_stringbuf_add_checked(vm, pb, s, l);
 
 				ucv_put(argname);
 
 				continue;
 			}
 
-			ucv_stringbuf_printf(pb, "[arg%zu]", i);
+			ucv_stringbuf_printf_checked(vm, pb, "[arg%zu]", i);
 		}
 
-		ucv_stringbuf_printf(pb, ")%s { ... }%s",
+		ucv_stringbuf_printf_checked(vm, pb, ")%s { ... }%s",
 			closure->is_arrow ? " =>" : "",
 			json ? "\"" : "");
 
@@ -3352,7 +3383,7 @@ ucv_to_stringbuf_formatted(uc_vm_t *vm, uc_stringbuf_t *pb, uc_value_t *uv, size
 	case UC_CFUNCTION:
 		cfunction = ucv_as_cfunction(uv);
 
-		ucv_stringbuf_printf(pb, "%sfunction%s%s(...) { [native code] }%s",
+		ucv_stringbuf_printf_checked(vm, pb, "%sfunction%s%s(...) { [native code] }%s",
 			json ? "\"" : "",
 			cfunction->name[0] ? " " : "",
 			cfunction->name[0] ? cfunction->name : "",
@@ -3363,7 +3394,7 @@ ucv_to_stringbuf_formatted(uc_vm_t *vm, uc_stringbuf_t *pb, uc_value_t *uv, size
 	case UC_RESOURCE:
 		restype = ucv_resource_type(uv);
 
-		ucv_stringbuf_printf(pb, "%s<%s %p>%s",
+		ucv_stringbuf_printf_checked(vm, pb, "%s<%s %p>%s",
 			json ? "\"" : "",
 			restype ? restype->name : "resource",
 			ucv_resource_data(uv, NULL),
@@ -3379,7 +3410,7 @@ ucv_to_stringbuf_formatted(uc_vm_t *vm, uc_stringbuf_t *pb, uc_value_t *uv, size
 		else if (vm != NULL && ref->slot < vm->stack.count)
 			ucv_to_stringbuf_formatted(vm, pb, vm->stack.entries[ref->slot], depth, pad_char, pad_size);
 		else
-			ucv_stringbuf_printf(pb, "%s<upvalref %p>%s",
+			ucv_stringbuf_printf_checked(vm, pb, "%s<upvalref %p>%s",
 				json ? "\"" : "",
 				uv,
 				json ? "\"" : "");
@@ -3387,7 +3418,7 @@ ucv_to_stringbuf_formatted(uc_vm_t *vm, uc_stringbuf_t *pb, uc_value_t *uv, size
 		break;
 
 	case UC_PROGRAM:
-		ucv_stringbuf_printf(pb, "%s<program %p>%s",
+		ucv_stringbuf_printf_checked(vm, pb, "%s<program %p>%s",
 			json ? "\"" : "",
 			uv,
 			json ? "\"" : "");
@@ -3395,7 +3426,7 @@ ucv_to_stringbuf_formatted(uc_vm_t *vm, uc_stringbuf_t *pb, uc_value_t *uv, size
 		break;
 
 	case UC_SOURCE:
-		ucv_stringbuf_printf(pb, "%s<source %p>%s",
+		ucv_stringbuf_printf_checked(vm, pb, "%s<source %p>%s",
 			json ? "\"" : "",
 			uv,
 			json ? "\"" : "");
