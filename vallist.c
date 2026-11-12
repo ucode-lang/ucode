@@ -322,6 +322,27 @@ uc_vallist_free(uc_value_list_t *list)
 	uc_vallist_init(list);
 }
 
+/* The offsets of a loaded program need not be aligned */
+static uint64_t
+uc_vallist_data_u64(uc_value_list_t *list, size_t offset)
+{
+	uint64_t n;
+
+	memcpy(&n, list->data + offset, sizeof(n));
+
+	return be64toh(n);
+}
+
+static uint32_t
+uc_vallist_data_u32(uc_value_list_t *list, size_t offset)
+{
+	uint32_t n;
+
+	memcpy(&n, list->data + offset, sizeof(n));
+
+	return be32toh(n);
+}
+
 static void
 add_num(uc_value_list_t *list, uint64_t n)
 {
@@ -368,7 +389,7 @@ find_num(uc_value_list_t *list, uint64_t n)
 			if (TAG_GET_OFFSET(list->index[i]) + sizeof(uint64_t) > list->dsize)
 				continue;
 
-			if ((uint64_t)be64toh(*(uint64_t *)(list->data + TAG_GET_OFFSET(list->index[i]))) != n)
+			if (uc_vallist_data_u64(list, TAG_GET_OFFSET(list->index[i])) != n)
 				continue;
 
 			return i;
@@ -494,7 +515,7 @@ find_str(uc_value_list_t *list, const char *s, size_t slen)
 			if (TAG_GET_OFFSET(list->index[i]) + sizeof(uint32_t) > list->dsize)
 				continue;
 
-			len = (size_t)be32toh(*(uint32_t *)(list->data + TAG_GET_OFFSET(list->index[i])));
+			len = uc_vallist_data_u32(list, TAG_GET_OFFSET(list->index[i]));
 
 			if (len != slen)
 				continue;
@@ -592,7 +613,7 @@ uc_vallist_get(uc_value_list_t *list, size_t idx)
 		if (TAG_GET_OFFSET(list->index[idx]) + sizeof(uint64_t) > list->dsize)
 			return NULL;
 
-		return ucv_uint64_new(be64toh(*(uint64_t *)(list->data + TAG_GET_OFFSET(list->index[idx]))));
+		return ucv_uint64_new(uc_vallist_data_u64(list, TAG_GET_OFFSET(list->index[idx])));
 
 	case TAG_DBL:
 		if (TAG_GET_OFFSET(list->index[idx]) + sizeof(double) > list->dsize)
@@ -615,7 +636,7 @@ uc_vallist_get(uc_value_list_t *list, size_t idx)
 		if (TAG_GET_OFFSET(list->index[idx]) + sizeof(uint32_t) > list->dsize)
 			return NULL;
 
-		len = (size_t)be32toh(*(uint32_t *)(list->data + TAG_GET_OFFSET(list->index[idx])));
+		len = uc_vallist_data_u32(list, TAG_GET_OFFSET(list->index[idx]));
 
 		if (TAG_GET_OFFSET(list->index[idx]) + sizeof(uint32_t) + len > list->dsize)
 			return NULL;
