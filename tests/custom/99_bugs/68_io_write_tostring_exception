@@ -1,0 +1,32 @@
+The write() method of an io handle writes nothing if the conversion of the
+data raised an exception.
+
+-- Testcase --
+{%
+	import * as io from 'io';
+	import * as fs from 'fs';
+
+	let failing = proto({}, { tostring: function() { die("failed"); } });
+	let path = TESTFILES_PATH + "/out";
+	let handle = io.open(path, io.O_WRONLY | io.O_TRUNC);
+
+	try {
+		handle.write([ "x", failing ]);
+		print("not reached\n");
+	}
+	catch (e) {
+		print("io: ", e.message, "\n");
+	}
+
+	handle.close();
+	printf("%J\n", fs.readfile(path));
+%}
+-- End --
+
+-- File out --
+-- End --
+
+-- Expect stdout --
+io: failed
+""
+-- End --
