@@ -624,7 +624,7 @@ parse_search_path(char *pattern, uc_parse_config_t *config)
 	if (!len)
 		return;
 
-	while (pattern[len-1] == '/')
+	while (len > 0 && pattern[len-1] == '/')
 		pattern[--len] = 0;
 
 	xasprintf(&p, "%s/*.so", pattern);

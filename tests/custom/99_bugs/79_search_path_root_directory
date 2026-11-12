@@ -1,0 +1,24 @@
+The -L option removes the trailing slashes of a directory and adds one
+entry for the shared libraries and one for the scripts in it. For the
+root directory nothing remains after that, and the scan for the slashes
+did not stop at the start of the argument.
+
+-- Args --
+-L / -L /// -L /usr/
+-- End --
+
+-- Testcase --
+{%
+	for (let pattern in slice(REQUIRE_SEARCH_PATH, 1, 7))
+		print(pattern, "\n");
+%}
+-- End --
+
+-- Expect stdout --
+/*.so
+/*.uc
+/*.so
+/*.uc
+/usr/*.so
+/usr/*.uc
+-- End --
