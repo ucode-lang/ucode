@@ -4099,9 +4099,15 @@ ucv_key_get(uc_vm_t *vm, uc_value_t *scope, uc_value_t *key)
 
 	/* a __get__ which is itself an object is a delegation target: look the key
 	 * up inside it instead, where it may exist, be virtual, or miss just as
-	 * on the original scope */
-	if (ucv_type(meta) == UC_OBJECT || ucv_type(meta) == UC_ARRAY)
-		return ucv_key_get(vm, meta, key);
+	 * on the original scope. The stack holds the target: the lookup converts
+	 * the key again, and that code can remove the target from the prototype. */
+	if (ucv_type(meta) == UC_OBJECT || ucv_type(meta) == UC_ARRAY) {
+		uc_vm_stack_push(vm, ucv_get(meta));
+		val = ucv_key_get(vm, meta, key);
+		ucv_put(uc_vm_stack_pop(vm));
+
+		return val;
+	}
 
 	if (!ucv_is_callable(meta))
 		return NULL;
@@ -4115,7 +4121,7 @@ ucv_key_get(uc_vm_t *vm, uc_value_t *scope, uc_value_t *key)
 uc_value_t *
 ucv_key_set(uc_vm_t *vm, uc_value_t *scope, uc_value_t *key, uc_value_t *val)
 {
-	uc_value_t *meta = NULL;
+	uc_value_t *meta = NULL, *rv;
 	int64_t idx;
 
 	/* only a null key is invalid, a null value stores null */
@@ -4168,8 +4174,13 @@ ucv_key_set(uc_vm_t *vm, uc_value_t *scope, uc_value_t *key, uc_value_t *val)
 
 		/* a __set__ which is itself an object is a delegation target: store the
 		 * key inside it instead, mirroring an object __get__ */
-		if (ucv_type(meta) == UC_OBJECT || ucv_type(meta) == UC_ARRAY)
-			return ucv_key_set(vm, meta, key, val);
+		if (ucv_type(meta) == UC_OBJECT || ucv_type(meta) == UC_ARRAY) {
+			uc_vm_stack_push(vm, ucv_get(meta));
+			rv = ucv_key_set(vm, meta, key, val);
+			ucv_put(uc_vm_stack_pop(vm));
+
+			return rv;
+		}
 
 		if (ucv_is_callable(meta)) {
 			if (!ucv_meta_invoke(vm, scope, meta, key, val))
@@ -4226,38 +4237,41 @@ ucv_key_delete(uc_vm_t *vm, uc_value_t *scope, uc_value_t *key)
 		break;
 	}
 
-	if (vm != NULL) {
-		if (!refused) {
-			meta = ucv_metamethod_lookup(scope, "__delete__");
+	if (vm != NULL && !refused) {
+		meta = ucv_metamethod_lookup(scope, "__delete__");
 
-			/* a __delete__ which is itself an object is a delegation target:
-			 * delete the key inside it, mirroring an object __get__ */
-			if (ucv_type(meta) == UC_OBJECT || ucv_type(meta) == UC_ARRAY)
-				return ucv_key_delete(vm, meta, key);
+		/* a __delete__ which is itself an object is a delegation target:
+		 * delete the key inside it, mirroring an object __get__ */
+		if (ucv_type(meta) == UC_OBJECT || ucv_type(meta) == UC_ARRAY) {
+			uc_vm_stack_push(vm, ucv_get(meta));
+			deleted = ucv_key_delete(vm, meta, key);
+			ucv_put(uc_vm_stack_pop(vm));
 
-			if (ucv_is_callable(meta)) {
-				/* by convention, a truthy return value means "deleted" */
-				deleted = ucv_meta_call(vm, scope, meta, key, NULL, &rv) && ucv_is_truish(rv);
-				ucv_put(rv);
-
-				return deleted;
-			}
-
-			/* objects delete the key as own property below, arrays and resources
-			 * have no storage to remove it from */
-			refused = (ucv_type(scope) != UC_OBJECT);
+			return deleted;
 		}
 
-		/* a key which neither own storage nor a __delete__ metamethod can handle
-		 * makes this an unsupported operation, reported the way the VM reports
-		 * `delete 1` and friends: a plain false would merely read as "the key
-		 * wasn't there" */
-		if (refused) {
-			uc_vm_raise_exception(vm, EXCEPTION_REFERENCE,
-			                      "left-hand side expression is not an object");
+		if (ucv_is_callable(meta)) {
+			/* by convention, a truthy return value means "deleted" */
+			deleted = ucv_meta_call(vm, scope, meta, key, NULL, &rv) && ucv_is_truish(rv);
+			ucv_put(rv);
 
-			return false;
+			return deleted;
 		}
+
+		/* objects delete the key as own property below, arrays and resources
+		 * have no storage to remove it from */
+		refused = (ucv_type(scope) != UC_OBJECT);
+	}
+
+	/* a key which neither own storage nor a __delete__ metamethod can handle
+	 * makes this an unsupported operation, reported the way the VM reports
+	 * `delete 1` and friends: a plain false would merely read as "the key
+	 * wasn't there" */
+	if (vm != NULL && refused) {
+		uc_vm_raise_exception(vm, EXCEPTION_REFERENCE,
+		                      "left-hand side expression is not an object");
+
+		return false;
 	}
 
 	return ucv_object_del_key(vm, scope, key);

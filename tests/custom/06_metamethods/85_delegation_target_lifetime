@@ -1,0 +1,50 @@
+A `__get__`, `__set__` or `__delete__` that is an object redirects the
+operation to that object. The redirected operation converts the key to a
+string again. The tostring method of the key can remove the object from
+the prototype at that point; the operation still works on it.
+
+-- Testcase --
+{%
+	function key(holder, name) {
+		let calls = 0;
+
+		return proto({}, {
+			tostring: function() {
+				if (++calls == 2) {
+					delete holder[name];
+					gc();
+				}
+
+				return "zz";
+			}
+		});
+	}
+
+	let holder = { __get__: { zz: [ 1, 2, 3 ] } };
+	let o = proto({}, holder);
+
+	print(o[key(holder, "__get__")], "\n");
+	print(holder, "\n");
+
+	holder = { __set__: { a: 1 } };
+	o = proto({}, holder);
+
+	print(o[key(holder, "__set__")] = 5, "\n");
+	print(holder, " ", o, "\n");
+
+	holder = { __delete__: { zz: 1 } };
+	o = proto({}, holder);
+
+	print(delete o[key(holder, "__delete__")], "\n");
+	print(holder, "\n");
+%}
+-- End --
+
+-- Expect stdout --
+[ 1, 2, 3 ]
+{ }
+5
+{ } { }
+true
+{ }
+-- End --
