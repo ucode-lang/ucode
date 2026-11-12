@@ -532,7 +532,7 @@ parse_reply(uc_vm_t *vm, uc_value_t *res_obj, const unsigned char *msg, size_t l
 						return -1;
 					}
 
-					if (buf->bpos > 0)
+					if (p > ns_rr_rdata(rr) + 1)
 						ucv_stringbuf_append(buf, " ");
 
 					ucv_stringbuf_addstr(buf, (const char *)p, n);
