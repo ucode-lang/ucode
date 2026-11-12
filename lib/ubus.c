@@ -1114,10 +1114,15 @@ uc_ubus_list(uc_vm_t *vm, size_t nargs)
 
 	res = ucv_array_new(vm);
 
+	/* a callback of another request can start a collection during the lookup */
+	uc_vm_stack_push(vm, ucv_get(res));
+
 	rv = ubus_lookup(&c->ctx,
 	                 objname ? ucv_string_get(objname) : NULL,
 	                 objname ? uc_ubus_signatures_cb : uc_ubus_objects_cb,
 	                 res);
+
+	ucv_put(uc_vm_stack_pop(vm));
 
 	if (rv != UBUS_STATUS_OK) {
 		ucv_put(res);
@@ -2331,8 +2336,12 @@ uc_ubus_object_notify(uc_vm_t *vm, size_t nargs)
 	ucv_resource_value_set(res, NOTIFY_RES_STATUS_CB, ucv_get(status_cb));
 
 	if (t >= 0) {
+		/* a callback of another request can start a collection meanwhile */
+		uc_vm_stack_push(vm, ucv_get(res));
+
 		rv = ubus_complete_request(uuobj->ctx, &notifyctx->req.req, t);
 
+		ucv_put(uc_vm_stack_pop(vm));
 		ucv_put(res);
 
 		ok_return(ucv_int64_new(rv));
@@ -2871,7 +2880,12 @@ uc_ubus_object_register(uc_vm_t *vm, uc_ubus_connection_t *c, const char *ubus_o
 	obj->type->methods = obj->methods;
 	obj->type->n_methods = obj->n_methods;
 
+	/* a callback of another request can start a collection meanwhile */
+	uc_vm_stack_push(vm, ucv_get(res));
+
 	rv = ubus_add_object(ctx, obj);
+
+	ucv_put(uc_vm_stack_pop(vm));
 
 	if (rv != UBUS_STATUS_OK)
 		goto out;
@@ -3095,8 +3109,13 @@ uc_ubus_listener(uc_vm_t *vm, size_t nargs)
 	uul->res = res;
 	uul->ev.cb = uc_ubus_listener_cb;
 
+	/* a callback of another request can start a collection meanwhile */
+	uc_vm_stack_push(vm, ucv_get(res));
+
 	rv = ubus_register_event_handler(&c->ctx, &uul->ev,
 	                                 ucv_string_get(pattern));
+
+	ucv_put(uc_vm_stack_pop(vm));
 
 	if (rv != UBUS_STATUS_OK) {
 		ucv_put(res);
@@ -3456,7 +3475,12 @@ uc_ubus_subscriber(uc_vm_t *vm, size_t nargs)
 		uusub->sub.new_obj_cb = uc_ubus_subscriber_new_object_cb;
 #endif
 
+	/* a callback of another request can start a collection meanwhile */
+	uc_vm_stack_push(vm, ucv_get(res));
+
 	rv = ubus_register_subscriber(&c->ctx, &uusub->sub);
+
+	ucv_put(uc_vm_stack_pop(vm));
 
 	if (rv != UBUS_STATUS_OK) {
 		ucv_put(uusub->res);
