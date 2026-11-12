@@ -1,0 +1,67 @@
+syslog() and ulog() log nothing if the conversion of the message or of a
+format argument raised an exception. The option 0x20 is LOG_PERROR, which
+copies the messages of syslog() to stderr.
+
+-- Testcase --
+{%
+	import * as log from 'log';
+
+	let failing = proto({}, { tostring: function() { die("failed"); } });
+
+	log.openlog("test", 0x20, "user");
+
+	for (let args in [ [ failing ], [ "%s|%s", "a", failing ] ]) {
+		try {
+			log.syslog("info", ...args);
+			print("not reached\n");
+		}
+		catch (e) {
+			print("syslog: ", e.message, "\n");
+		}
+	}
+
+	log.closelog();
+%}
+-- End --
+
+-- Expect stdout --
+syslog: failed
+syslog: failed
+-- End --
+
+-- Expect stderr --
+-- End --
+
+
+The same applies to ulog() with the stdio channel. This test needs the module
+built with libubox.
+
+-- Testcase --
+{%
+	import * as log from 'log';
+
+	let failing = proto({}, { tostring: function() { die("failed"); } });
+
+	log.ulog_open([ "stdio" ], "user", "test");
+
+	for (let args in [ [ failing ], [ "%s|%s\n", "a", failing ] ]) {
+		try {
+			log.ulog("info", ...args);
+			print("not reached\n");
+		}
+		catch (e) {
+			print("ulog: ", e.message, "\n");
+		}
+	}
+
+	log.ulog_close();
+%}
+-- End --
+
+-- Expect stdout --
+ulog: failed
+ulog: failed
+-- End --
+
+-- Expect stderr --
+-- End --

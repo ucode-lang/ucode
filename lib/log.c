@@ -432,6 +432,35 @@ uc_openlog(uc_vm_t *vm, size_t nargs)
 	return ucv_boolean_new(true);
 }
 
+static uc_value_t *
+uc_log_message(uc_vm_t *vm, size_t nargs, uc_value_t *fmt)
+{
+	uc_value_t *msg = NULL;
+	char *s;
+
+	switch (ucv_type(fmt)) {
+	case UC_STRING:
+		msg = uc_stdlib_function("sprintf")(vm, nargs);
+		break;
+
+	case UC_NULL:
+		break;
+
+	default:
+		s = ucv_to_string(vm, fmt);
+		msg = ucv_string_new(s);
+		free(s);
+		break;
+	}
+
+	if (vm->exception.type == EXCEPTION_NONE)
+		return msg;
+
+	ucv_put(msg);
+
+	return NULL;
+}
+
 /**
  * Log a message to the system logger.
  *
@@ -494,45 +523,20 @@ static uc_value_t *
 uc_syslog(uc_vm_t *vm, size_t nargs)
 {
 	int priority = parse_priority(uc_fn_arg(0));
+	uc_value_t *msg;
 
 	if (priority == -1 || nargs < 2)
 		return ucv_boolean_new(false);
 
-	uc_value_t *fmt = uc_fn_arg(1), *msg;
-	uc_cfn_ptr_t fmtfn;
-	char *s;
+	msg = uc_log_message(vm, nargs - 1, uc_fn_arg(1));
 
-	switch (ucv_type(fmt)) {
-	case UC_STRING:
-		fmtfn = uc_stdlib_function("sprintf");
-		msg = fmtfn(vm, nargs - 1);
+	if (!msg)
+		return ucv_boolean_new(false);
 
-		if (msg) {
-			syslog(priority, "%s", ucv_string_get(msg));
-			ucv_put(msg);
+	syslog(priority, "%s", ucv_string_get(msg));
+	ucv_put(msg);
 
-			return ucv_boolean_new(true);
-		}
-
-		break;
-
-	case UC_NULL:
-		break;
-
-	default:
-		s = ucv_to_string(vm, fmt);
-
-		if (s) {
-			syslog(priority, "%s", s);
-			free(s);
-
-			return ucv_boolean_new(true);
-		}
-
-		break;
-	}
-
-	return ucv_boolean_new(false);
+	return ucv_boolean_new(true);
 }
 
 /**
@@ -707,41 +711,15 @@ uc_ulog_open(uc_vm_t *vm, size_t nargs)
 static uc_value_t *
 uc_ulog_log_common(uc_vm_t *vm, size_t nargs, int priority)
 {
-	uc_value_t *fmt = uc_fn_arg(0), *msg;
-	uc_cfn_ptr_t fmtfn;
-	char *s;
+	uc_value_t *msg = uc_log_message(vm, nargs, uc_fn_arg(0));
 
-	switch (ucv_type(fmt)) {
-	case UC_STRING:
-		fmtfn = uc_stdlib_function("sprintf");
-		msg = fmtfn(vm, nargs);
+	if (!msg)
+		return ucv_boolean_new(false);
 
-		if (msg) {
-			ulog(priority, "%s", ucv_string_get(msg));
-			ucv_put(msg);
+	ulog(priority, "%s", ucv_string_get(msg));
+	ucv_put(msg);
 
-			return ucv_boolean_new(true);
-		}
-
-		break;
-
-	case UC_NULL:
-		break;
-
-	default:
-		s = ucv_to_string(vm, fmt);
-
-		if (s) {
-			ulog(priority, "%s", s);
-			free(s);
-
-			return ucv_boolean_new(true);
-		}
-
-		break;
-	}
-
-	return ucv_boolean_new(false);
+	return ucv_boolean_new(true);
 }
 
 /**
