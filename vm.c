@@ -883,7 +883,7 @@ uc_vm_call_function(uc_vm_t *vm, uc_value_t *ctx, uc_value_t *fno, bool mcall,
 	uint16_t slot, tmp;
 
 	/* a tail invocation reuses the current frame, so it never grows the stack */
-	if (!tail && vm->callframes.count >= 1000) {
+	if (!tail && vm->callframes.count >= UC_VM_RECURSION_LIMIT) {
 		uc_vm_raise_exception(vm, EXCEPTION_RUNTIME, "Too much recursion");
 		ucv_put(ctx);
 		ucv_put(fno);

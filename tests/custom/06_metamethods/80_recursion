@@ -75,3 +75,78 @@ returns.
 -- Expect stdout --
 value:b value:b
 -- End --
+
+A `__get__`, `__set__` or `__delete__` that is an object passes the
+operation on to that object without a call. A cycle of such objects raises
+"Too much recursion" as well, for reads, writes and deletes alike, and
+leaves the VM usable.
+
+-- Testcase --
+{%
+	function cycle(name) {
+		let pa = {}, pb = {};
+		let a = proto({}, pa);
+
+		pa[name] = proto({}, pb);
+		pb[name] = a;
+
+		return a;
+	}
+
+	let before = "before";
+
+	try { print(cycle("__get__").x, "\n"); } catch (e) { print(e, "\n"); }
+	try { cycle("__set__").x = 1; print("stored\n"); } catch (e) { print(e, "\n"); }
+	try { print(delete cycle("__delete__").x, "\n"); } catch (e) { print(e, "\n"); }
+
+	print(before, "\n");
+%}
+-- End --
+
+-- Expect stdout --
+Too much recursion
+Too much recursion
+Too much recursion
+before
+-- End --
+
+
+The limit counts the hops below a metamethod function as well. A chain of
+objects that ends in a function, which reads the first object again, raises
+"Too much recursion" before the C stack overflows.
+
+-- Testcase --
+{%
+	function chain(name, hops, fn) {
+		let last = proto({}, { [name]: fn });
+
+		for (let i = 0; i < hops; i++) {
+			let p = {};
+
+			p[name] = last;
+			last = proto({}, p);
+		}
+
+		return last;
+	}
+
+	let get, set, del;
+
+	get = chain("__get__", 300, function(key) { return get[key]; });
+	set = chain("__set__", 300, function(key, val) { set[key] = val; });
+	del = chain("__delete__", 300, function(key) { return delete del[key]; });
+
+	try { print(get.x, "\n"); } catch (e) { print(e, "\n"); }
+	try { set.x = 1; print("stored\n"); } catch (e) { print(e, "\n"); }
+	try { print(delete del.x, "\n"); } catch (e) { print(e, "\n"); }
+
+	print("alive\n");
+%}
+-- End --
+
+-- Expect stdout --
+Too much recursion
+Too much recursion
+Too much recursion
+alive
+-- End --

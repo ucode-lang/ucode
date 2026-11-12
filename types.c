@@ -3950,14 +3950,43 @@ ucv_key_resolve_upval(uc_vm_t *vm, uc_value_t *v)
  * A metamethod which is an object (or array) rather than a function is not
  * invoked: the operation is re-dispatched on that value with the same key,
  * which gives the delegated value a chance to store or delete the key itself
- * or provide its own metamethod. Cycles are not a problem, each hop is a
- * fresh property access bound by the VM's recursion limit.
+ * or provide its own metamethod. A hop recurses without a call frame, so the
+ * call frame limit of the VM does not count it: UC_VM_RECURSION_LIMIT active
+ * hops, in a cycle for instance, raise "Too much recursion" on their own.
  *
  * Arrays keep their dense storage: keys which are valid indices never dispatch
  * a metamethod at all, on the delete path such a key is refused outright since
  * array elements are positional and not deletable. Passing vm == NULL performs
  * the raw operation only.
  */
+
+/* The hops on the C stack of this thread. A metamethod function that a hop
+ * ends in can start further hops, which add to the same count. */
+static __thread size_t delegation_hops;
+
+/* The stack holds the target during the hop: the operation converts the key
+ * again, and that code can remove the target from the prototype. */
+static bool
+ucv_delegation_enter(uc_vm_t *vm, uc_value_t *target)
+{
+	if (delegation_hops >= UC_VM_RECURSION_LIMIT) {
+		uc_vm_raise_exception(vm, EXCEPTION_RUNTIME, "Too much recursion");
+
+		return false;
+	}
+
+	delegation_hops++;
+	uc_vm_stack_push(vm, ucv_get(target));
+
+	return true;
+}
+
+static void
+ucv_delegation_leave(uc_vm_t *vm)
+{
+	ucv_put(uc_vm_stack_pop(vm));
+	delegation_hops--;
+}
 
 /* Invoke `meta` as method on `scope`, passing `key` and optionally `val` and
  * storing the result in `rvp`. Returns false if the metamethod raised, in
@@ -4102,9 +4131,11 @@ ucv_key_get(uc_vm_t *vm, uc_value_t *scope, uc_value_t *key)
 	 * on the original scope. The stack holds the target: the lookup converts
 	 * the key again, and that code can remove the target from the prototype. */
 	if (ucv_type(meta) == UC_OBJECT || ucv_type(meta) == UC_ARRAY) {
-		uc_vm_stack_push(vm, ucv_get(meta));
+		if (!ucv_delegation_enter(vm, meta))
+			return NULL;
+
 		val = ucv_key_get(vm, meta, key);
-		ucv_put(uc_vm_stack_pop(vm));
+		ucv_delegation_leave(vm);
 
 		return val;
 	}
@@ -4175,9 +4206,11 @@ ucv_key_set(uc_vm_t *vm, uc_value_t *scope, uc_value_t *key, uc_value_t *val)
 		/* a __set__ which is itself an object is a delegation target: store the
 		 * key inside it instead, mirroring an object __get__ */
 		if (ucv_type(meta) == UC_OBJECT || ucv_type(meta) == UC_ARRAY) {
-			uc_vm_stack_push(vm, ucv_get(meta));
+			if (!ucv_delegation_enter(vm, meta))
+				return NULL;
+
 			rv = ucv_key_set(vm, meta, key, val);
-			ucv_put(uc_vm_stack_pop(vm));
+			ucv_delegation_leave(vm);
 
 			return rv;
 		}
@@ -4243,9 +4276,11 @@ ucv_key_delete(uc_vm_t *vm, uc_value_t *scope, uc_value_t *key)
 		/* a __delete__ which is itself an object is a delegation target:
 		 * delete the key inside it, mirroring an object __get__ */
 		if (ucv_type(meta) == UC_OBJECT || ucv_type(meta) == UC_ARRAY) {
-			uc_vm_stack_push(vm, ucv_get(meta));
+			if (!ucv_delegation_enter(vm, meta))
+				return false;
+
 			deleted = ucv_key_delete(vm, meta, key);
-			ucv_put(uc_vm_stack_pop(vm));
+			ucv_delegation_leave(vm);
 
 			return deleted;
 		}
