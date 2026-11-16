@@ -3436,23 +3436,34 @@ static uc_value_t *
 uc_socket_create(uc_vm_t *vm, size_t nargs)
 {
 	uc_value_t *domain, *type, *protocol;
-	int sockfd, socktype;
+	int sockfd, sockdomain, socktype, sockproto;
 
 	args_get(vm, nargs, NULL,
 		"domain", UC_INTEGER, true, &domain,
 		"type", UC_INTEGER, true, &type,
 		"protocol", UC_INTEGER, true, &protocol);
 
+	sockdomain = domain ? (int)ucv_int64_get(domain) : AF_INET,
 	socktype = type ? (int)ucv_int64_get(type) : SOCK_STREAM;
+	sockproto = 0;
+
+	if (protocol) {
+#if defined(__linux__)
+		if (sockdomain == AF_PACKET)
+			sockproto = (int)htons(ucv_int64_get(protocol));
+		else
+#endif
+			sockproto = (int)ucv_int64_get(protocol);
+	}
 
 	sockfd = socket(
-		domain ? (int)ucv_int64_get(domain) : AF_INET,
+		sockdomain,
 #if defined(__APPLE__)
 		socktype & ~(SOCK_NONBLOCK|SOCK_CLOEXEC),
 #else
 		socktype,
 #endif
-		protocol ? (int)ucv_int64_get(protocol) : 0);
+		sockproto);
 
 	if (sockfd == -1)
 		err_return(errno, "socket()");
