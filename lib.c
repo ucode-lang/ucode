@@ -3610,6 +3610,19 @@ uc_replace_str(uc_vm_t *vm, uc_value_t *str,
 	free(r);
 }
 
+static bool
+uc_replace_match(uc_vm_t *vm, uc_value_t *replace,
+                 const char *subject, regmatch_t *pmatch, size_t plen,
+                 uc_stringbuf_t *resbuf)
+{
+	if (ucv_is_callable(replace))
+		uc_replace_cb(vm, replace, subject, pmatch, plen, resbuf);
+	else
+		uc_replace_str(vm, replace, subject, pmatch, plen, resbuf);
+
+	return vm->exception.type == EXCEPTION_NONE;
+}
+
 /**
  * Replace occurrences of the specified pattern in the string passed as the
  * first argument.
@@ -3666,11 +3679,12 @@ uc_replace(uc_vm_t *vm, size_t nargs)
 	uc_value_t *pattern = uc_fn_arg(1);
 	uc_value_t *replace = uc_fn_arg(2);
 	uc_value_t *limitval = uc_fn_arg(3);
-	bool sb_freeable, pt_freeable;
+	bool sb_freeable, pt_freeable = false;
 	regmatch_t *pmatch = NULL;
 	size_t pl, nmatch, nvis, limit;
 	uc_regexp_t *re = NULL;
 	uc_stringbuf_t *resbuf;
+	uc_value_t *rv = NULL;
 	int eflags = 0;
 
 	if (!pattern || !subject || !replace)
@@ -3690,6 +3704,12 @@ uc_replace(uc_vm_t *vm, size_t nargs)
 		return NULL;
 
 	sb = uc_cast_string(vm, &subject, &sb_freeable);
+	pt = re ? NULL : uc_cast_string(vm, &pattern, &pt_freeable);
+
+	/* the call of a replace callback drops a pending exception */
+	if (vm->exception.type != EXCEPTION_NONE)
+		goto out;
+
 	resbuf = ucv_stringbuf_new();
 	limit = limitval ? ucv_uint64_get(limitval) : SIZE_MAX;
 
@@ -3702,10 +3722,8 @@ uc_replace(uc_vm_t *vm, size_t nargs)
 
 			ucv_stringbuf_addstr(resbuf, p, pmatch[0].rm_so);
 
-			if (ucv_is_callable(replace))
-				uc_replace_cb(vm, replace, p, pmatch, nvis, resbuf);
-			else
-				uc_replace_str(vm, replace, p, pmatch, nvis, resbuf);
+			if (!uc_replace_match(vm, replace, p, pmatch, nvis, resbuf))
+				break;
 
 			if (pmatch[0].rm_so != pmatch[0].rm_eo) {
 				p += pmatch[0].rm_eo;
@@ -3732,7 +3750,6 @@ uc_replace(uc_vm_t *vm, size_t nargs)
 		ucv_stringbuf_addstr(resbuf, p, strlen(p));
 	}
 	else {
-		pt = uc_cast_string(vm, &pattern, &pt_freeable);
 		pl = strlen(pt);
 
 		l = p = sb;
@@ -3744,10 +3761,8 @@ uc_replace(uc_vm_t *vm, size_t nargs)
 				pmatch[0].rm_so = p - l;
 				pmatch[0].rm_eo = pmatch[0].rm_so + pl;
 
-				if (ucv_is_callable(replace))
-					uc_replace_cb(vm, replace, l, pmatch, 1, resbuf);
-				else
-					uc_replace_str(vm, replace, l, pmatch, 1, resbuf);
+				if (!uc_replace_match(vm, replace, l, pmatch, 1, resbuf))
+					break;
 
 				if (pl) {
 					l = p + pl;
@@ -3765,17 +3780,20 @@ uc_replace(uc_vm_t *vm, size_t nargs)
 		}
 
 		ucv_stringbuf_addstr(resbuf, l, strlen(l));
-
-		if (pt_freeable)
-			free(pt);
 	}
+
+	rv = ucv_stringbuf_finish(resbuf);
+
+out:
+	if (pt_freeable)
+		free(pt);
 
 	free(pmatch);
 
 	if (sb_freeable)
 		free(sb);
 
-	return ucv_stringbuf_finish(resbuf);
+	return rv;
 }
 
 static struct json_tokener *
