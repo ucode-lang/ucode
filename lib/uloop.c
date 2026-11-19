@@ -1297,7 +1297,8 @@ uc_uloop_process_exec(uc_vm_t *vm, uc_value_t *executable,
 		if (!uc_uloop_vm_call(vm, false, 2))
 			_exit(vm->exception.type == EXCEPTION_EXIT ? vm->arg.s32 : -1);
 
-		argv = uc_vm_stack_pop(vm);
+		/* the stack holds the vector while its elements are converted */
+		argv = uc_vm_stack_peek(vm, 0);
 
 		if (ucv_type(argv) != UC_ARRAY || !ucv_array_length(argv))
 			_exit(-1);
