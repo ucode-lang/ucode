@@ -364,7 +364,9 @@ parse_ident(uc_vm_t *vm, uc_value_t *ident)
 
 	char *s = ucv_to_string(vm, ident);
 
-	snprintf(log_ident, sizeof(log_ident), "%s", s ? s : "");
+	if (vm->exception.type == EXCEPTION_NONE)
+		snprintf(log_ident, sizeof(log_ident), "%s", s ? s : "");
+
 	free(s);
 
 	return log_ident[0] ? log_ident : NULL;
@@ -423,6 +425,9 @@ uc_openlog(uc_vm_t *vm, size_t nargs)
 	char *ident = parse_ident(vm, uc_fn_arg(0));
 	int options = parse_options(uc_fn_arg(1));
 	int facility = parse_facility(uc_fn_arg(2));
+
+	if (vm->exception.type != EXCEPTION_NONE)
+		return NULL;
 
 	if (options == -1 || facility == -1)
 		return ucv_boolean_new(false);
@@ -692,6 +697,9 @@ uc_ulog_open(uc_vm_t *vm, size_t nargs)
 	int channels = parse_channels(uc_fn_arg(0));
 	int facility = parse_facility(uc_fn_arg(1));
 	char *ident = parse_ident(vm, uc_fn_arg(2));
+
+	if (vm->exception.type != EXCEPTION_NONE)
+		return NULL;
 
 	if (channels == -1 || facility == -1)
 		return ucv_boolean_new(false);
