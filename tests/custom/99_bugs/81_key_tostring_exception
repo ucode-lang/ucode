@@ -1,0 +1,60 @@
+A property operation ends at an exception of the tostring method of its key.
+It stores nothing under the incomplete text of the key and calls no
+metamethod, whose call would drop the exception.
+
+-- Testcase --
+{%
+	let key = proto({}, { tostring: function() { die("key"); } });
+	let calls = 0;
+
+	function attempt(name, fn) {
+		try {
+			fn();
+			print(name, ": no exception\n");
+		}
+		catch (e) {
+			print(name, ": ", e.message, "\n");
+		}
+	}
+
+	let stored = { a: 1 };
+
+	attempt("store", () => { stored[key] = 2; });
+	print(stored, "\n");
+
+	let plain = { a: 1 };
+
+	attempt("read", () => plain[key]);
+	attempt("delete", () => delete plain[key]);
+	attempt("update", () => { plain[key] += 1; });
+	attempt("literal", () => { plain = { a: 1, [key]: 2 }; });
+	print(plain, "\n");
+
+	let meta = proto({}, {
+		__get__: function(k) { calls++; return 1; },
+		__set__: function(k, v) { calls++; },
+		__delete__: function(k) { calls++; return true; }
+	});
+
+	attempt("meta store", () => { meta[key] = 2; });
+	attempt("meta read", () => meta[key]);
+	attempt("meta delete", () => delete meta[key]);
+	attempt("meta update", () => { meta[key] += 1; });
+	print(calls, "\n");
+%}
+-- End --
+
+-- Expect stdout --
+store: key
+{ "a": 1 }
+read: key
+delete: key
+update: key
+literal: key
+{ "a": 1 }
+meta store: key
+meta read: key
+meta delete: key
+meta update: key
+0
+-- End --

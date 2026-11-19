@@ -3798,6 +3798,15 @@ ucv_key_to_string(uc_vm_t *vm, uc_value_t *val)
 	return NULL;
 }
 
+/* A tostring method of a key can raise an exception. The text of the key is
+ * not complete then, and a metamethod call would drop the exception. */
+static bool
+ucv_key_failed(uc_vm_t *vm, uc_value_t *key)
+{
+	return vm != NULL && ucv_type(key) != UC_STRING &&
+	       vm->exception.type != EXCEPTION_NONE;
+}
+
 static int64_t
 ucv_key_to_index(uc_value_t *val)
 {
@@ -3861,6 +3870,12 @@ ucv_key_get_raw(uc_vm_t *vm, uc_value_t *scope, uc_value_t *key, bool *found)
 
 	if (!*found) {
 		k = ucv_key_to_string(vm, key);
+
+		if (ucv_key_failed(vm, key)) {
+			free(k);
+
+			return NULL;
+		}
 
 		/* Check resource type prototype first */
 		if (ucv_type(scope) == UC_RESOURCE) {
@@ -4050,7 +4065,9 @@ ucv_object_has_key(uc_vm_t *vm, uc_value_t *obj, uc_value_t *key)
 	char *s = ucv_key_to_string(vm, key);
 	bool found = false;
 
-	ucv_object_get(obj, s ? s : ucv_string_get(key), &found);
+	if (!ucv_key_failed(vm, key))
+		ucv_object_get(obj, s ? s : ucv_string_get(key), &found);
+
 	free(s);
 
 	return found;
@@ -4060,9 +4077,11 @@ static bool
 ucv_object_put_key(uc_vm_t *vm, uc_value_t *obj, uc_value_t *key, uc_value_t *val)
 {
 	char *s = ucv_key_to_string(vm, key);
-	bool rv;
+	bool rv = false;
 
-	rv = ucv_object_add(obj, s ? s : ucv_string_get(key), val);
+	if (!ucv_key_failed(vm, key))
+		rv = ucv_object_add(obj, s ? s : ucv_string_get(key), val);
+
 	free(s);
 
 	if (!rv)
@@ -4075,9 +4094,11 @@ static bool
 ucv_object_del_key(uc_vm_t *vm, uc_value_t *obj, uc_value_t *key)
 {
 	char *s = ucv_key_to_string(vm, key);
-	bool rv;
+	bool rv = false;
 
-	rv = ucv_object_delete(obj, s ? s : ucv_string_get(key));
+	if (!ucv_key_failed(vm, key))
+		rv = ucv_object_delete(obj, s ? s : ucv_string_get(key));
+
 	free(s);
 
 	return rv;
@@ -4115,6 +4136,9 @@ ucv_key_get(uc_vm_t *vm, uc_value_t *scope, uc_value_t *key)
 		return NULL;
 
 	val = ucv_key_get_raw(vm, scope, key, &found);
+
+	if (ucv_key_failed(vm, key))
+		return NULL;
 
 	if (found)
 		return ucv_key_resolve_upval(vm, val);
@@ -4198,6 +4222,9 @@ ucv_key_set(uc_vm_t *vm, uc_value_t *scope, uc_value_t *key, uc_value_t *val)
 		return NULL;
 	}
 
+	if (ucv_key_failed(vm, key))
+		return NULL;
+
 	/* meta may already be set from the strict array check above */
 	if (vm != NULL) {
 		if (meta == NULL)
@@ -4269,6 +4296,9 @@ ucv_key_delete(uc_vm_t *vm, uc_value_t *scope, uc_value_t *key)
 
 		break;
 	}
+
+	if (ucv_key_failed(vm, key))
+		return false;
 
 	if (vm != NULL && !refused) {
 		meta = ucv_metamethod_lookup(scope, "__delete__");
