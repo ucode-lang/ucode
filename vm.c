@@ -2715,7 +2715,7 @@ uc_vm_insn_mobj(uc_vm_t *vm, uc_vm_insn_t insn)
 	case UC_OBJECT:
 		; /* a label can only be part of a statement and a declaration is not a statement */
 		ucv_object_foreach(src, k, v)
-			ucv_object_add(dst, k, ucv_get(v));
+			ucv_object_add(dst, k, ucv_key_resolve_upval(vm, v));
 
 		ucv_put(src);
 		break;

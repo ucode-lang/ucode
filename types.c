@@ -3923,7 +3923,7 @@ ucv_key_get_raw(uc_vm_t *vm, uc_value_t *scope, uc_value_t *key, bool *found)
 }
 
 /* Resolve an upvalue reference (if any) to its current value. */
-static uc_value_t *
+uc_value_t *
 ucv_key_resolve_upval(uc_vm_t *vm, uc_value_t *v)
 {
 	uc_upvalref_t *ref;

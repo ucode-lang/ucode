@@ -1,0 +1,37 @@
+The entries of a module namespace are references to the exported variables.
+values() and an object spread copy the values of the variables, not the
+references: a comparison with a copied value works, and a later change of
+the variable does not change the copy.
+
+-- Testcase --
+import * as mod from "./files/counter.uc";
+
+let list = values(mod);
+let copy = { ...mod };
+
+print(index(list, 5), " ", 5 in list, " ", rindex(list, "a"), "\n");
+print(length(uniq([ 5, "a", list[0], list[1] ])), "\n");
+print(index(values(copy), 5), "\n");
+
+mod.step();
+
+print(mod.counter, " ", list[0], " ", copy.counter, "\n");
+-- End --
+
+-- File counter.uc --
+export let counter = 5;
+export let label = "a";
+
+export function step() { counter++; };
+-- End --
+
+-- Args --
+-R
+-- End --
+
+-- Expect stdout --
+0 true 1
+2
+0
+6 5 5
+-- End --

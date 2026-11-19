@@ -172,6 +172,7 @@ __hidden void uc_thread_context_free(void);
 /* Internal value entry points */
 
 __hidden bool ucv_compare(int, uc_value_t *, uc_value_t *, int *);
+__hidden uc_value_t *ucv_key_resolve_upval(uc_vm_t *, uc_value_t *);
 
 __hidden uc_value_t *ucv_closure_new(uc_vm_t *, uc_function_t *, bool);
 

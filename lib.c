@@ -2410,7 +2410,7 @@ uc_values(uc_vm_t *vm, size_t nargs)
 
 	ucv_object_foreach(obj, key, val) {
 		(void)key;
-		ucv_array_push(arr, ucv_get(val));
+		ucv_array_push(arr, ucv_key_resolve_upval(vm, val));
 	}
 
 	return arr;
