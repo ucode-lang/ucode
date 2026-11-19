@@ -1,0 +1,83 @@
+A function that converts several arguments to text stops at the argument
+whose tostring method called exit(): print() and warn() write the arguments
+before it, and printf() writes nothing.
+
+-- Testcase --
+{%
+	let o = proto({}, { tostring: function() { exit(18); } });
+
+	try {
+		print("a\n", o, "b\n");
+	}
+	catch (e) {
+		print("caught\n");
+	}
+
+	print("not reached\n");
+%}
+-- End --
+
+-- Expect stdout --
+a
+-- End --
+
+-- Expect exitcode --
+18
+-- End --
+
+-- Testcase --
+{%
+	let o = proto({}, { tostring: function() { exit(19); } });
+
+	warn("a\n", o, "b\n");
+%}
+-- End --
+
+-- Expect stderr --
+a
+-- End --
+
+-- Expect exitcode --
+19
+-- End --
+
+-- Testcase --
+{%
+	let o = proto({}, { tostring: function() { exit(20); } });
+
+	printf("%s%s%s\n", "a", o, "b");
+%}
+-- End --
+
+-- Expect stdout --
+-- End --
+
+-- Expect exitcode --
+20
+-- End --
+
+
+The same applies to an exception of the tostring method.
+
+-- Testcase --
+{%
+	let o = proto({}, { tostring: function() { die("failed"); } });
+
+	for (let fn in [
+		() => print("a", o, "b\n"),
+		() => printf("%s%s%s\n", "a", o, "b")
+	]) {
+		try {
+			fn();
+		}
+		catch (e) {
+			print("caught ", e.message, "\n");
+		}
+	}
+%}
+-- End --
+
+-- Expect stdout --
+acaught failed
+caught failed
+-- End --

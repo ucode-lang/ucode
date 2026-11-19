@@ -1,0 +1,41 @@
+A template expression writes nothing if the conversion of its value raised
+an exception.
+
+-- Testcase --
+{%
+	let failing = proto({}, { tostring: function() { die("failed"); } });
+	let list = [ failing ];
+-%}
+begin
+{% try { -%}
+{{ list }}
+{%- } catch (e) { print("caught ", e.message, "\n"); } -%}
+end
+-- End --
+
+-- Expect stdout --
+begin
+caught failed
+end
+-- End --
+
+
+The same applies to a conversion that called exit().
+
+-- Testcase --
+{%
+	let leaving = proto({}, { tostring: function() { exit(22); } });
+	let list = [ leaving ];
+-%}
+begin
+{{ list }}
+not reached
+-- End --
+
+-- Expect stdout --
+begin
+-- End --
+
+-- Expect exitcode --
+22
+-- End --

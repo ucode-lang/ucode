@@ -1,0 +1,78 @@
+writefile() and the write() method of a file handle and of a process handle
+write nothing if the conversion of the data raised an exception. writefile()
+leaves an existing file as it is.
+
+-- Testcase --
+{%
+	import * as fs from 'fs';
+
+	let failing = proto({}, { tostring: function() { die("failed"); } });
+	let path = TESTFILES_PATH + "/out";
+
+	try {
+		fs.writefile(path, [ failing ]);
+	}
+	catch (e) {
+		print("writefile: ", e.message, "\n");
+	}
+
+	printf("%J\n", fs.readfile(path));
+
+	let file = fs.open(path, "w");
+
+	try {
+		file.write([ failing ]);
+	}
+	catch (e) {
+		print("file: ", e.message, "\n");
+	}
+
+	file.close();
+	printf("%J\n", fs.readfile(path));
+
+	let proc = fs.popen("cat", "w");
+
+	try {
+		proc.write([ failing ]);
+	}
+	catch (e) {
+		print("process: ", e.message, "\n");
+	}
+
+	proc.close();
+%}
+-- End --
+
+-- File out --
+old content
+-- End --
+
+-- Expect stdout --
+writefile: failed
+"old content\n"
+file: failed
+""
+process: failed
+-- End --
+
+
+The same applies to a conversion that called exit().
+
+-- Testcase --
+{%
+	import * as fs from 'fs';
+
+	let leaving = proto({}, { tostring: function() { exit(23); } });
+	let proc = fs.popen("cat", "w");
+
+	proc.write([ leaving ]);
+	print("not reached\n");
+%}
+-- End --
+
+-- Expect stdout --
+-- End --
+
+-- Expect exitcode --
+23
+-- End --

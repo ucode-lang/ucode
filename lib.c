@@ -346,6 +346,12 @@ uc_print_common(uc_vm_t *vm, size_t nargs, FILE *fh)
 		}
 		else if (item != NULL) {
 			p = ucv_to_string(vm, item);
+
+			if (vm->exception.type != EXCEPTION_NONE) {
+				free(p);
+				break;
+			}
+
 			len = strlen(p);
 			reslen += fwrite(p, 1, len, fh);
 			free(p);
@@ -2920,11 +2926,12 @@ static uc_value_t *
 uc_printf(uc_vm_t *vm, size_t nargs)
 {
 	uc_stringbuf_t *buf = xprintbuf_new();
-	size_t len;
+	size_t len = 0;
 
 	uc_printf_common(vm, nargs, buf);
 
-	len = fwrite(buf->buf, 1, printbuf_length(buf), vm->output);
+	if (vm->exception.type == EXCEPTION_NONE)
+		len = fwrite(buf->buf, 1, printbuf_length(buf), vm->output);
 
 	printbuf_free(buf);
 

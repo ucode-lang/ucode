@@ -3214,7 +3214,10 @@ uc_vm_insn_print(uc_vm_t *vm, uc_vm_insn_t insn)
 	case UC_OBJECT:
 	case UC_ARRAY:
 		p = ucv_to_jsonstring(vm, v);
-		fwrite(p, 1, strlen(p), vm->output);
+
+		if (vm->exception.type == EXCEPTION_NONE)
+			fwrite(p, 1, strlen(p), vm->output);
+
 		free(p);
 		break;
 
@@ -3227,7 +3230,10 @@ uc_vm_insn_print(uc_vm_t *vm, uc_vm_insn_t insn)
 
 	default:
 		p = ucv_to_string(vm, v);
-		fwrite(p, 1, strlen(p), vm->output);
+
+		if (vm->exception.type == EXCEPTION_NONE)
+			fwrite(p, 1, strlen(p), vm->output);
+
 		free(p);
 	}
 

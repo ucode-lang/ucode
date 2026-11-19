@@ -311,6 +311,13 @@ uc_fs_write_common(uc_vm_t *vm, size_t nargs, FILE **fp)
 	}
 	else {
 		str = ucv_to_jsonstring(vm, data);
+
+		if (vm->exception.type != EXCEPTION_NONE) {
+			free(str);
+
+			return NULL;
+		}
+
 		len = str ? strlen(str) : 0;
 		wsize = fwrite(str, 1, len, *fp);
 		free(str);
@@ -3173,15 +3180,26 @@ uc_fs_writefile(uc_vm_t *vm, size_t nargs)
 		limit = ucv_int64_get(size);
 	}
 
-	fp = fopen(ucv_string_get(path), "w");
-
-	if (!fp)
-		err_return(errno);
-
 	if (data && ucv_type(data) != UC_STRING) {
 		buf = xprintbuf_new();
 		ucv_to_stringbuf_formatted(vm, buf, data, 0, '\0', 0);
 
+		if (vm->exception.type != EXCEPTION_NONE) {
+			printbuf_free(buf);
+
+			return NULL;
+		}
+	}
+
+	fp = fopen(ucv_string_get(path), "w");
+
+	if (!fp) {
+		err = errno;
+		printbuf_free(buf);
+		err_return(err);
+	}
+
+	if (buf) {
 		if (limit < 0 || limit > printbuf_length(buf))
 			limit = printbuf_length(buf);
 
