@@ -608,6 +608,33 @@ uc_fs_pfileno(uc_vm_t *vm, size_t nargs)
  * // Open a process with an argument array (no shell involved)
  * const process = popen(['ls', '-la', '/tmp'], 'r');
  */
+static void
+uc_fs_popen_args_free(char **argv)
+{
+	for (size_t i = 0; argv && argv[i]; i++)
+		free(argv[i]);
+
+	free(argv);
+}
+
+/* The parent converts the arguments: an exception of a conversion in the
+ * child does not reach the caller. */
+static char **
+uc_fs_popen_args(uc_vm_t *vm, uc_value_t *comm, size_t argc)
+{
+	char **argv = xcalloc(argc + 1, sizeof(char *));
+
+	for (size_t i = 0; i < argc && vm->exception.type == EXCEPTION_NONE; i++)
+		argv[i] = ucv_to_string(vm, ucv_array_get(comm, i));
+
+	if (vm->exception.type == EXCEPTION_NONE)
+		return argv;
+
+	uc_fs_popen_args_free(argv);
+
+	return NULL;
+}
+
 static uc_value_t *
 uc_fs_popen(uc_vm_t *vm, size_t nargs)
 {
@@ -615,6 +642,7 @@ uc_fs_popen(uc_vm_t *vm, size_t nargs)
 	uc_value_t *mode = uc_fn_arg(1);
 	const char *modestr;
 	int pfds[2], write_mode, err;
+	char **argv = NULL;
 	size_t argc = 0;
 	uc_proc_t *proc;
 	pid_t pid;
@@ -630,9 +658,14 @@ uc_fs_popen(uc_vm_t *vm, size_t nargs)
 		if (argc == 0)
 			err_return(EINVAL);
 
+		argv = uc_fs_popen_args(vm, comm, argc);
+
+		if (!argv)
+			return NULL;
+
 		/* Pre-fork validation of argv[0] to provide meaningful errno */
 		{
-			char *name = ucv_to_string(vm, ucv_array_get(comm, 0));
+			const char *name = argv[0];
 			char pathbuf[PATH_MAX];
 			struct stat st;
 
@@ -678,10 +711,10 @@ uc_fs_popen(uc_vm_t *vm, size_t nargs)
 				}
 			}
 
-			free(name);
-
-			if (err)
+			if (err) {
+				uc_fs_popen_args_free(argv);
 				err_return(err);
+			}
 		}
 		break;
 
@@ -692,8 +725,11 @@ uc_fs_popen(uc_vm_t *vm, size_t nargs)
 	modestr    = ucv_type(mode) == UC_STRING ? ucv_string_get(mode) : "r";
 	write_mode = (modestr[0] == 'w');
 
-	if (pipe2(pfds, O_CLOEXEC) == -1)
-		err_return(errno);
+	if (pipe2(pfds, O_CLOEXEC) == -1) {
+		err = errno;
+		uc_fs_popen_args_free(argv);
+		err_return(err);
+	}
 
 	pid = fork();
 
@@ -701,6 +737,7 @@ uc_fs_popen(uc_vm_t *vm, size_t nargs)
 		err = errno;
 		close(pfds[0]);
 		close(pfds[1]);
+		uc_fs_popen_args_free(argv);
 		err_return(err);
 	}
 
@@ -711,27 +748,15 @@ uc_fs_popen(uc_vm_t *vm, size_t nargs)
 		close(pfds[0]);
 		close(pfds[1]);
 
-		if (ucv_type(comm) == UC_ARRAY) {
-			char **argv = calloc(argc + 1, sizeof(char *));
-
-			if (argv) {
-				size_t n = 0;
-
-				for (size_t i = 0; i < argc; i++) {
-					argv[i] = ucv_to_string(vm, ucv_array_get(comm, i));
-					n += !!argv[i];
-				}
-
-				if (n > 0 && n == argc)
-					execvp(argv[0], argv);
-			}
-		} else {
+		if (argv)
+			execvp(argv[0], argv);
+		else
 			execl("/bin/sh", "sh", "-c", ucv_string_get(comm), NULL);
-		}
 
 		_exit(127);
 	}
 
+	uc_fs_popen_args_free(argv);
 	close(write_mode ? pfds[0] : pfds[1]);
 
 	fp = fdopen(write_mode ? pfds[1] : pfds[0], write_mode ? "w" : "r");

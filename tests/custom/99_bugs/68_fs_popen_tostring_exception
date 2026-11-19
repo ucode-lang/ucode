@@ -1,0 +1,82 @@
+popen() with an argument array runs no command if the conversion of an
+argument raised an exception. The exception reaches the caller.
+
+-- Testcase --
+{%
+	import * as fs from 'fs';
+
+	let failing = proto({}, { tostring: function() { die("failed"); } });
+
+	try {
+		let proc = fs.popen([ "echo", "command ran", failing ], "r");
+
+		print(proc.read("all"));
+		proc.close();
+	}
+	catch (e) {
+		print("caught ", e.message, "\n");
+	}
+%}
+-- End --
+
+-- Expect stdout --
+caught failed
+-- End --
+
+
+The same applies to a conversion that called exit().
+
+-- Testcase --
+{%
+	import * as fs from 'fs';
+
+	let leaving = proto({}, { tostring: function() { exit(24); } });
+	let proc = fs.popen([ "echo", "command ran", leaving ], "r");
+
+	print(proc.read("all"));
+	proc.close();
+%}
+-- End --
+
+-- Expect stdout --
+-- End --
+
+-- Expect exitcode --
+24
+-- End --
+
+
+Each argument is converted one time, in the calling process. The tostring
+method writes to a file, so that a conversion in the child shows as well.
+
+-- Testcase --
+{%
+	import * as fs from 'fs';
+
+	let path = TESTFILES_PATH + "/conversions";
+	let name = proto({}, {
+		tostring: function() {
+			let log = fs.open(path, "a");
+
+			log.write("converted\n");
+			log.close();
+
+			return "echo";
+		}
+	});
+
+	let proc = fs.popen([ name, "command ran" ], "r");
+
+	print(proc.read("all"));
+	proc.close();
+	print(fs.readfile(path));
+%}
+-- End --
+
+-- File conversions --
+-- End --
+
+-- Expect stdout --
+command ran
+converted
+-- End --
