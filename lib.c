@@ -3851,6 +3851,13 @@ uc_json_from_object(uc_vm_t *vm, uc_value_t *obj, json_object **jso)
 			buf = xprintbuf_new();
 			ucv_to_stringbuf_formatted(vm, buf, rbuf, 0, '\0', 0);
 
+			/* the next call of read() drops a pending exception */
+			if (vm->exception.type != EXCEPTION_NONE) {
+				printbuf_free(buf);
+
+				goto fail;
+			}
+
 			*jso = json_tokener_parse_ex(tok, buf->buf, printbuf_length(buf));
 
 			trail = (json_tokener_get_error(tok) == json_tokener_success &&
