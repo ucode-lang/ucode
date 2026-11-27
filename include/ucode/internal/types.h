@@ -157,6 +157,9 @@ typedef struct {
 	/* VM owning installed signal handlers */
 	uc_vm_t *signal_handler_vm;
 
+	/* Other threads send signals on to this thread */
+	bool signal_owner;
+
 	/* Reference counter of this thread context for deallocation purposes */
 	size_t refcount;
 
@@ -165,6 +168,8 @@ typedef struct {
 } uc_thread_context_t;
 
 __hidden uc_thread_context_t *uc_thread_context_get(void);
+
+__hidden uc_thread_context_t *uc_thread_context_peek(void);
 
 __hidden void uc_thread_context_free(void);
 
