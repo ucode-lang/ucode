@@ -1386,8 +1386,8 @@ clib_wrap_new(uc_vm_t *vm, CTypeID cid, void *fp)
  * 1. **Bare symbol name**: Look up by symbol name directly. Returns a cdata
  *    pointer for functions/variables, or a number for constants.
  *
- * 2. **Full declaration**: Provide a complete declaration string. The symbol
- *    name is extracted and used for lookup.
+ * 2. **Full function declaration**: Provide a complete declaration string.
+ *    The symbol name is extracted and used for lookup.
  *
  * @function module:ffi.CLib#dlsym
  *
@@ -1409,9 +1409,9 @@ clib_wrap_new(uc_vm_t *vm, CTypeID cid, void *fp)
  * print(env.get(0), "\n");
  *
  * @example
- * // Pattern 2: Full declaration
+ * // Pattern 2: Full function declaration
  * let getenv = ffi.C.dlsym('char *getenv(char *)');
- * print(ffi.string(getenv.deref('char *')));
+ * print(ffi.string(ffi.C.wrap(getenv)('PATH')));
  *
  * @example
  * // Access constant value (returns number)
@@ -1435,7 +1435,7 @@ uc_clib_dlsym(uc_vm_t *vm, size_t nargs)
 				.srcname = s,
 				.p = s,
 				.uv_param = NULL,
-				.mode = CPARSE_MODE_ABSTRACT | CPARSE_MODE_NOIMPLICIT
+				.mode = CPARSE_MODE_ABSTRACT | CPARSE_MODE_DIRECT | CPARSE_MODE_NOIMPLICIT
 			};
 
 			if (!uc_cparse(&cp)) {
