@@ -1,0 +1,32 @@
+The `dlsym()` method accepts a full C function declaration in place of a bare
+symbol name. The result has the declared function type, so `wrap()` can call
+it. A declaration without a name still raises an exception.
+
+-- Testcase --
+{%
+import * as ffi from 'ffi';
+
+let abs_sym = ffi.C.dlsym('int abs(int)');
+print("abs: ", ffi.C.wrap(abs_sym)(-7), "\n");
+
+let getenv = ffi.C.dlsym('char *getenv(char *)');
+print("getenv: ", ffi.string(ffi.C.wrap(getenv)('FFI_DLSYM_DECL')), "\n");
+
+try {
+	ffi.C.dlsym('int (*)(int)');
+}
+catch (e) {
+	print("unnamed: ", e.message, "\n");
+}
+%}
+-- End --
+
+-- Vars --
+FFI_DLSYM_DECL=declared
+-- End --
+
+-- Expect stdout --
+abs: 7
+getenv: declared
+unnamed: declaration does not define a named symbol
+-- End --
