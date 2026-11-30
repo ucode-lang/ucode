@@ -20,6 +20,8 @@
 #include <limits.h>
 #include <fcntl.h>
 #include <unistd.h>
+#include <pthread.h>
+#include <sched.h>
 
 #include "ucode/internal/vm.h" /* ISA: I_*, uc_vm_insn_t, __insns */
 #include "ucode/internal/program.h"
@@ -167,14 +169,39 @@ uc_vm_alloc_global_scope(uc_vm_t *vm)
 static void
 uc_vm_output_exception(uc_vm_t *vm, uc_exception_t *ex);
 
+/* sigaction() is process-wide, so the kernel can run the handler on a thread
+ * without a VM, for example a thread that a C library started. Such a thread
+ * sends the signal on to the thread of the first VM that set up signal
+ * handlers in the process, and that thread raises it in its VM. */
+enum {
+	SIGNAL_OWNER_NONE,
+	SIGNAL_OWNER_BUSY,
+	SIGNAL_OWNER_SET,
+};
+
+static int signal_owner_state;
+static pthread_t signal_owner_thread;
+static int signal_forwards;
+
 static void
 uc_vm_signal_handler(int sig)
 {
-	uc_vm_t *vm = uc_thread_context_get()->signal_handler_vm;
+	uc_thread_context_t *tctx = uc_thread_context_peek();
+	int saved_errno = errno;
 
-	assert(vm);
+	if (tctx && tctx->signal_handler_vm) {
+		uc_vm_signal_raise(tctx->signal_handler_vm, sig);
+	}
+	else {
+		__atomic_add_fetch(&signal_forwards, 1, __ATOMIC_SEQ_CST);
 
-	uc_vm_signal_raise(vm, sig);
+		if (__atomic_load_n(&signal_owner_state, __ATOMIC_SEQ_CST) == SIGNAL_OWNER_SET)
+			pthread_kill(signal_owner_thread, sig);
+
+		__atomic_sub_fetch(&signal_forwards, 1, __ATOMIC_SEQ_CST);
+	}
+
+	errno = saved_errno;
 }
 
 /* Actually wire up the self-pipe/handler array/sigaction template needed
@@ -185,6 +212,7 @@ void
 uc_vm_signal_handlers_ensure(uc_vm_t *vm)
 {
 	uc_thread_context_t *tctx = uc_thread_context_get();
+	int none = SIGNAL_OWNER_NONE;
 
 	if (tctx->signal_handler_vm)
 		return;
@@ -199,6 +227,16 @@ uc_vm_signal_handlers_ensure(uc_vm_t *vm)
 	sigemptyset(&vm->signal.sa.sa_mask);
 
 	tctx->signal_handler_vm = vm;
+
+	/* The BUSY state keeps a handler from reading the thread before it is
+	 * written, also when two threads set up their VMs at the same time. */
+	if (__atomic_compare_exchange_n(&signal_owner_state, &none,
+	                                SIGNAL_OWNER_BUSY, false,
+	                                __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST)) {
+		signal_owner_thread = pthread_self();
+		tctx->signal_owner = true;
+		__atomic_store_n(&signal_owner_state, SIGNAL_OWNER_SET, __ATOMIC_SEQ_CST);
+	}
 }
 
 static void
@@ -224,6 +262,18 @@ uc_vm_signal_handlers_reset(uc_vm_t *vm)
 
 	if (vm != tctx->signal_handler_vm)
 		return;
+
+	/* After the state change no handler starts to send to this thread.
+	 * Wait for those that read the old state before the handlers go, so
+	 * that their signals still find the handler, and so that no
+	 * pthread_kill() gets this thread after uc_vm_free() returned. */
+	if (tctx->signal_owner) {
+		tctx->signal_owner = false;
+		__atomic_store_n(&signal_owner_state, SIGNAL_OWNER_NONE, __ATOMIC_SEQ_CST);
+
+		while (__atomic_load_n(&signal_forwards, __ATOMIC_SEQ_CST))
+			sched_yield();
+	}
 
 	sa.sa_handler = SIG_DFL;
 	sigemptyset(&sa.sa_mask);

@@ -4424,6 +4424,14 @@ uc_thread_context_get(void)
 	return tls_ctx;
 }
 
+/* Unlike uc_thread_context_get(), this does not call calloc(), so a signal
+ * handler can call it. */
+uc_thread_context_t *
+uc_thread_context_peek(void)
+{
+	return tls_ctx;
+}
+
 void
 uc_thread_context_free(void)
 {
