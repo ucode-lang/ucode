@@ -5,6 +5,10 @@ and time dictionary, suitable for `timelocal()` and `timegm()`.
 Fields not covered by the format default to 1900-01-01 00:00:00, `isdst`
 defaults to `-1` and `wday` and `yday` are computed from the parsed date.
 
+If the format contains a `%z` conversion, the parsed UTC offset is stored
+in seconds east of UTC in the additional `offset` field, otherwise that
+field is absent.
+
 Returns `null` if an argument is not a string or if the input does not
 entirely match the format.
 
@@ -22,6 +26,13 @@ entirely match the format.
 		timelocal(strptime("2022-03-22 13:51:42", "%F %T")),
 		timelocal(strptime("2022-07-10 13:45:02", "%F %T")),
 		strftime("%F %T", strptime("2022-03-22T13:51:42", "%Y-%m-%dT%H:%M:%S")),
+
+		// parsed UTC offset, absent without %z
+		strptime("2022-03-22 13:51:42 +0100", "%F %T %z").offset,
+		strptime("2022-03-22 13:51:42 -0530", "%F %T %z").offset,
+		strptime("2022-03-22 13:51:42 +0000", "%F %T %z").offset,
+		exists(strptime("2022-03-22 13:51:42", "%F %T"), "offset"),
+		(ts => timegm(ts) - ts.offset)(strptime("2022-03-22 13:51:42 +0100", "%F %T %z")),
 
 		// leading and trailing whitespace is accepted
 		strptime("  2022-03-22  ", " %Y-%m-%d").yday,
@@ -71,6 +82,11 @@ TZ=CET-1CEST,M3.5.0/2,M10.5.0/3
 	1647953502,
 	1657453502,
 	"2022-03-22 13:51:42",
+	3600,
+	-19800,
+	0,
+	false,
+	1647953502,
 	81,
 	null,
 	null,

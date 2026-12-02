@@ -32,6 +32,7 @@
 #include <errno.h>
 #include <math.h>
 #include <time.h>
+#include <limits.h>
 #include <dlfcn.h>
 #include <libgen.h>
 #include <unistd.h>
@@ -5390,6 +5391,9 @@ uc_uniq(uc_vm_t *vm, size_t nargs)
  * @property {number} wday - Day of week (1..7, Sunday = 7)
  * @property {number} yday - Day of year (1-366, Jan 1st = 1)
  * @property {number} isdst - Daylight saving time in effect (yes = 1)
+ * @property {?number} [offset] - UTC offset in seconds east of UTC, only
+ * present when parsed from a `%z` conversion by
+ * {@link module:core#strptime|strptime()}
  */
 static uc_value_t *
 uc_tm_to_timespec(uc_vm_t *vm, const struct tm *tm)
@@ -5753,6 +5757,12 @@ uc_strftime(uc_vm_t *vm, size_t nargs)
  * time is in effect. The `wday` and `yday` fields are always computed from the
  * resulting date.
  *
+ * If the format contains a `%z` conversion, the parsed UTC offset is stored
+ * in the additional `offset` field, in seconds east of UTC. The other fields
+ * are not adjusted by it, so `timegm(ts) - ts.offset` yields the epoch value
+ * of the parsed point in time. Without a `%z` conversion, the `offset` field
+ * is absent.
+ *
  * The entire input string must be matched by the format, only trailing
  * whitespace is permitted after the last conversion.
  *
@@ -5795,14 +5805,25 @@ uc_strftime(uc_vm_t *vm, size_t nargs)
  *
  * strptime("2022-03-22", "%Y-%m-%d %H:%M");
  * // Returns null
+ *
+ * let ts = strptime("2022-03-22 13:51:42 +0100", "%Y-%m-%d %H:%M:%S %z");
+ * // ts.offset is 3600
+ *
+ * timegm(ts) - ts.offset;
+ * // Returns 1647953502
  */
 static uc_value_t *
 uc_strptime(uc_vm_t *vm, size_t nargs)
 {
 	uc_value_t *input = uc_fn_arg(0);
 	uc_value_t *fmt = uc_fn_arg(1);
-	struct tm tm = { .tm_mday = 1, .tm_isdst = -1 }, norm;
+	/*
+	 * Preset tm_gmtoff to a sentinel to be able to tell whether a %z
+	 * conversion was parsed, since a parsed "+0000" yields 0 as well.
+	 */
+	struct tm tm = { .tm_mday = 1, .tm_isdst = -1, .tm_gmtoff = LONG_MIN }, norm;
 	const char *end;
+	uc_value_t *res;
 
 	if (ucv_type(input) != UC_STRING || ucv_type(fmt) != UC_STRING)
 		return NULL;
@@ -5831,7 +5852,12 @@ uc_strptime(uc_vm_t *vm, size_t nargs)
 		tm.tm_yday = norm.tm_yday;
 	}
 
-	return uc_tm_to_timespec(vm, &tm);
+	res = uc_tm_to_timespec(vm, &tm);
+
+	if (tm.tm_gmtoff != LONG_MIN)
+		ucv_object_add(res, "offset", ucv_int64_new(tm.tm_gmtoff));
+
+	return res;
 }
 
 /**
