@@ -169,12 +169,14 @@ typedef struct {
 		COMMENT = '#'
 	} block;
 	struct {
-		size_t count;
 		size_t *entries;
+		uint32_t count;
+		uint32_t capacity;
 	} templates;
 	struct {
-		size_t count;
 		char *entries;
+		uint32_t count;
+		uint32_t capacity;
 	} buffer;
 	const uint8_t *rbuf;
 	size_t rlen, rpos, off;

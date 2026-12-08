@@ -184,15 +184,17 @@ typedef struct CType {
 /* C callback state - only vcbid is used for ffi.import() tracking */
 typedef struct {
   CTypeID1 *entries;
-  size_t count;
+  uint32_t count;
+  uint32_t capacity;
 } vcbid_t;
 
 /* C type state. */
 typedef struct CTState {
 	CTypeID1 hash[CTHASH_SIZE];  /* Hash anchors for C type table. */
 	struct {
-	  size_t count;
 	  CType *entries;
+	  uint32_t count;
+	  uint32_t capacity;
 	} vtab;
 	vcbid_t vcbid;		/* Callback type table (used by ffi.import) */
 	uc_vm_t *vm;

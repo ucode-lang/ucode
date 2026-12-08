@@ -6178,8 +6178,7 @@ uc_compile_parse_config(uc_parse_config_t *config, uc_value_t *spec)
 			*fields[i].flag = ucv_is_truish(v);
 		}
 		else if (fields[i].path) {
-			fields[i].path->count = 0;
-			fields[i].path->entries = NULL;
+			uc_vector_init(fields[i].path);
 
 			for (j = 0; j < ucv_array_length(v); j++) {
 				p = ucv_array_get(v, j);

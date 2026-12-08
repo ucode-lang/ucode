@@ -69,7 +69,8 @@ typedef enum {
 
 typedef struct uc_patchlist {
 	struct uc_patchlist *parent;
-	size_t depth, count, *entries;
+	size_t depth, *entries;
+	uint32_t count, capacity;
 	uc_tokentype_t token;
 } uc_patchlist_t;
 
@@ -106,8 +107,9 @@ typedef struct {
 	uc_stringbuf_t *error;
 	bool synchronizing;
 	struct {
-		size_t from, to, count;
+		size_t from, to;
 		uc_bracket_t *entries;
+		uint32_t count, capacity;
 	} scanned;
 } uc_parser_t;
 

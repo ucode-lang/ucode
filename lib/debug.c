@@ -2700,7 +2700,7 @@ lookup_stmt_boundary(uc_vm_t *vm, location_t *loc, insn_span_t *sp)
 	if (!lookup_function(vm, loc))
 		return false;
 
-	struct { insn_span_t *entries; size_t count; } sp_stack = { 0 };
+	struct { insn_span_t *entries; uint32_t count, capacity; } sp_stack = { 0 };
 	uc_chunk_t *chunk = &loc->function->chunk;
 	uc_offsetinfo_t *offsets = &chunk->debuginfo.offsets;
 	size_t bytes = loc->function->srcpos;
@@ -2792,7 +2792,7 @@ next_parent(uc_vm_t *vm, uc_function_t **fnp)
 static bool
 find_statement_boundaries(uc_function_t *fn, uint8_t *ip, size_t depth, insn_span_t *sp)
 {
-	struct { insn_span_t *entries; size_t count; } sp_stack = { 0 };
+	struct { insn_span_t *entries; uint32_t count, capacity; } sp_stack = { 0 };
 	uc_offsetinfo_t *offsets = &fn->chunk.debuginfo.offsets;
 	size_t off = ip - fn->chunk.entries;
 	size_t i = 0, bytes = 0, insns = 0;
@@ -3647,11 +3647,9 @@ eval_expr(uc_vm_t *vm, uc_callframe_t *frame, char *expr, uc_value_t **res,
 
 	vm->open_upvals = NULL;
 
-	vm->callframes.count = 0;
-	vm->callframes.entries = NULL;
+	uc_vector_init(&vm->callframes);
 
-	vm->stack.count = 0;
-	vm->stack.entries = NULL;
+	uc_vector_init(&vm->stack);
 
 	uc_vm_stack_push(vm, ucv_get(frame->ctx));
 	uc_vm_stack_push(vm, ucv_get(exprfn));

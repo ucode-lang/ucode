@@ -1111,7 +1111,8 @@ typedef struct {
 
 typedef struct {
 	path_token *entries;
-	size_t count;
+	uint32_t count;
+	uint32_t capacity;
 } path_tokens;
 
 /* Free path tokens */
@@ -2325,18 +2326,21 @@ uc_ctype_call(uc_vm_t *vm, size_t nargs)
 	}
 
 	struct {
-		size_t count;
 		ffi_type **entries;
+		uint32_t count;
+		uint32_t capacity;
 	} argtypes = { 0 };
 
 	struct {
-		size_t count;
 		void **entries;
+		uint32_t count;
+		uint32_t capacity;
 	} argvalues = { 0 };
 
 	struct {
-		size_t count;
 		void **entries;
+		uint32_t count;
+		uint32_t capacity;
 	} argmem = { 0 };
 
 	uc_value_t *rv = NULL;

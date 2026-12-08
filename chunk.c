@@ -28,17 +28,10 @@
 void
 uc_chunk_init(uc_chunk_t *chunk)
 {
-	chunk->count = 0;
-	chunk->entries = NULL;
-
-	chunk->ehranges.count = 0;
-	chunk->ehranges.entries = NULL;
-
-	chunk->debuginfo.offsets.count = 0;
-	chunk->debuginfo.offsets.entries = NULL;
-
-	chunk->debuginfo.variables.count = 0;
-	chunk->debuginfo.variables.entries = NULL;
+	uc_vector_init(chunk);
+	uc_vector_init(&chunk->ehranges);
+	uc_vector_init(&chunk->debuginfo.offsets);
+	uc_vector_init(&chunk->debuginfo.variables);
 
 	uc_vallist_init(&chunk->debuginfo.varnames);
 }
