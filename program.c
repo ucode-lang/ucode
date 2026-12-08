@@ -590,7 +590,7 @@ read_size_t(uc_source_t *in, size_t *n, size_t size, const char *subj, char **er
 static bool
 _read_vector(uc_source_t *in, void *ptr, size_t itemsize, const char *subj, char **errp)
 {
-	struct { void *data; uint32_t count; } *vec = ptr;
+	uc_vector(void) *vec = ptr;
 	size_t rlen, len;
 	char subjbuf[64];
 
@@ -600,15 +600,15 @@ _read_vector(uc_source_t *in, void *ptr, size_t itemsize, const char *subj, char
 		return false;
 
 	vec->count = len;
-	vec->data = xcalloc(vec->count, itemsize);
+	vec->entries = xcalloc(vec->count, itemsize);
 
-	rlen = uc_source_read(in, vec->data, len * itemsize);
+	rlen = uc_source_read(in, vec->entries, len * itemsize);
 
 	if (rlen != len * itemsize) {
-		free(vec->data);
+		free(vec->entries);
 
 		vec->count = 0;
-		vec->data = NULL;
+		vec->entries = NULL;
 
 		snprintf(subjbuf, sizeof(subjbuf), "%s vector data", subj);
 

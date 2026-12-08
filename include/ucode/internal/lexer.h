@@ -168,16 +168,8 @@ typedef struct {
 		STATEMENTS = '%',
 		COMMENT = '#'
 	} block;
-	struct {
-		size_t *entries;
-		uint32_t count;
-		uint32_t capacity;
-	} templates;
-	struct {
-		char *entries;
-		uint32_t count;
-		uint32_t capacity;
-	} buffer;
+	uc_vector(size_t) templates;
+	uc_vector(char) buffer;
 	const uint8_t *rbuf;
 	size_t rlen, rpos, off;
 } uc_lexer_t;

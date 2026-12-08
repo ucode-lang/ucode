@@ -169,12 +169,15 @@ static inline void uc_list_remove(uc_list_t *item)
 
 #define UC_VECTOR_INIT_SIZE 8
 
-#define uc_declare_vector(name, type) \
-	typedef struct { \
+#define uc_vector(type) \
+	struct { \
 		type *entries; \
 		uint32_t count; \
 		uint32_t capacity; \
-	} name
+	}
+
+#define uc_declare_vector(name, type) \
+	typedef uc_vector(type) name
 
 static inline uint32_t
 uc_vector_capacity(uint32_t init, uint32_t count)

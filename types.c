@@ -1566,10 +1566,7 @@ static void
 ucv_object_sort_common(uc_value_t *uv, object_sort_ctx_t *ctx)
 {
 	uc_object_t *object = ucv_as_object(uv);
-	struct {
-		size_t count;
-		uc_object_entry_t *entries;
-	} entries;
+	uc_vector(uc_object_entry_t) entries;
 	size_t size;
 
 	if (ucv_type(uv) != UC_OBJECT || ucv_is_constant(uv) || object->count <= 1)

@@ -53,8 +53,7 @@ struct uc_source {
 	uc_lineinfo_t lineinfo;
 	struct {
 		size_t offset;
-		uc_value_t **entries;
-		uint32_t count, capacity;
+		uc_vector(uc_value_t *);
 	} exports;
 };
 
@@ -79,9 +78,7 @@ uc_declare_vector(uc_variables_t, uc_varrange_t);
 uc_declare_vector(uc_offsetinfo_t, uc_offset_t);
 
 typedef struct {
-	uint8_t *entries;
-	uint32_t count;
-	uint32_t capacity;
+	uc_vector(uint8_t);
 	uc_ehranges_t ehranges;
 	struct {
 		uc_variables_t variables;
