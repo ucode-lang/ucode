@@ -1,6 +1,6 @@
 <!DOCTYPE html><html lang="en" style="font-size:16px"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><link type="text/css" rel="stylesheet" href="ucode.css"><title>Source: lib/digest.c</title><!--[if lt IE 9]>
       <script src="//html5shiv.googlecode.com/svn/trunk/html5.js"></script>
-    <![endif]--><script src="scripts/third-party/hljs.js" defer="defer"></script><script src="scripts/third-party/hljs-line-num.js" defer="defer"></script><script src="scripts/third-party/popper.js" defer="defer"></script><script src="scripts/third-party/tippy.js" defer="defer"></script><script src="scripts/third-party/tocbot.min.js"></script><script>var baseURL="/",locationPathname="";baseURL=(locationPathname=document.location.pathname).substr(0,locationPathname.lastIndexOf("/")+1)</script><link rel="stylesheet" href="styles/clean-jsdoc-theme.min.css"><svg aria-hidden="true" version="1.1" xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" style="display:none"><defs><symbol id="copy-icon" viewbox="0 0 488.3 488.3"><g><path d="M314.25,85.4h-227c-21.3,0-38.6,17.3-38.6,38.6v325.7c0,21.3,17.3,38.6,38.6,38.6h227c21.3,0,38.6-17.3,38.6-38.6V124    C352.75,102.7,335.45,85.4,314.25,85.4z M325.75,449.6c0,6.4-5.2,11.6-11.6,11.6h-227c-6.4,0-11.6-5.2-11.6-11.6V124    c0-6.4,5.2-11.6,11.6-11.6h227c6.4,0,11.6,5.2,11.6,11.6V449.6z"/><path d="M401.05,0h-227c-21.3,0-38.6,17.3-38.6,38.6c0,7.5,6,13.5,13.5,13.5s13.5-6,13.5-13.5c0-6.4,5.2-11.6,11.6-11.6h227    c6.4,0,11.6,5.2,11.6,11.6v325.7c0,6.4-5.2,11.6-11.6,11.6c-7.5,0-13.5,6-13.5,13.5s6,13.5,13.5,13.5c21.3,0,38.6-17.3,38.6-38.6    V38.6C439.65,17.3,422.35,0,401.05,0z"/></g></symbol><symbol id="search-icon" viewBox="0 0 512 512"><g><g><path d="M225.474,0C101.151,0,0,101.151,0,225.474c0,124.33,101.151,225.474,225.474,225.474    c124.33,0,225.474-101.144,225.474-225.474C450.948,101.151,349.804,0,225.474,0z M225.474,409.323    c-101.373,0-183.848-82.475-183.848-183.848S124.101,41.626,225.474,41.626s183.848,82.475,183.848,183.848    S326.847,409.323,225.474,409.323z"/></g></g><g><g><path d="M505.902,476.472L386.574,357.144c-8.131-8.131-21.299-8.131-29.43,0c-8.131,8.124-8.131,21.306,0,29.43l119.328,119.328    c4.065,4.065,9.387,6.098,14.715,6.098c5.321,0,10.649-2.033,14.715-6.098C514.033,497.778,514.033,484.596,505.902,476.472z"/></g></g></symbol><symbol id="font-size-icon" viewBox="0 0 24 24"><path fill="none" d="M0 0h24v24H0z"/><path d="M11.246 15H4.754l-2 5H.6L7 4h2l6.4 16h-2.154l-2-5zm-.8-2L8 6.885 5.554 13h4.892zM21 12.535V12h2v8h-2v-.535a4 4 0 1 1 0-6.93zM19 18a2 2 0 1 0 0-4 2 2 0 0 0 0 4z"/></symbol><symbol id="add-icon" viewBox="0 0 24 24"><path fill="none" d="M0 0h24v24H0z"/><path d="M11 11V5h2v6h6v2h-6v6h-2v-6H5v-2z"/></symbol><symbol id="minus-icon" viewBox="0 0 24 24"><path fill="none" d="M0 0h24v24H0z"/><path d="M5 11h14v2H5z"/></symbol><symbol id="dark-theme-icon" viewBox="0 0 24 24"><path fill="none" d="M0 0h24v24H0z"/><path d="M10 7a7 7 0 0 0 12 4.9v.1c0 5.523-4.477 10-10 10S2 17.523 2 12 6.477 2 12 2h.1A6.979 6.979 0 0 0 10 7zm-6 5a8 8 0 0 0 15.062 3.762A9 9 0 0 1 8.238 4.938 7.999 7.999 0 0 0 4 12z"/></symbol><symbol id="light-theme-icon" viewBox="0 0 24 24"><path fill="none" d="M0 0h24v24H0z"/><path d="M12 18a6 6 0 1 1 0-12 6 6 0 0 1 0 12zm0-2a4 4 0 1 0 0-8 4 4 0 0 0 0 8zM11 1h2v3h-2V1zm0 19h2v3h-2v-3zM3.515 4.929l1.414-1.414L7.05 5.636 5.636 7.05 3.515 4.93zM16.95 18.364l1.414-1.414 2.121 2.121-1.414 1.414-2.121-2.121zm2.121-14.85l1.414 1.415-2.121 2.121-1.414-1.414 2.121-2.121zM5.636 16.95l1.414 1.414-2.121 2.121-1.414-1.414 2.121-2.121zM23 11v2h-3v-2h3zM4 11v2H1v-2h3z"/></symbol><symbol id="reset-icon" viewBox="0 0 24 24"><path fill="none" d="M0 0h24v24H0z"/><path d="M18.537 19.567A9.961 9.961 0 0 1 12 22C6.477 22 2 17.523 2 12S6.477 2 12 2s10 4.477 10 10c0 2.136-.67 4.116-1.81 5.74L17 12h3a8 8 0 1 0-2.46 5.772l.997 1.795z"/></symbol><symbol id="down-icon" viewBox="0 0 16 16"><path fill-rule="evenodd" clip-rule="evenodd" d="M12.7803 6.21967C13.0732 6.51256 13.0732 6.98744 12.7803 7.28033L8.53033 11.5303C8.23744 11.8232 7.76256 11.8232 7.46967 11.5303L3.21967 7.28033C2.92678 6.98744 2.92678 6.51256 3.21967 6.21967C3.51256 5.92678 3.98744 5.92678 4.28033 6.21967L8 9.93934L11.7197 6.21967C12.0126 5.92678 12.4874 5.92678 12.7803 6.21967Z"></path></symbol><symbol id="codepen-icon" viewBox="0 0 24 24"><path fill="none" d="M0 0h24v24H0z"/><path d="M16.5 13.202L13 15.535v3.596L19.197 15 16.5 13.202zM14.697 12L12 10.202 9.303 12 12 13.798 14.697 12zM20 10.869L18.303 12 20 13.131V10.87zM19.197 9L13 4.869v3.596l3.5 2.333L19.197 9zM7.5 10.798L11 8.465V4.869L4.803 9 7.5 10.798zM4.803 15L11 19.131v-3.596l-3.5-2.333L4.803 15zM4 13.131L5.697 12 4 10.869v2.262zM2 9a1 1 0 0 1 .445-.832l9-6a1 1 0 0 1 1.11 0l9 6A1 1 0 0 1 22 9v6a1 1 0 0 1-.445.832l-9 6a1 1 0 0 1-1.11 0l-9-6A1 1 0 0 1 2 15V9z"/></symbol><symbol id="close-icon" viewBox="0 0 24 24"><path fill="none" d="M0 0h24v24H0z"/><path d="M12 10.586l4.95-4.95 1.414 1.414-4.95 4.95 4.95 4.95-1.414 1.414-4.95-4.95-4.95 4.95-1.414-1.414 4.95-4.95-4.95-4.95L7.05 5.636z"/></symbol><symbol id="menu-icon" viewBox="0 0 24 24"><path fill="none" d="M0 0h24v24H0z"/><path d="M3 4h18v2H3V4zm0 7h18v2H3v-2zm0 7h18v2H3v-2z"/></symbol><symbol id="toc-icon" viewBox="0 0 460 460"><path d="M40 70a40 40 0 1 0 0 80 40 40 0 0 0 0-80zM40 190a40 40 0 1 0 0 80 40 40 0 0 0 0-80zM40 310a40 40 0 1 0 0 80 40 40 0 0 0 0-80zM430 80H145a30 30 0 0 0 0 60h285a30 30 0 0 0 0-60zM430 200H145a30 30 0 0 0 0 60h285a30 30 0 0 0 0-60zM430 320H145a30 30 0 0 0 0 60h285a30 30 0 0 0 0-60z"/></symbol></defs></svg></head><body data-theme="light"><div class="sidebar-container"><div class="sidebar" id="sidebar"><a href="/" class="sidebar-title sidebar-title-anchor">ucode Documentation</a><div class="sidebar-items-container"><div class="sidebar-section-title with-arrow" data-isopen="false" id="qfuiecKyeq_A6RlPfLlNn"><div>Tutorials</div><svg><use xlink:href="#down-icon"></use></svg></div><div class="sidebar-section-children-container"><div class="sidebar-section-children"><a href="tutorial-01-usage.html">Usage</a></div><div class="sidebar-section-children"><a href="tutorial-02-arrays.html">Arrays</a></div><div class="sidebar-section-children"><a href="tutorial-03-objects.html">Objects</a></div><div class="sidebar-section-children"><a href="tutorial-04-metamethods.html">Metamethods</a></div></div><div class="sidebar-section-title with-arrow" data-isopen="false" id="P3siyGGrJgSe22X62CPEE"><div>Modules</div><svg><use xlink:href="#down-icon"></use></svg></div><div class="sidebar-section-children-container"><div class="sidebar-section-children"><a href="module-core.html">core</a></div><div class="sidebar-section-children"><a href="module-debug.html">debug</a></div><div class="sidebar-section-children"><a href="module-digest.html">digest</a></div><div class="sidebar-section-children"><a href="module-ffi.html">ffi</a></div><div class="sidebar-section-children"><a href="module-fs.html">fs</a></div><div class="sidebar-section-children"><a href="module-io.html">io</a></div><div class="sidebar-section-children"><a href="module-log.html">log</a></div><div class="sidebar-section-children"><a href="module-math.html">math</a></div><div class="sidebar-section-children"><a href="module-netaddr.html">netaddr</a></div><div class="sidebar-section-children"><a href="module-nl80211.html">nl80211</a></div><div class="sidebar-section-children"><a href="module-resolv.html">resolv</a></div><div class="sidebar-section-children"><a href="module-rtnl.html">rtnl</a></div><div class="sidebar-section-children"><a href="module-serial.html">serial</a></div><div class="sidebar-section-children"><a href="module-socket.html">socket</a></div><div class="sidebar-section-children"><a href="module-struct.html">struct</a></div><div class="sidebar-section-children"><a href="module-ubus.html">ubus</a></div><div class="sidebar-section-children"><a href="module-uci.html">uci</a></div><div class="sidebar-section-children"><a href="module-uloop.html">uloop</a></div><div class="sidebar-section-children"><a href="module-zlib.html">zlib</a></div></div></div></div></div><div class="navbar-container" id="VuAckcnZhf"><nav class="navbar"><div class="navbar-left-items"><div class="github-home navbar-item"><a id="" href="https://github.com/ucode-lang/ucode" target="">GitHub Project Page</a></div></div><div class="navbar-right-items"><div class="navbar-right-item"><button class="icon-button search-button" aria-label="open-search"><svg><use xlink:href="#search-icon"></use></svg></button></div><div class="navbar-right-item"><button class="icon-button theme-toggle" aria-label="toggle-theme"><svg><use class="theme-svg-use" xlink:href="#dark-theme-icon"></use></svg></button></div><div class="navbar-right-item"><button class="icon-button font-size" aria-label="change-font-size"><svg><use xlink:href="#font-size-icon"></use></svg></button></div><div class="navbar-right-item toc-item"><button class="icon-button toc" aria-label="open-table-of-contents"><svg><use xlink:href="#toc-icon"></use></svg></button></div></div><nav></nav></nav></div><div class="body-wrapper"><div class="main-content"><div class="main-wrapper"><section id="source-page" class="source-page"><header><h1 id="title" class="has-anchor">lib_digest.c</h1></header><article><pre class="prettyprint source lang-js"><code>/*
+    <![endif]--><script src="scripts/third-party/hljs.js" defer="defer"></script><script src="scripts/third-party/hljs-line-num.js" defer="defer"></script><script src="scripts/third-party/popper.js" defer="defer"></script><script src="scripts/third-party/tippy.js" defer="defer"></script><script src="scripts/third-party/tocbot.min.js"></script><script>var baseURL="/",locationPathname="";baseURL=(locationPathname=document.location.pathname).substr(0,locationPathname.lastIndexOf("/")+1)</script><link rel="stylesheet" href="styles/clean-jsdoc-theme.min.css"><svg aria-hidden="true" version="1.1" xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" style="display:none"><defs><symbol id="copy-icon" viewbox="0 0 488.3 488.3"><g><path d="M314.25,85.4h-227c-21.3,0-38.6,17.3-38.6,38.6v325.7c0,21.3,17.3,38.6,38.6,38.6h227c21.3,0,38.6-17.3,38.6-38.6V124    C352.75,102.7,335.45,85.4,314.25,85.4z M325.75,449.6c0,6.4-5.2,11.6-11.6,11.6h-227c-6.4,0-11.6-5.2-11.6-11.6V124    c0-6.4,5.2-11.6,11.6-11.6h227c6.4,0,11.6,5.2,11.6,11.6V449.6z"/><path d="M401.05,0h-227c-21.3,0-38.6,17.3-38.6,38.6c0,7.5,6,13.5,13.5,13.5s13.5-6,13.5-13.5c0-6.4,5.2-11.6,11.6-11.6h227    c6.4,0,11.6,5.2,11.6,11.6v325.7c0,6.4-5.2,11.6-11.6,11.6c-7.5,0-13.5,6-13.5,13.5s6,13.5,13.5,13.5c21.3,0,38.6-17.3,38.6-38.6    V38.6C439.65,17.3,422.35,0,401.05,0z"/></g></symbol><symbol id="search-icon" viewBox="0 0 512 512"><g><g><path d="M225.474,0C101.151,0,0,101.151,0,225.474c0,124.33,101.151,225.474,225.474,225.474    c124.33,0,225.474-101.144,225.474-225.474C450.948,101.151,349.804,0,225.474,0z M225.474,409.323    c-101.373,0-183.848-82.475-183.848-183.848S124.101,41.626,225.474,41.626s183.848,82.475,183.848,183.848    S326.847,409.323,225.474,409.323z"/></g></g><g><g><path d="M505.902,476.472L386.574,357.144c-8.131-8.131-21.299-8.131-29.43,0c-8.131,8.124-8.131,21.306,0,29.43l119.328,119.328    c4.065,4.065,9.387,6.098,14.715,6.098c5.321,0,10.649-2.033,14.715-6.098C514.033,497.778,514.033,484.596,505.902,476.472z"/></g></g></symbol><symbol id="font-size-icon" viewBox="0 0 24 24"><path fill="none" d="M0 0h24v24H0z"/><path d="M11.246 15H4.754l-2 5H.6L7 4h2l6.4 16h-2.154l-2-5zm-.8-2L8 6.885 5.554 13h4.892zM21 12.535V12h2v8h-2v-.535a4 4 0 1 1 0-6.93zM19 18a2 2 0 1 0 0-4 2 2 0 0 0 0 4z"/></symbol><symbol id="add-icon" viewBox="0 0 24 24"><path fill="none" d="M0 0h24v24H0z"/><path d="M11 11V5h2v6h6v2h-6v6h-2v-6H5v-2z"/></symbol><symbol id="minus-icon" viewBox="0 0 24 24"><path fill="none" d="M0 0h24v24H0z"/><path d="M5 11h14v2H5z"/></symbol><symbol id="dark-theme-icon" viewBox="0 0 24 24"><path fill="none" d="M0 0h24v24H0z"/><path d="M10 7a7 7 0 0 0 12 4.9v.1c0 5.523-4.477 10-10 10S2 17.523 2 12 6.477 2 12 2h.1A6.979 6.979 0 0 0 10 7zm-6 5a8 8 0 0 0 15.062 3.762A9 9 0 0 1 8.238 4.938 7.999 7.999 0 0 0 4 12z"/></symbol><symbol id="light-theme-icon" viewBox="0 0 24 24"><path fill="none" d="M0 0h24v24H0z"/><path d="M12 18a6 6 0 1 1 0-12 6 6 0 0 1 0 12zm0-2a4 4 0 1 0 0-8 4 4 0 0 0 0 8zM11 1h2v3h-2V1zm0 19h2v3h-2v-3zM3.515 4.929l1.414-1.414L7.05 5.636 5.636 7.05 3.515 4.93zM16.95 18.364l1.414-1.414 2.121 2.121-1.414 1.414-2.121-2.121zm2.121-14.85l1.414 1.415-2.121 2.121-1.414-1.414 2.121-2.121zM5.636 16.95l1.414 1.414-2.121 2.121-1.414-1.414 2.121-2.121zM23 11v2h-3v-2h3zM4 11v2H1v-2h3z"/></symbol><symbol id="reset-icon" viewBox="0 0 24 24"><path fill="none" d="M0 0h24v24H0z"/><path d="M18.537 19.567A9.961 9.961 0 0 1 12 22C6.477 22 2 17.523 2 12S6.477 2 12 2s10 4.477 10 10c0 2.136-.67 4.116-1.81 5.74L17 12h3a8 8 0 1 0-2.46 5.772l.997 1.795z"/></symbol><symbol id="down-icon" viewBox="0 0 16 16"><path fill-rule="evenodd" clip-rule="evenodd" d="M12.7803 6.21967C13.0732 6.51256 13.0732 6.98744 12.7803 7.28033L8.53033 11.5303C8.23744 11.8232 7.76256 11.8232 7.46967 11.5303L3.21967 7.28033C2.92678 6.98744 2.92678 6.51256 3.21967 6.21967C3.51256 5.92678 3.98744 5.92678 4.28033 6.21967L8 9.93934L11.7197 6.21967C12.0126 5.92678 12.4874 5.92678 12.7803 6.21967Z"></path></symbol><symbol id="codepen-icon" viewBox="0 0 24 24"><path fill="none" d="M0 0h24v24H0z"/><path d="M16.5 13.202L13 15.535v3.596L19.197 15 16.5 13.202zM14.697 12L12 10.202 9.303 12 12 13.798 14.697 12zM20 10.869L18.303 12 20 13.131V10.87zM19.197 9L13 4.869v3.596l3.5 2.333L19.197 9zM7.5 10.798L11 8.465V4.869L4.803 9 7.5 10.798zM4.803 15L11 19.131v-3.596l-3.5-2.333L4.803 15zM4 13.131L5.697 12 4 10.869v2.262zM2 9a1 1 0 0 1 .445-.832l9-6a1 1 0 0 1 1.11 0l9 6A1 1 0 0 1 22 9v6a1 1 0 0 1-.445.832l-9 6a1 1 0 0 1-1.11 0l-9-6A1 1 0 0 1 2 15V9z"/></symbol><symbol id="close-icon" viewBox="0 0 24 24"><path fill="none" d="M0 0h24v24H0z"/><path d="M12 10.586l4.95-4.95 1.414 1.414-4.95 4.95 4.95 4.95-1.414 1.414-4.95-4.95-4.95 4.95-1.414-1.414 4.95-4.95-4.95-4.95L7.05 5.636z"/></symbol><symbol id="menu-icon" viewBox="0 0 24 24"><path fill="none" d="M0 0h24v24H0z"/><path d="M3 4h18v2H3V4zm0 7h18v2H3v-2zm0 7h18v2H3v-2z"/></symbol><symbol id="toc-icon" viewBox="0 0 460 460"><path d="M40 70a40 40 0 1 0 0 80 40 40 0 0 0 0-80zM40 190a40 40 0 1 0 0 80 40 40 0 0 0 0-80zM40 310a40 40 0 1 0 0 80 40 40 0 0 0 0-80zM430 80H145a30 30 0 0 0 0 60h285a30 30 0 0 0 0-60zM430 200H145a30 30 0 0 0 0 60h285a30 30 0 0 0 0-60zM430 320H145a30 30 0 0 0 0 60h285a30 30 0 0 0 0-60z"/></symbol></defs></svg></head><body data-theme="light"><div class="sidebar-container"><div class="sidebar" id="sidebar"><a href="/" class="sidebar-title sidebar-title-anchor">ucode Documentation</a><div class="sidebar-items-container"><div class="sidebar-section-title with-arrow" data-isopen="false" id="FLbF-UMudL8Q44o0GSBlK"><div>Tutorials</div><svg><use xlink:href="#down-icon"></use></svg></div><div class="sidebar-section-children-container"><div class="sidebar-section-children"><a href="tutorial-01-usage.html">Usage</a></div><div class="sidebar-section-children"><a href="tutorial-02-arrays.html">Arrays</a></div><div class="sidebar-section-children"><a href="tutorial-03-objects.html">Objects</a></div><div class="sidebar-section-children"><a href="tutorial-04-metamethods.html">Metamethods</a></div></div><div class="sidebar-section-title with-arrow" data-isopen="false" id="9mqMiySSayWe9iFl1sGJ9"><div>Modules</div><svg><use xlink:href="#down-icon"></use></svg></div><div class="sidebar-section-children-container"><div class="sidebar-section-children"><a href="module-core.html">core</a></div><div class="sidebar-section-children"><a href="module-debug.html">debug</a></div><div class="sidebar-section-children"><a href="module-digest.html">digest</a></div><div class="sidebar-section-children"><a href="module-ffi.html">ffi</a></div><div class="sidebar-section-children"><a href="module-fs.html">fs</a></div><div class="sidebar-section-children"><a href="module-io.html">io</a></div><div class="sidebar-section-children"><a href="module-log.html">log</a></div><div class="sidebar-section-children"><a href="module-math.html">math</a></div><div class="sidebar-section-children"><a href="module-netaddr.html">netaddr</a></div><div class="sidebar-section-children"><a href="module-nl80211.html">nl80211</a></div><div class="sidebar-section-children"><a href="module-resolv.html">resolv</a></div><div class="sidebar-section-children"><a href="module-rtnl.html">rtnl</a></div><div class="sidebar-section-children"><a href="module-serial.html">serial</a></div><div class="sidebar-section-children"><a href="module-socket.html">socket</a></div><div class="sidebar-section-children"><a href="module-struct.html">struct</a></div><div class="sidebar-section-children"><a href="module-ubus.html">ubus</a></div><div class="sidebar-section-children"><a href="module-uci.html">uci</a></div><div class="sidebar-section-children"><a href="module-uloop.html">uloop</a></div><div class="sidebar-section-children"><a href="module-zlib.html">zlib</a></div></div></div></div></div><div class="navbar-container" id="VuAckcnZhf"><nav class="navbar"><div class="navbar-left-items"><div class="github-home navbar-item"><a id="" href="https://github.com/ucode-lang/ucode" target="">GitHub Project Page</a></div></div><div class="navbar-right-items"><div class="navbar-right-item"><button class="icon-button search-button" aria-label="open-search"><svg><use xlink:href="#search-icon"></use></svg></button></div><div class="navbar-right-item"><button class="icon-button theme-toggle" aria-label="toggle-theme"><svg><use class="theme-svg-use" xlink:href="#dark-theme-icon"></use></svg></button></div><div class="navbar-right-item"><button class="icon-button font-size" aria-label="change-font-size"><svg><use xlink:href="#font-size-icon"></use></svg></button></div><div class="navbar-right-item toc-item"><button class="icon-button toc" aria-label="open-table-of-contents"><svg><use xlink:href="#toc-icon"></use></svg></button></div></div><nav></nav></nav></div><div class="body-wrapper"><div class="main-content"><div class="main-wrapper"><section id="source-page" class="source-page"><header><h1 id="title" class="has-anchor">lib_digest.c</h1></header><article><pre class="prettyprint source lang-js"><code>/*
  * Copyright (C) 2024 Sebastian Ertz &lt;sebastian.ertz@gmx.de>
  *
  * Permission to use, copy, modify, and/or distribute this software for any
@@ -447,25 +447,459 @@ uc_digest_sha512_file(uc_vm_t *vm, size_t nargs)
 }
 #endif
 
+static void
+uc_digest_secure_zero(void *ptr, size_t len)
+{
+	volatile uint8_t *p = ptr;
+
+	if (!ptr)
+		return;
+
+	while (len--)
+		*p++ = 0;
+}
+
+static void
+uc_digest_secure_free(void **ptr, size_t len)
+{
+	if (!ptr || !*ptr)
+		return;
+
+	uc_digest_secure_zero(*ptr, len);
+	free(*ptr);
+	*ptr = NULL;
+}
+
+static void
+uc_digest_sha1_init(void *ctx) { SHA1Init(ctx); }
+
+static void
+uc_digest_sha1_update(void *ctx, const uint8_t *data, size_t len)
+{
+	SHA1Update(ctx, data, len);
+}
+
+static void
+uc_digest_sha1_final(uint8_t *digest, void *ctx)
+{
+	SHA1Final(digest, ctx);
+}
+
+static void
+uc_digest_sha256_init(void *ctx) { SHA256Init(ctx); }
+
+static void
+uc_digest_sha256_update(void *ctx, const uint8_t *data, size_t len)
+{
+	SHA256Update(ctx, data, len);
+}
+
+static void
+uc_digest_sha256_final(uint8_t *digest, void *ctx)
+{
+	SHA256Final(digest, ctx);
+}
+
+#ifdef HAVE_DIGEST_EXTENDED
+static void
+uc_digest_sha384_init(void *ctx) { SHA384Init(ctx); }
+
+static void
+uc_digest_sha384_update(void *ctx, const uint8_t *data, size_t len)
+{
+	SHA384Update(ctx, data, len);
+}
+
+static void
+uc_digest_sha384_final(uint8_t *digest, void *ctx)
+{
+	SHA384Final(digest, ctx);
+}
+
+static void
+uc_digest_sha512_init(void *ctx) { SHA512Init(ctx); }
+
+static void
+uc_digest_sha512_update(void *ctx, const uint8_t *data, size_t len)
+{
+	SHA512Update(ctx, data, len);
+}
+
+static void
+uc_digest_sha512_final(uint8_t *digest, void *ctx)
+{
+	SHA512Final(digest, ctx);
+}
+#endif
+
+static uc_value_t *
+uc_digest_hmac_data(uc_value_t *str, uc_value_t *key,
+				size_t block_len, size_t digest_len, size_t ctx_len,
+				void (*init)(void *),
+				void (*update)(void *, const uint8_t *, size_t),
+				void (*final)(uint8_t *, void *), int is_file)
+{
+	static const char hex[] = "0123456789abcdef";
+	uc_value_t *result = NULL;
+	uint8_t *key_buf = NULL;
+	uint8_t *ipad = NULL;
+	uint8_t *opad = NULL;
+	uint8_t *inner_ctx = NULL;
+	uint8_t *outer_ctx = NULL;
+	uint8_t digest[SHA512_DIGEST_LENGTH];
+	uint8_t file_buf[4096];
+	char out[SHA512_DIGEST_STRING_LENGTH];
+	const uint8_t *data;
+	const uint8_t *key_data;
+	const char *path = NULL;
+	FILE *file = NULL;
+	size_t data_len, key_len, n;
+
+	if (ucv_type(str) != UC_STRING || ucv_type(key) != UC_STRING)
+		return NULL;
+
+	key_data = (const uint8_t *)ucv_string_get(key);
+	key_len = ucv_string_length(key);
+	data = NULL;
+	data_len = 0;
+
+	if (!is_file) {
+		data = (const uint8_t *)ucv_string_get(str);
+		data_len = ucv_string_length(str);
+	}
+	else {
+		path = ucv_string_get(str);
+	}
+
+	key_buf = calloc(1, block_len);
+	ipad = calloc(1, block_len);
+	opad = calloc(1, block_len);
+	inner_ctx = calloc(1, ctx_len);
+	outer_ctx = calloc(1, ctx_len);
+
+	if (!key_buf || !ipad || !opad || !inner_ctx || !outer_ctx)
+		goto cleanup;
+
+	if (digest_len == 0 ||
+		digest_len > sizeof(digest) ||
+		digest_len * 2 >= sizeof(out))
+		goto cleanup;
+
+	if (key_len > block_len) {
+		init(inner_ctx);
+		update(inner_ctx, key_data, key_len);
+		final(digest, inner_ctx);
+		memcpy(key_buf, digest, digest_len);
+		uc_digest_secure_zero(digest, sizeof(digest));
+	}
+	else if (key_len) {
+		memcpy(key_buf, key_data, key_len);
+	}
+
+	// empty key => empty key_buf => zero initialised.
+
+	for (size_t i = 0; i &lt; block_len; i++) {
+		ipad[i] = key_buf[i] ^ 0x36;
+		opad[i] = key_buf[i] ^ 0x5c;
+	}
+
+	init(inner_ctx);
+	update(inner_ctx, ipad, block_len);
+
+	if (is_file) {
+		file = fopen(path, "rb");
+		if (!file)
+			goto cleanup;
+
+		while ((n = fread(file_buf, 1, sizeof(file_buf), file)) > 0)
+			update(inner_ctx, file_buf, n);
+
+		if (ferror(file)) {
+			fclose(file);
+			file = NULL;
+			goto cleanup;
+		}
+
+		fclose(file);
+		file = NULL;
+	}
+	else {
+		update(inner_ctx, data, data_len);
+	}
+
+	final(digest, inner_ctx);
+
+	init(outer_ctx);
+	update(outer_ctx, opad, block_len);
+	update(outer_ctx, digest, digest_len);
+	final(digest, outer_ctx);
+
+	for (size_t i = 0; i &lt; digest_len; i++) {
+		out[i * 2] = hex[digest[i] >> 4];
+		out[i * 2 + 1] = hex[digest[i] &amp; 0x0f];
+	}
+	out[digest_len * 2] = '\0';
+	result = ucv_string_new(out);
+	goto cleanup;
+
+cleanup:
+	if (file)
+		fclose(file);
+	uc_digest_secure_zero(file_buf, sizeof(file_buf));
+	uc_digest_secure_zero(digest, sizeof(digest));
+	uc_digest_secure_free((void **)&amp;inner_ctx, ctx_len);
+	uc_digest_secure_free((void **)&amp;outer_ctx, ctx_len);
+	uc_digest_secure_free((void **)&amp;key_buf, block_len);
+	uc_digest_secure_free((void **)&amp;ipad, block_len);
+	uc_digest_secure_free((void **)&amp;opad, block_len);
+
+	return result;
+}
+
+/**
+ * Calculates the HMAC-SHA1 of a string using the given secret key and returns
+ * the hexadecimal digest.
+ *
+ * Returns `null` if a non-string argument is given.
+ *
+ * @function module:digest#sha1_hmac
+ *
+ * @param {string} str
+ * The string to authenticate.
+ *
+ * @param {string} key
+ * The secret key.
+ *
+ * @returns {?string}
+ *
+ * @example
+ * sha1_hmac("The quick brown fox jumps over the lazy dog", "key"); // Returns "de7c9b85b8b78aa6bc8a7a36f70a90701c9db4d9"
+ * sha1_hmac(123, "key");  // Returns null
+ */
+static uc_value_t *
+uc_digest_sha1_hmac(uc_vm_t *vm, size_t nargs)
+{
+	return uc_digest_hmac_data(uc_fn_arg(0), uc_fn_arg(1),
+				SHA1_BLOCK_LENGTH, SHA1_DIGEST_LENGTH, sizeof(SHA1_CTX),
+				uc_digest_sha1_init, uc_digest_sha1_update,
+				uc_digest_sha1_final, 0);
+}
+
+/**
+ * Calculates the HMAC-SHA1 of a given file using the given secret key and
+ * returns the hexadecimal digest.
+ *
+ * Returns `null` if an error occurred or a non-string argument is given.
+ *
+ * @function module:digest#sha1_hmac_file
+ *
+ * @param {string} path
+ * The path to the file.
+ *
+ * @param {string} key
+ * The secret key.
+ *
+ * @returns {?string}
+ */
+static uc_value_t *
+uc_digest_sha1_hmac_file(uc_vm_t *vm, size_t nargs)
+{
+	return uc_digest_hmac_data(uc_fn_arg(0), uc_fn_arg(1),
+				SHA1_BLOCK_LENGTH, SHA1_DIGEST_LENGTH, sizeof(SHA1_CTX),
+				uc_digest_sha1_init, uc_digest_sha1_update,
+				uc_digest_sha1_final, 1);
+}
+
+/**
+ * Calculates the HMAC-SHA256 of a string using the given secret key and
+ * returns the hexadecimal digest.
+ *
+ * Returns `null` if a non-string argument is given.
+ *
+ * @function module:digest#sha256_hmac
+ *
+ * @param {string} str
+ * The string to authenticate.
+ *
+ * @param {string} key
+ * The secret key.
+ *
+ * @returns {?string}
+ *
+ * @example
+ * sha256_hmac("The quick brown fox jumps over the lazy dog", "key");
+ * // Returns "f7bc83f430538424b13298e6aa6fb143ef4d59a14946175997479dbc2d1a3cd8"
+ */
+static uc_value_t *
+uc_digest_sha256_hmac(uc_vm_t *vm, size_t nargs)
+{
+	return uc_digest_hmac_data(uc_fn_arg(0), uc_fn_arg(1),
+				SHA256_BLOCK_LENGTH, SHA256_DIGEST_LENGTH, sizeof(SHA2_CTX),
+				uc_digest_sha256_init, uc_digest_sha256_update,
+				uc_digest_sha256_final, 0);
+}
+
+/**
+ * Calculates the HMAC-SHA256 of a given file using the given secret key and
+ * returns the hexadecimal digest.
+ *
+ * Returns `null` if an error occurred or a non-string argument is given.
+ *
+ * @function module:digest#sha256_hmac_file
+ *
+ * @param {string} path
+ * The path to the file.
+ *
+ * @param {string} key
+ * The secret key.
+ *
+ * @returns {?string}
+ */
+static uc_value_t *
+uc_digest_sha256_hmac_file(uc_vm_t *vm, size_t nargs)
+{
+	return uc_digest_hmac_data(uc_fn_arg(0), uc_fn_arg(1),
+				SHA256_BLOCK_LENGTH, SHA256_DIGEST_LENGTH, sizeof(SHA2_CTX),
+				uc_digest_sha256_init, uc_digest_sha256_update,
+				uc_digest_sha256_final, 1);
+}
+
+#ifdef HAVE_DIGEST_EXTENDED
+/**
+ * Calculates the HMAC-SHA384 of a string using the given secret key and
+ * returns the hexadecimal digest.
+ *
+ * Returns `null` if a non-string argument is given.
+ *
+ * @function module:digest#sha384_hmac
+ *
+ * @param {string} str
+ * The string to authenticate.
+ *
+ * @param {string} key
+ * The secret key.
+ *
+ * @returns {?string}
+ *
+ * @example
+ * sha384_hmac("The quick brown fox jumps over the lazy dog", "key");
+ * // Returns "d7f4727e2c0b39ae0f1e40cc96f60242d5b7801841cea6fc592c5d3e1ae50700582a96cf35e1e554995fe4e03381c237"
+ */
+static uc_value_t *
+uc_digest_sha384_hmac(uc_vm_t *vm, size_t nargs)
+{
+	return uc_digest_hmac_data(uc_fn_arg(0), uc_fn_arg(1),
+				SHA384_BLOCK_LENGTH, SHA384_DIGEST_LENGTH, sizeof(SHA2_CTX),
+				uc_digest_sha384_init, uc_digest_sha384_update,
+				uc_digest_sha384_final, 0);
+}
+
+/**
+ * Calculates the HMAC-SHA384 of a given file using the given secret key and
+ * returns the hexadecimal digest.
+ *
+ * Returns `null` if an error occurred or a non-string argument is given.
+ *
+ * @function module:digest#sha384_hmac_file
+ *
+ * @param {string} path
+ * The path to the file.
+ *
+ * @param {string} key
+ * The secret key.
+ *
+ * @returns {?string}
+ */
+static uc_value_t *
+uc_digest_sha384_hmac_file(uc_vm_t *vm, size_t nargs)
+{
+	return uc_digest_hmac_data(uc_fn_arg(0), uc_fn_arg(1),
+				SHA384_BLOCK_LENGTH, SHA384_DIGEST_LENGTH, sizeof(SHA2_CTX),
+				uc_digest_sha384_init, uc_digest_sha384_update,
+				uc_digest_sha384_final, 1);
+}
+
+/**
+ * Calculates the HMAC-SHA512 of a string using the given secret key and
+ * returns the hexadecimal digest.
+ *
+ * Returns `null` if a non-string argument is given.
+ *
+ * @function module:digest#sha512_hmac
+ *
+ * @param {string} str
+ * The string to authenticate.
+ *
+ * @param {string} key
+ * The secret key.
+ *
+ * @returns {?string}
+ */
+static uc_value_t *
+uc_digest_sha512_hmac(uc_vm_t *vm, size_t nargs)
+{
+	return uc_digest_hmac_data(uc_fn_arg(0), uc_fn_arg(1),
+				SHA512_BLOCK_LENGTH, SHA512_DIGEST_LENGTH, sizeof(SHA2_CTX),
+				uc_digest_sha512_init, uc_digest_sha512_update,
+				uc_digest_sha512_final, 0);
+}
+
+/**
+ * Calculates the HMAC-SHA512 of a given file using the given secret key and
+ * returns the hexadecimal digest.
+ *
+ * Returns `null` if an error occurred or a non-string argument is given.
+ *
+ * @function module:digest#sha512_hmac_file
+ *
+ * @param {string} path
+ * The path to the file.
+ *
+ * @param {string} key
+ * The secret key.
+ *
+ * @returns {?string}
+ *
+ * @example
+ * sha512_hmac("The quick brown fox jumps over the lazy dog", "key");
+ * // Returns "b42af09057bac1e2d41708e48a902e09b5ff7f12ab428a4fe86653c73dd248fb82f948a549f7b791a5b41915ee4d1ec3935357e4e2317250d0372afa2ebeeb3a"
+ */
+static uc_value_t *
+uc_digest_sha512_hmac_file(uc_vm_t *vm, size_t nargs)
+{
+	return uc_digest_hmac_data(uc_fn_arg(0), uc_fn_arg(1),
+				SHA512_BLOCK_LENGTH, SHA512_DIGEST_LENGTH, sizeof(SHA2_CTX),
+				uc_digest_sha512_init, uc_digest_sha512_update,
+				uc_digest_sha512_final, 1);
+}
+#endif
 
 static const uc_function_list_t global_fns[] = {
-	{ "md5",         uc_digest_md5         },
-	{ "sha1",        uc_digest_sha1        },
-	{ "sha256",      uc_digest_sha256      },
-	{ "fnv1a64",     uc_digest_fnv1a64     },
-	{ "md5_file",    uc_digest_md5_file    },
-	{ "sha1_file",   uc_digest_sha1_file   },
-	{ "sha256_file", uc_digest_sha256_file },
-	{ "fnv1a64_file",uc_digest_fnv1a64_file},
+	{ "md5",              uc_digest_md5              },
+	{ "sha1",             uc_digest_sha1             },
+	{ "sha256",           uc_digest_sha256           },
+	{ "fnv1a64",          uc_digest_fnv1a64          },
+	{ "md5_file",         uc_digest_md5_file         },
+	{ "sha1_file",        uc_digest_sha1_file        },
+	{ "sha256_file",      uc_digest_sha256_file      },
+	{ "fnv1a64_file",     uc_digest_fnv1a64_file     },
+	{ "sha1_hmac",        uc_digest_sha1_hmac        },
+	{ "sha1_hmac_file",   uc_digest_sha1_hmac_file   },
+	{ "sha256_hmac",      uc_digest_sha256_hmac      },
+	{ "sha256_hmac_file", uc_digest_sha256_hmac_file },
 #ifdef HAVE_DIGEST_EXTENDED
-	{ "md2",         uc_digest_md2         },
-	{ "md4",         uc_digest_md4         },
-	{ "sha384",      uc_digest_sha384      },
-	{ "sha512",      uc_digest_sha512      },
-	{ "md2_file",    uc_digest_md2_file    },
-	{ "md4_file",    uc_digest_md4_file    },
-	{ "sha384_file", uc_digest_sha384_file },
-	{ "sha512_file", uc_digest_sha512_file },
+	{ "md2",              uc_digest_md2              },
+	{ "md4",              uc_digest_md4              },
+	{ "sha384",           uc_digest_sha384           },
+	{ "sha512",           uc_digest_sha512           },
+	{ "md2_file",         uc_digest_md2_file         },
+	{ "md4_file",         uc_digest_md4_file         },
+	{ "sha384_file",      uc_digest_sha384_file      },
+	{ "sha512_file",      uc_digest_sha512_file      },
+	{ "sha384_hmac",      uc_digest_sha384_hmac      },
+	{ "sha384_hmac_file", uc_digest_sha384_hmac_file },
+	{ "sha512_hmac",      uc_digest_sha512_hmac      },
+	{ "sha512_hmac_file", uc_digest_sha512_hmac_file },
 #endif
 };
 
@@ -473,4 +907,4 @@ void uc_module_init(uc_vm_t *vm, uc_value_t *scope)
 {
 	uc_function_list_register(scope, global_fns);
 }
-</code></pre></article></section></div></div></div><div class="search-container" id="PkfLWpAbet" style="display:none"><div class="wrapper" id="iCxFxjkHbP"><button class="icon-button search-close-button" id="VjLlGakifb" aria-label="close search"><svg><use xlink:href="#close-icon"></use></svg></button><div class="search-box-c"><svg><use xlink:href="#search-icon"></use></svg> <input type="text" id="vpcKVYIppa" class="search-input" placeholder="Search..." autofocus></div><div class="search-result-c" id="fWwVHRuDuN"><span class="search-result-c-text">Type anything to view search result</span></div></div></div><div class="mobile-menu-icon-container"><button class="icon-button" id="mobile-menu" data-isopen="false" aria-label="menu"><svg><use xlink:href="#menu-icon"></use></svg></button> <button class="icon-button" id="mobile-toc" data-isopen="false" aria-label="toc"><svg><use xlink:href="#toc-icon"></use></svg></button></div><div id="mobile-sidebar" class="mobile-sidebar-container"><div class="mobile-sidebar-wrapper"><a href="/" class="sidebar-title sidebar-title-anchor">ucode Documentation</a><div class="mobile-nav-links"><div class="github-home navbar-item"><a id="" href="https://github.com/ucode-lang/ucode" target="">GitHub Project Page</a></div></div><div class="mobile-sidebar-items-c"><div class="sidebar-section-title with-arrow" data-isopen="false" id="qfuiecKyeq_A6RlPfLlNn"><div>Tutorials</div><svg><use xlink:href="#down-icon"></use></svg></div><div class="sidebar-section-children-container"><div class="sidebar-section-children"><a href="tutorial-01-usage.html">Usage</a></div><div class="sidebar-section-children"><a href="tutorial-02-arrays.html">Arrays</a></div><div class="sidebar-section-children"><a href="tutorial-03-objects.html">Objects</a></div><div class="sidebar-section-children"><a href="tutorial-04-metamethods.html">Metamethods</a></div></div><div class="sidebar-section-title with-arrow" data-isopen="false" id="P3siyGGrJgSe22X62CPEE"><div>Modules</div><svg><use xlink:href="#down-icon"></use></svg></div><div class="sidebar-section-children-container"><div class="sidebar-section-children"><a href="module-core.html">core</a></div><div class="sidebar-section-children"><a href="module-debug.html">debug</a></div><div class="sidebar-section-children"><a href="module-digest.html">digest</a></div><div class="sidebar-section-children"><a href="module-ffi.html">ffi</a></div><div class="sidebar-section-children"><a href="module-fs.html">fs</a></div><div class="sidebar-section-children"><a href="module-io.html">io</a></div><div class="sidebar-section-children"><a href="module-log.html">log</a></div><div class="sidebar-section-children"><a href="module-math.html">math</a></div><div class="sidebar-section-children"><a href="module-netaddr.html">netaddr</a></div><div class="sidebar-section-children"><a href="module-nl80211.html">nl80211</a></div><div class="sidebar-section-children"><a href="module-resolv.html">resolv</a></div><div class="sidebar-section-children"><a href="module-rtnl.html">rtnl</a></div><div class="sidebar-section-children"><a href="module-serial.html">serial</a></div><div class="sidebar-section-children"><a href="module-socket.html">socket</a></div><div class="sidebar-section-children"><a href="module-struct.html">struct</a></div><div class="sidebar-section-children"><a href="module-ubus.html">ubus</a></div><div class="sidebar-section-children"><a href="module-uci.html">uci</a></div><div class="sidebar-section-children"><a href="module-uloop.html">uloop</a></div><div class="sidebar-section-children"><a href="module-zlib.html">zlib</a></div></div></div><div class="mobile-navbar-actions"><div class="navbar-right-item"><button class="icon-button search-button" aria-label="open-search"><svg><use xlink:href="#search-icon"></use></svg></button></div><div class="navbar-right-item"><button class="icon-button theme-toggle" aria-label="toggle-theme"><svg><use class="theme-svg-use" xlink:href="#dark-theme-icon"></use></svg></button></div><div class="navbar-right-item"><button class="icon-button font-size" aria-label="change-font-size"><svg><use xlink:href="#font-size-icon"></use></svg></button></div><div class="navbar-right-item toc-item"><button class="icon-button toc" aria-label="open-table-of-contents"><svg><use xlink:href="#toc-icon"></use></svg></button></div></div></div></div><div id="mobile-tocbar" class="mobile-sidebar-container"><div class="mobile-sidebar-wrapper"><span class="sidebar-title">Table of Contents</span><div class="toc-contents"></div></div></div><script type="text/javascript" src="scripts/core.min.js"></script><script src="scripts/search.min.js" defer="defer"></script><script src="scripts/third-party/fuse.js" defer="defer"></script><script type="text/javascript">var tocbotInstance=tocbot.init({tocSelector:"#mobile-tocbar > .mobile-sidebar-wrapper > .toc-contents",contentSelector:".main-content",headingSelector:"h1, h2, h3",hasInnerContainers:!0,scrollContainer:".main-content",headingsOffset:130,onClick:(...e)=>{hideMobileMenu(),bringLinkToView(...e)},includeHtml:!0})</script></body></html>
+</code></pre></article></section></div></div></div><div class="search-container" id="PkfLWpAbet" style="display:none"><div class="wrapper" id="iCxFxjkHbP"><button class="icon-button search-close-button" id="VjLlGakifb" aria-label="close search"><svg><use xlink:href="#close-icon"></use></svg></button><div class="search-box-c"><svg><use xlink:href="#search-icon"></use></svg> <input type="text" id="vpcKVYIppa" class="search-input" placeholder="Search..." autofocus></div><div class="search-result-c" id="fWwVHRuDuN"><span class="search-result-c-text">Type anything to view search result</span></div></div></div><div class="mobile-menu-icon-container"><button class="icon-button" id="mobile-menu" data-isopen="false" aria-label="menu"><svg><use xlink:href="#menu-icon"></use></svg></button> <button class="icon-button" id="mobile-toc" data-isopen="false" aria-label="toc"><svg><use xlink:href="#toc-icon"></use></svg></button></div><div id="mobile-sidebar" class="mobile-sidebar-container"><div class="mobile-sidebar-wrapper"><a href="/" class="sidebar-title sidebar-title-anchor">ucode Documentation</a><div class="mobile-nav-links"><div class="github-home navbar-item"><a id="" href="https://github.com/ucode-lang/ucode" target="">GitHub Project Page</a></div></div><div class="mobile-sidebar-items-c"><div class="sidebar-section-title with-arrow" data-isopen="false" id="FLbF-UMudL8Q44o0GSBlK"><div>Tutorials</div><svg><use xlink:href="#down-icon"></use></svg></div><div class="sidebar-section-children-container"><div class="sidebar-section-children"><a href="tutorial-01-usage.html">Usage</a></div><div class="sidebar-section-children"><a href="tutorial-02-arrays.html">Arrays</a></div><div class="sidebar-section-children"><a href="tutorial-03-objects.html">Objects</a></div><div class="sidebar-section-children"><a href="tutorial-04-metamethods.html">Metamethods</a></div></div><div class="sidebar-section-title with-arrow" data-isopen="false" id="9mqMiySSayWe9iFl1sGJ9"><div>Modules</div><svg><use xlink:href="#down-icon"></use></svg></div><div class="sidebar-section-children-container"><div class="sidebar-section-children"><a href="module-core.html">core</a></div><div class="sidebar-section-children"><a href="module-debug.html">debug</a></div><div class="sidebar-section-children"><a href="module-digest.html">digest</a></div><div class="sidebar-section-children"><a href="module-ffi.html">ffi</a></div><div class="sidebar-section-children"><a href="module-fs.html">fs</a></div><div class="sidebar-section-children"><a href="module-io.html">io</a></div><div class="sidebar-section-children"><a href="module-log.html">log</a></div><div class="sidebar-section-children"><a href="module-math.html">math</a></div><div class="sidebar-section-children"><a href="module-netaddr.html">netaddr</a></div><div class="sidebar-section-children"><a href="module-nl80211.html">nl80211</a></div><div class="sidebar-section-children"><a href="module-resolv.html">resolv</a></div><div class="sidebar-section-children"><a href="module-rtnl.html">rtnl</a></div><div class="sidebar-section-children"><a href="module-serial.html">serial</a></div><div class="sidebar-section-children"><a href="module-socket.html">socket</a></div><div class="sidebar-section-children"><a href="module-struct.html">struct</a></div><div class="sidebar-section-children"><a href="module-ubus.html">ubus</a></div><div class="sidebar-section-children"><a href="module-uci.html">uci</a></div><div class="sidebar-section-children"><a href="module-uloop.html">uloop</a></div><div class="sidebar-section-children"><a href="module-zlib.html">zlib</a></div></div></div><div class="mobile-navbar-actions"><div class="navbar-right-item"><button class="icon-button search-button" aria-label="open-search"><svg><use xlink:href="#search-icon"></use></svg></button></div><div class="navbar-right-item"><button class="icon-button theme-toggle" aria-label="toggle-theme"><svg><use class="theme-svg-use" xlink:href="#dark-theme-icon"></use></svg></button></div><div class="navbar-right-item"><button class="icon-button font-size" aria-label="change-font-size"><svg><use xlink:href="#font-size-icon"></use></svg></button></div><div class="navbar-right-item toc-item"><button class="icon-button toc" aria-label="open-table-of-contents"><svg><use xlink:href="#toc-icon"></use></svg></button></div></div></div></div><div id="mobile-tocbar" class="mobile-sidebar-container"><div class="mobile-sidebar-wrapper"><span class="sidebar-title">Table of Contents</span><div class="toc-contents"></div></div></div><script type="text/javascript" src="scripts/core.min.js"></script><script src="scripts/search.min.js" defer="defer"></script><script src="scripts/third-party/fuse.js" defer="defer"></script><script type="text/javascript">var tocbotInstance=tocbot.init({tocSelector:"#mobile-tocbar > .mobile-sidebar-wrapper > .toc-contents",contentSelector:".main-content",headingSelector:"h1, h2, h3",hasInnerContainers:!0,scrollContainer:".main-content",headingsOffset:130,onClick:(...e)=>{hideMobileMenu(),bringLinkToView(...e)},includeHtml:!0})</script></body></html>
