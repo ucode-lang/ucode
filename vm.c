@@ -18,8 +18,11 @@
 #include <math.h>
 #include <errno.h>
 #include <limits.h>
+#include <stddef.h>
 #include <fcntl.h>
 #include <unistd.h>
+#include <sched.h>
+#include <pthread.h>
 
 #include "ucode/internal/vm.h" /* ISA: I_*, uc_vm_insn_t, __insns */
 #include "ucode/internal/program.h"
@@ -167,38 +170,511 @@ uc_vm_alloc_global_scope(uc_vm_t *vm)
 static void
 uc_vm_output_exception(uc_vm_t *vm, uc_exception_t *ex);
 
+typedef struct {
+	uc_vm_t *vm;
+	pthread_t thread;
+	uc_signal_set_declare(handler_mask);
+	uc_signal_set_declare(ignore_mask);
+	uc_signal_set_declare(forward_mask);
+} uc_signal_vm_t;
+
+typedef struct {
+	size_t capacity;
+	uc_signal_vm_t vms[];
+} uc_signal_registry_t;
+
+static struct {
+	int lock;
+	int readers;
+	uc_signal_registry_t *vms;
+} uc_signal_registry;
+
+static void uc_vm_signal_handler(int sig);
+
+static size_t
+uc_signal_registry_grow(size_t capacity)
+{
+	return capacity ? capacity * 2 : 4;
+}
+
+static uc_signal_registry_t *
+uc_signal_registry_new(size_t capacity)
+{
+	uc_signal_registry_t *registry =
+		xalloc(sizeof(*registry) + capacity * sizeof(uc_signal_vm_t));
+
+	registry->capacity = capacity;
+
+	return registry;
+}
+
+static uc_signal_registry_t *
+uc_signal_registry_clone(uc_signal_registry_t *curr, size_t capacity)
+{
+	uc_signal_registry_t *next = uc_signal_registry_new(capacity);
+	size_t i, j;
+
+	if (curr) {
+		for (i = 0; i < curr->capacity; i++) {
+			/* vm, thread and the disposition masks are immutable
+			 * while the registry lock is held. */
+			memcpy(&next->vms[i], &curr->vms[i],
+			       offsetof(uc_signal_vm_t, forward_mask));
+
+			/* The signal handler may update forward markers concurrently. */
+			for (j = 0; j < UC_SIGNAL_SET_WORDS; j++)
+				next->vms[i].forward_mask[j] = __atomic_load_n(
+					&curr->vms[i].forward_mask[j], __ATOMIC_SEQ_CST);
+		}
+	}
+
+	return next;
+}
+
+static size_t
+uc_signal_registry_vm_index(uc_signal_registry_t *registry, uc_vm_t *vm)
+{
+	size_t i;
+
+	if (!registry)
+		return SIZE_MAX;
+
+	for (i = 0; i < registry->capacity; i++)
+		if (registry->vms[i].vm == vm)
+			return i;
+
+	return SIZE_MAX;
+}
+
+static size_t
+uc_signal_registry_free_index(uc_signal_registry_t *registry)
+{
+	size_t i;
+
+	if (!registry)
+		return SIZE_MAX;
+
+	for (i = 0; i < registry->capacity; i++)
+		if (registry->vms[i].vm == NULL)
+			return i;
+
+	return SIZE_MAX;
+}
+
+static size_t
+uc_signal_registry_ensure_vm(uc_signal_registry_t *curr, uc_vm_t *vm,
+                             uc_signal_registry_t **next)
+{
+	size_t capacity = curr ? curr->capacity : 4;
+	size_t index = uc_signal_registry_vm_index(curr, vm);
+
+	if (index == SIZE_MAX)
+		index = uc_signal_registry_free_index(curr);
+
+	if (index == SIZE_MAX) {
+		if (!curr) {
+			index = 0;
+		}
+		else {
+			index = capacity;
+			capacity = uc_signal_registry_grow(capacity);
+		}
+	}
+
+	*next = uc_signal_registry_clone(curr, capacity);
+	(*next)->vms[index].vm = vm;
+	(*next)->vms[index].thread = pthread_self();
+
+	return index;
+}
+
+static void
+uc_signal_registry_clear_index(uc_signal_registry_t *registry, size_t index)
+{
+	memset(&registry->vms[index], 0, sizeof(uc_signal_vm_t));
+}
+
+static bool
+uc_signal_registry_has_handler(uc_signal_registry_t *registry, int signo)
+{
+	size_t i;
+
+	if (!registry)
+		return false;
+
+	for (i = 0; i < registry->capacity; i++)
+		if (registry->vms[i].vm &&
+		    uc_signal_set_contains(registry->vms[i].handler_mask, signo))
+			return true;
+
+	return false;
+}
+
+static void
+uc_signal_lock(void)
+{
+	while (__atomic_exchange_n(&uc_signal_registry.lock, 1, __ATOMIC_ACQUIRE))
+		sched_yield();
+}
+
+static void
+uc_signal_unlock(void)
+{
+	__atomic_store_n(&uc_signal_registry.lock, 0, __ATOMIC_RELEASE);
+}
+
+static void
+uc_signal_wait_readers(void)
+{
+	while (__atomic_load_n(&uc_signal_registry.readers, __ATOMIC_SEQ_CST) != 0)
+		sched_yield();
+}
+
+static void
+uc_signal_registry_publish(uc_signal_registry_t *curr,
+                           uc_signal_registry_t *next)
+{
+	__atomic_store_n(&uc_signal_registry.vms, next, __ATOMIC_SEQ_CST);
+	uc_signal_wait_readers();
+	free(curr);
+}
+
+static bool
+uc_signal_apply_disposition(uc_signal_registry_t *registry, int signo)
+{
+	struct sigaction sa = { 0 };
+	bool has_handler = false, has_ignore = false;
+	size_t i;
+
+	for (i = 0; registry && i < registry->capacity; i++) {
+		uc_vm_t *vm = registry->vms[i].vm;
+
+		if (!vm)
+			continue;
+
+		if (uc_signal_set_contains(registry->vms[i].handler_mask, signo)) {
+			has_handler = true;
+			break;
+		}
+
+		if (uc_signal_set_contains(registry->vms[i].ignore_mask, signo))
+			has_ignore = true;
+	}
+
+	if (has_handler)
+		return true;
+
+	/* Non-callable dispositions are coalesced process-wide state. Any VM
+	 * requesting SIG_IGN makes it authoritative; SIG_DFL is the fallback
+	 * when no ignore request remains. */
+	if (has_ignore)
+		sa.sa_handler = SIG_IGN;
+	else
+		sa.sa_handler = SIG_DFL;
+
+	sa.sa_flags = SA_RESTART | SA_ONSTACK;
+	sigemptyset(&sa.sa_mask);
+
+	return sigaction(signo, &sa, NULL) == 0;
+}
+
+static bool
+uc_signal_install_dispatcher(int sig)
+{
+	struct sigaction sa = { 0 };
+
+	sa.sa_handler = uc_vm_signal_handler;
+	sa.sa_flags = SA_RESTART | SA_ONSTACK;
+	sigemptyset(&sa.sa_mask);
+
+	return sigaction(sig, &sa, NULL) == 0;
+}
+
+/* sigaction() is process-wide. The dispatcher scans the VM slots and records
+ * the coalesced "signal occurred" bit in each VM whose handler mask contains
+ * the signal, waking each VM's self-pipe. It never runs ucode-level handlers
+ * in signal context.
+ *
+ * A signal may be delivered to a thread that owns no VM. The originating
+ * handler raises the signal in every subscribing VM and forwards the signal
+ * with pthread_kill() to the other VM threads, so blocking system calls in
+ * those threads are interrupted as well. The target handler sees the
+ * per-slot forward marker and only wakes its thread; it does not raise the
+ * signal again, which avoids duplicate callbacks. */
 static void
 uc_vm_signal_handler(int sig)
 {
-	uc_vm_t *vm = uc_thread_context_get()->signal_handler_vm;
+	int saved_errno = errno;
+	uc_signal_registry_t *registry;
+	pthread_t self = pthread_self();
+	bool forwarded = false;
+	size_t i, j;
 
-	assert(vm);
+	if (sig <= 0 || sig >= UC_SYSTEM_SIGNAL_COUNT)
+		return;
 
-	uc_vm_signal_raise(vm, sig);
+	__atomic_add_fetch(&uc_signal_registry.readers, 1, __ATOMIC_SEQ_CST);
+	registry = __atomic_load_n(&uc_signal_registry.vms, __ATOMIC_SEQ_CST);
+
+	if (registry) {
+		/* Detect and clear a forwarded wakeup for this thread. */
+		for (i = 0; i < registry->capacity; i++) {
+			uc_vm_t *vm = registry->vms[i].vm;
+			uint64_t old;
+
+			if (!vm || registry->vms[i].thread != self)
+				continue;
+
+			old = __atomic_fetch_and(
+				&registry->vms[i].forward_mask[UC_SIGNAL_SET_WORD(sig)],
+				~UC_SIGNAL_SET_BIT(sig), __ATOMIC_SEQ_CST);
+
+			if (old & UC_SIGNAL_SET_BIT(sig))
+				forwarded = true;
+		}
+
+		if (!forwarded) {
+			/* Raise the signal in every VM subscribing to it. */
+			for (i = 0; i < registry->capacity; i++) {
+				uc_vm_t *vm = registry->vms[i].vm;
+
+				if (vm && uc_signal_set_contains(registry->vms[i].handler_mask, sig))
+					uc_vm_signal_raise(vm, sig);
+			}
+
+			/* Forward to every other VM thread, once per thread. */
+			for (i = 0; i < registry->capacity; i++) {
+				uc_vm_t *vm = registry->vms[i].vm;
+				pthread_t target = registry->vms[i].thread;
+				bool seen = false;
+
+				if (!vm || target == self ||
+				    !uc_signal_set_contains(registry->vms[i].handler_mask, sig))
+					continue;
+
+				for (j = 0; j < i; j++) {
+					if (registry->vms[j].vm &&
+					    registry->vms[j].thread == target &&
+					    uc_signal_set_contains(registry->vms[j].handler_mask, sig)) {
+						seen = true;
+						break;
+					}
+				}
+
+				if (seen)
+					continue;
+
+				for (j = 0; j < registry->capacity; j++) {
+					uc_vm_t *v = registry->vms[j].vm;
+
+					if (v && registry->vms[j].thread == target &&
+					    uc_signal_set_contains(registry->vms[j].handler_mask, sig))
+						__atomic_fetch_or(
+							&registry->vms[j].forward_mask[UC_SIGNAL_SET_WORD(sig)],
+							UC_SIGNAL_SET_BIT(sig), __ATOMIC_SEQ_CST);
+				}
+
+				pthread_kill(target, sig);
+			}
+		}
+	}
+
+	__atomic_sub_fetch(&uc_signal_registry.readers, 1, __ATOMIC_SEQ_CST);
+	errno = saved_errno;
+}
+
+static bool
+uc_vm_signal_subscribe(uc_vm_t *vm, int sig)
+{
+	uc_signal_registry_t *curr, *next;
+	size_t index;
+
+	uc_signal_lock();
+
+	curr = __atomic_load_n(&uc_signal_registry.vms, __ATOMIC_SEQ_CST);
+
+	if (!uc_signal_registry_has_handler(curr, sig) &&
+	    !uc_signal_install_dispatcher(sig)) {
+		uc_signal_unlock();
+		return false;
+	}
+
+	index = uc_signal_registry_ensure_vm(curr, vm, &next);
+
+	uc_signal_set_add(next->vms[index].handler_mask, sig);
+	uc_signal_set_remove(next->vms[index].ignore_mask, sig);
+
+	uc_signal_registry_publish(curr, next);
+
+	uc_signal_unlock();
+
+	return true;
+}
+
+static bool
+uc_vm_signal_ignore_add(uc_vm_t *vm, int sig)
+{
+	uc_signal_registry_t *curr, *next;
+	size_t index;
+
+	uc_signal_lock();
+
+	curr = __atomic_load_n(&uc_signal_registry.vms, __ATOMIC_SEQ_CST);
+
+	index = uc_signal_registry_ensure_vm(curr, vm, &next);
+
+	uc_signal_set_remove(next->vms[index].handler_mask, sig);
+	uc_signal_set_add(next->vms[index].ignore_mask, sig);
+
+	if (!uc_signal_registry_has_handler(next, sig) &&
+	    !uc_signal_apply_disposition(next, sig)) {
+		free(next);
+		uc_signal_unlock();
+		return false;
+	}
+
+	uc_signal_registry_publish(curr, next);
+
+	uc_signal_unlock();
+
+	return true;
+}
+
+static bool
+uc_vm_signal_set_default(uc_vm_t *vm, int sig)
+{
+	uc_signal_registry_t *curr, *next;
+	size_t index;
+
+	uc_signal_lock();
+
+	curr = __atomic_load_n(&uc_signal_registry.vms, __ATOMIC_SEQ_CST);
+
+	index = uc_signal_registry_vm_index(curr, vm);
+
+	if (index == SIZE_MAX) {
+		if (!uc_signal_registry_has_handler(curr, sig))
+			uc_signal_apply_disposition(curr, sig);
+
+		uc_signal_unlock();
+		return true;
+	}
+
+	next = uc_signal_registry_clone(curr, curr->capacity);
+
+	uc_signal_set_remove(next->vms[index].handler_mask, sig);
+	uc_signal_set_remove(next->vms[index].ignore_mask, sig);
+
+	if (uc_signal_set_empty(next->vms[index].handler_mask) &&
+	    uc_signal_set_empty(next->vms[index].ignore_mask))
+		uc_signal_registry_clear_index(next, index);
+
+	if (!uc_signal_registry_has_handler(next, sig) &&
+	    !uc_signal_apply_disposition(next, sig)) {
+		free(next);
+		uc_signal_unlock();
+		return false;
+	}
+
+	uc_signal_registry_publish(curr, next);
+
+	uc_signal_unlock();
+
+	return true;
+}
+
+static void
+uc_vm_signal_remove_all(uc_vm_t *vm)
+{
+	uc_signal_set_declare(affected) = { 0 };
+	uc_signal_registry_t *curr, *next;
+	size_t index, i;
+
+	uc_signal_lock();
+
+	curr = __atomic_load_n(&uc_signal_registry.vms, __ATOMIC_SEQ_CST);
+
+	index = uc_signal_registry_vm_index(curr, vm);
+
+	if (index == SIZE_MAX) {
+		uc_signal_unlock();
+		return;
+	}
+
+	for (i = 0; i < UC_SIGNAL_SET_WORDS; i++)
+		affected[i] = curr->vms[index].handler_mask[i] |
+		              curr->vms[index].ignore_mask[i];
+
+	next = uc_signal_registry_clone(curr, curr->capacity);
+	uc_signal_registry_clear_index(next, index);
+
+	uc_signal_registry_publish(curr, next);
+
+	uc_signal_set_foreach(affected, sig)
+		if (!uc_signal_registry_has_handler(next, sig))
+			uc_signal_apply_disposition(next, sig);
+
+	uc_signal_unlock();
+}
+
+uc_value_t *
+uc_vm_signal_set_handler(uc_vm_t *vm, int sig, uc_value_t *handler)
+{
+	const char *str;
+	bool ok = false;
+
+	uc_vm_signal_handlers_ensure(vm);
+
+	if (!vm->signal.handler)
+		return NULL;
+
+	if (ucv_is_callable(handler)) {
+		if (!uc_vm_signal_subscribe(vm, sig))
+			return NULL;
+
+		ucv_array_set(vm->signal.handler, sig, ucv_get(handler));
+
+		return ucv_get(handler);
+	}
+
+	if (ucv_type(handler) != UC_STRING)
+		return NULL;
+
+	str = ucv_string_get(handler);
+
+	if (!strcmp(str, "ignore"))
+		ok = uc_vm_signal_ignore_add(vm, sig);
+	else if (!strcmp(str, "default"))
+		ok = uc_vm_signal_set_default(vm, sig);
+
+	if (!ok)
+		return NULL;
+
+	ucv_array_set(vm->signal.handler, sig, ucv_get(handler));
+
+	return ucv_get(handler);
 }
 
 /* Actually wire up the self-pipe/handler array/sigaction template needed
- * for ucode-level signal() callbacks to work, independent of whether the
- * embedding host opted into this via config->setup_signal_handlers. Safe
- * to call more than once (a no-op once already set up for this thread). */
+ * for ucode-level signal() callbacks to work. Safe to call more than once
+ * per VM; each VM has its own pipe and handler array. */
 void
 uc_vm_signal_handlers_ensure(uc_vm_t *vm)
 {
-	uc_thread_context_t *tctx = uc_thread_context_get();
-
-	if (tctx->signal_handler_vm)
+	if (vm->signal.sigpipe[0] >= 0)
 		return;
 
-	if (pipe2(vm->signal.sigpipe, O_CLOEXEC | O_NONBLOCK) != 0)
+	if (pipe2(vm->signal.sigpipe, O_CLOEXEC | O_NONBLOCK) != 0) {
+		vm->signal.sigpipe[0] = -1;
+		vm->signal.sigpipe[1] = -1;
 		return;
+	}
 
 	vm->signal.handler = ucv_array_new_length(vm, UC_SYSTEM_SIGNAL_COUNT);
 
 	vm->signal.sa.sa_handler = uc_vm_signal_handler;
 	vm->signal.sa.sa_flags = SA_RESTART | SA_ONSTACK;
 	sigemptyset(&vm->signal.sa.sa_mask);
-
-	tctx->signal_handler_vm = vm;
 }
 
 static void
@@ -218,19 +694,9 @@ uc_vm_signal_handlers_setup(uc_vm_t *vm)
 static void
 uc_vm_signal_handlers_reset(uc_vm_t *vm)
 {
-	uc_thread_context_t *tctx = uc_thread_context_get();
-	struct sigaction sa = { 0 };
-	size_t i, signo;
+	size_t i;
 
-	if (vm != tctx->signal_handler_vm)
-		return;
-
-	sa.sa_handler = SIG_DFL;
-	sigemptyset(&sa.sa_mask);
-
-	for (signo = 0; signo < ucv_array_length(vm->signal.handler); signo++)
-		if (ucv_is_callable(ucv_array_get(vm->signal.handler, signo)))
-			sigaction(signo, &sa, NULL);
+	uc_vm_signal_remove_all(vm);
 
 	for (i = 0; i < ARRAY_SIZE(vm->signal.sigpipe); i++) {
 		if (vm->signal.sigpipe[i] > STDERR_FILENO)
@@ -238,8 +704,6 @@ uc_vm_signal_handlers_reset(uc_vm_t *vm)
 
 		vm->signal.sigpipe[i] = -1;
 	}
-
-		tctx->signal_handler_vm = NULL;
 }
 
 void uc_vm_break_init(uc_vm_t *vm)
@@ -3396,9 +3860,10 @@ uc_vm_signal_dispatch(uc_vm_t *vm)
 {
 	uc_exception_type_t ex;
 	uc_value_t *handler;
-	uint64_t mask;
+	uint64_t bits, mask;
 	size_t i, j;
-	int sig, rv;
+	char drain[64];
+	int sig, rv, saved_errno;
 
 	/* Check whether the signal self-pipe was actually set up, rather than
 	 * re-checking config->setup_signal_handlers directly: the pipe may
@@ -3408,21 +3873,28 @@ uc_vm_signal_dispatch(uc_vm_t *vm)
 	if (vm->signal.sigpipe[0] < 0)
 		return EXCEPTION_NONE;
 
+	/* Drain the wakeup pipe. The raised bitmap is the authoritative state. */
+	saved_errno = errno;
+	do {
+		rv = read(vm->signal.sigpipe[0], drain, sizeof(drain));
+	} while (rv > 0 || (rv == -1 && errno == EINTR));
+	errno = saved_errno;
+
 	for (i = 0; i < ARRAY_SIZE(vm->signal.raised); i++) {
-		if (!vm->signal.raised[i])
+		bits = __atomic_exchange_n(&vm->signal.raised[i], 0, __ATOMIC_SEQ_CST);
+
+		if (!bits)
 			continue;
 
-		do {
-			rv = read(vm->signal.sigpipe[0], &sig, sizeof(sig));
-		} while (rv > 0 || (rv == -1 && errno == EINTR));
-
 		for (j = 0; j < 64; j++) {
-			mask = 1ull << j;
+			sig = i * 64 + j + 1;
 
-			if (vm->signal.raised[i] & mask) {
-				vm->signal.raised[i] &= ~mask;
+			if (sig >= UC_SYSTEM_SIGNAL_COUNT)
+				break;
 
-				sig = i * 64 + j;
+			mask = UC_SIGNAL_SET_BIT(sig);
+
+			if (bits & mask) {
 				handler = ucv_array_get(vm->signal.handler, sig);
 
 				if (ucv_is_callable(handler)) {
@@ -4020,9 +4492,11 @@ uc_vm_signal_raise(uc_vm_t *vm, int signo)
 	if (signo <= 0 || signo >= UC_SYSTEM_SIGNAL_COUNT)
 		return;
 
-	vm->signal.raised[signo / 64] |= (1ull << (signo % 64));
+	__atomic_fetch_or(&vm->signal.raised[UC_SIGNAL_SET_WORD(signo)],
+	                  UC_SIGNAL_SET_BIT(signo), __ATOMIC_SEQ_CST);
 
-	if (write(vm->signal.sigpipe[1], &signum, sizeof(signum)) == -1) {}
+	if (vm->signal.sigpipe[1] >= 0 &&
+	    write(vm->signal.sigpipe[1], &signum, sizeof(signum)) == -1) {}
 }
 
 int

@@ -6212,21 +6212,29 @@ uc_callfunc(uc_vm_t *vm, size_t nargs)
  * value, this function configures a new process signal handler.
  *
  * When invoked with one argument, a signal specification, this function returns
- * the currently configured handler for the given signal.
+ * the currently configured handler for the given signal. If no handler was
+ * installed for the VM, the inherited process disposition is reported:
+ * `"ignore"` for `SIG_IGN` and `"default"` for `SIG_DFL`.
  *
  * The signal specification might either be an integer signal number or a string
  * value containing a signal name (with or without "SIG" prefix). Signal names
  * are treated case-insensitively.
  *
  * The signal handler might be either a callable function value or one of the
- * two special string values `"ignore"` and `"default"`. Passing `"ignore"` will
- * mask the given process signal while `"default"` will restore the operating
- * systems default behaviour for the given signal.
+ * two special string values `"ignore"` and `"default"`. Passing `"ignore"`
+ * requests that the given process signal be masked; passing `"default"`
+ * removes this VM's ignore request. Non-callable dispositions are coalesced
+ * process-wide state: if any VM still requests `"ignore"`, the process
+ * disposition remains `SIG_IGN`; otherwise it is `SIG_DFL`.
  *
  * In case a callable handler function is provided, it is invoked at the
- * earliest  opportunity after receiving the corresponding signal from the
+ * earliest opportunity after receiving the corresponding signal from the
  * operating system. The invoked function will receive a single argument, the
- * number of the signal it is invoked for.
+ * number of the signal it is invoked for. Callable handlers are per-VM
+ * subscriptions: the kernel dispatcher records the signal for every VM that
+ * subscribes to it, and each VM independently invokes its own handler. If the
+ * kernel delivers the signal to a thread without a VM, the dispatcher forwards
+ * it to the VM threads so that blocking system calls in them are interrupted.
  *
  * Note that within the ucode VM, process signals are not immediately delivered,
  * instead the VM keeps track of received signals and delivers them to the ucode
@@ -6313,6 +6321,12 @@ uc_signal(uc_vm_t *vm, size_t nargs)
 
 	/* Query current signal handler state */
 	if (nargs < 2) {
+		uc_value_t *handler = ucv_array_get(vm->signal.handler, sig);
+
+		if (handler)
+			return ucv_get(handler);
+
+		/* No per-VM request: report the inherited process disposition. */
 		if (sigaction(sig, NULL, &sa) != 0)
 			return NULL;
 
@@ -6322,39 +6336,21 @@ uc_signal(uc_vm_t *vm, size_t nargs)
 		if (sa.sa_handler == SIG_DFL)
 			return ucv_string_new("default");
 
-		return ucv_get(ucv_array_get(vm->signal.handler, sig));
+		return NULL;
 	}
 
 	/* Install new signal handler */
 	if (ucv_type(sighandler) == UC_STRING) {
 		sigstr = ucv_string_get(sighandler);
 
-		sa.sa_flags = SA_ONSTACK | SA_RESTART;
-		sigemptyset(&sa.sa_mask);
-
-		if (!strcmp(sigstr, "ignore"))
-			sa.sa_handler = SIG_IGN;
-		else if (!strcmp(sigstr, "default"))
-			sa.sa_handler = SIG_DFL;
-		else
+		if (strcmp(sigstr, "ignore") && strcmp(sigstr, "default"))
 			return NULL;
-
-		if (sigaction(sig, &sa, NULL) != 0)
-			return NULL;
-
-		ucv_array_set(vm->signal.handler, sig, NULL);
 	}
-	else if (ucv_is_callable(sighandler)) {
-		if (sigaction(sig, &vm->signal.sa, NULL) != 0)
-			return NULL;
-
-		ucv_array_set(vm->signal.handler, sig, ucv_get(sighandler));
-	}
-	else {
+	else if (!ucv_is_callable(sighandler)) {
 		return NULL;
 	}
 
-	return ucv_get(sighandler);
+	return uc_vm_signal_set_handler(vm, sig, sighandler);
 }
 
 

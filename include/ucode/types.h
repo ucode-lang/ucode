@@ -282,7 +282,7 @@ struct uc_vm {
 	uc_exception_handler_t *exhandler;
 	FILE *output;
 	struct {
-		uint64_t raised[((UC_SYSTEM_SIGNAL_COUNT + 63) & ~63) / 64];
+		uc_signal_set_declare(raised);
 		uc_value_t *handler;
 		struct sigaction sa;
 		int sigpipe[2];

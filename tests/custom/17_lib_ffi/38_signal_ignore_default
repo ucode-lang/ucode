@@ -1,0 +1,30 @@
+Non-callable signal dispositions are per-VM state, and an explicit `default`
+removes this VM's `ignore` request.
+
+-- Testcase --
+{%
+function handler(signo) { return signo; }
+
+print(signal('USR1', handler) == handler, "\n");
+print(signal('USR1', 'ignore'), "\n");
+print(signal('USR1'), "\n");
+print(signal('USR1', 'default'), "\n");
+print(signal('USR1'), "\n");
+print(signal('USR1', handler) == handler, "\n");
+print(signal('USR1') == handler, "\n");
+%}
+-- End --
+
+-- Expect stdout --
+true
+ignore
+ignore
+default
+default
+true
+true
+-- End --
+
+-- Platform --
+Linux
+-- End --

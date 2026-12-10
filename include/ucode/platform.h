@@ -18,13 +18,73 @@
 #define UCODE_PLATFORM_H
 
 #include <signal.h>
+#include <stdbool.h>
+#include <stdint.h>
 
-#ifdef NSIG
+#if defined(NSIG)
 # define UC_SYSTEM_SIGNAL_COUNT NSIG
-#else
+#elif defined(_SIGMAX)
 # define UC_SYSTEM_SIGNAL_COUNT (_SIGMAX + 1)
+#else
+# define UC_SYSTEM_SIGNAL_COUNT 65
 #endif
 
 extern const char *uc_system_signal_names[];
+
+/* Signal bitmap helpers. Signal numbers are 1..UC_SYSTEM_SIGNAL_COUNT-1;
+ * signal 0 is not a signal. Bitmaps are offset by one so 64 signals fit
+ * into a single uint64_t on Linux/macOS/most BSDs. */
+#define UC_SIGNAL_SET_WORDS \
+	(((UC_SYSTEM_SIGNAL_COUNT - 1 + 63) & ~63) / 64)
+
+#define UC_SIGNAL_SET_WORD(signo) (((signo) - 1) / 64)
+#define UC_SIGNAL_SET_BIT(signo)  (1ull << (((signo) - 1) % 64))
+
+#define uc_signal_set_declare(name) \
+	uint64_t name[UC_SIGNAL_SET_WORDS]
+
+static inline bool
+uc_signal_set_contains(const uint64_t *set, int signo)
+{
+	if (signo <= 0 || signo >= UC_SYSTEM_SIGNAL_COUNT)
+		return false;
+
+	return set[UC_SIGNAL_SET_WORD(signo)] & UC_SIGNAL_SET_BIT(signo);
+}
+
+static inline void
+uc_signal_set_add(uint64_t *set, int signo)
+{
+	if (signo <= 0 || signo >= UC_SYSTEM_SIGNAL_COUNT)
+		return;
+
+	set[UC_SIGNAL_SET_WORD(signo)] |= UC_SIGNAL_SET_BIT(signo);
+}
+
+static inline void
+uc_signal_set_remove(uint64_t *set, int signo)
+{
+	if (signo <= 0 || signo >= UC_SYSTEM_SIGNAL_COUNT)
+		return;
+
+	set[UC_SIGNAL_SET_WORD(signo)] &= ~UC_SIGNAL_SET_BIT(signo);
+}
+
+static inline bool
+uc_signal_set_empty(const uint64_t *set)
+{
+	size_t i;
+
+	for (i = 0; i < UC_SIGNAL_SET_WORDS; i++)
+		if (set[i])
+			return false;
+
+	return true;
+}
+
+#define uc_signal_set_foreach(set, signo) \
+	for (int signo = 1; signo < UC_SYSTEM_SIGNAL_COUNT; signo++) \
+		if (uc_signal_set_contains(set, signo))
+
 
 #endif /* UCODE_PLATFORM_H */

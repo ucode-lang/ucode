@@ -20,6 +20,7 @@
 #define UCODE_INTERNAL_VM_H
 
 #include "ucode/vm.h"
+#include "ucode/internal/util.h"
 
 #define __insns \
 __insn(NOOP) \
@@ -114,5 +115,8 @@ uc_vm_is_strict(uc_vm_t *vm)
 {
 	return (vm->callframes.count && uc_vector_last(&vm->callframes)->strict);
 }
+
+__hidden uc_value_t *uc_vm_signal_set_handler(uc_vm_t *vm, int sig,
+                                              uc_value_t *handler);
 
 #endif /* UCODE_INTERNAL_VM_H */
