@@ -13,3 +13,17 @@
    fun:inet_pton6
    fun:__inet_pton_length
 }
+
+# pthread_create() allocates thread TLS via glibc's allocate_dtv(); when a
+# thread is cancelled before it fully unwinds, valgrind reports the TLS block
+# as "possibly lost". That is a false positive for this test.
+{
+   pthread_create_tls_possibly_lost
+   Memcheck:Leak
+   match-leak-kinds: possible
+   fun:calloc
+   fun:allocate_dtv
+   fun:_dl_allocate_tls
+   fun:allocate_stack
+   fun:pthread_create*
+}
