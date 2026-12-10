@@ -3449,7 +3449,7 @@ ucv_from_json(uc_vm_t *vm, json_object *jso)
 
 		return &arr->header;
 		*/
-		uv = ucv_array_new(vm);
+		uv = ucv_array_new_length(vm, json_object_array_length(jso));
 
 		for (i = 0; i < json_object_array_length(jso); i++) {
 			item = ucv_from_json(vm, json_object_array_get_idx(jso, i));

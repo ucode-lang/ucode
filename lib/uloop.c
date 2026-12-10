@@ -2227,7 +2227,7 @@ uc_uloop_task(uc_vm_t *vm, size_t nargs)
 	uloop_process_add(&task->process);
 	uc_uloop_cb_pin(&task->cb);
 
-	cbs = ucv_array_new(NULL);
+	cbs = ucv_array_new_length(NULL, 2);
 	ucv_array_set(cbs, 0, ucv_get(output_cb));
 	ucv_array_set(cbs, 1, ucv_get(input_cb));
 	ucv_resource_value_set(task->cb.obj, 1, cbs);

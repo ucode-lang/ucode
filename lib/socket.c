@@ -3631,7 +3631,7 @@ uc_socket_pair(uc_vm_t *vm, size_t nargs)
 	}
 #endif
 
-	res = ucv_array_new(vm);
+	res = ucv_array_new_length(vm, 2);
 	ucv_array_set(res, 0, ucv_socket_new(vm, sockfds[0]));
 	ucv_array_set(res, 1, ucv_socket_new(vm, sockfds[1]));
 	ok_return(res);

@@ -180,7 +180,7 @@ uc_serial_attr(uc_vm_t *vm, size_t nargs)
 	ucv_object_add(rv, "ispeed", ucv_uint64_new(cfgetispeed(&t)));
 	ucv_object_add(rv, "ospeed", ucv_uint64_new(cfgetospeed(&t)));
 
-	cc = ucv_array_new(vm);
+	cc = ucv_array_new_length(vm, NCCS);
 
 	for (i = 0; i < NCCS; i++)
 		ucv_array_push(cc, ucv_uint64_new(t.c_cc[i]));

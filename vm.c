@@ -143,7 +143,7 @@ uc_vm_alloc_global_scope(uc_vm_t *vm)
 	scope = ucv_object_new(vm);
 
 	/* build default require() search path */
-	arr = ucv_array_new(vm);
+	arr = ucv_array_new_length(vm, vm->config->module_search_path.count);
 
 	for (i = 0; i < vm->config->module_search_path.count; i++)
 		ucv_array_push(arr, ucv_string_new(vm->config->module_search_path.entries[i]));

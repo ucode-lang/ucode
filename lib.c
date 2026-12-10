@@ -1374,7 +1374,7 @@ uc_keys(uc_vm_t *vm, size_t nargs)
 	if (ucv_type(obj) != UC_OBJECT)
 		return NULL;
 
-	arr = ucv_array_new(vm);
+	arr = ucv_array_new_length(vm, ucv_object_length(obj));
 
 	ucv_object_foreach_uv(obj, key, val)
 		if (ucv_type(key) == UC_STRING)
@@ -1492,7 +1492,7 @@ uc_map(uc_vm_t *vm, size_t nargs)
 	if (ucv_type(obj) != UC_ARRAY)
 		return NULL;
 
-	arr = ucv_array_new(vm);
+	arr = ucv_array_new_length(vm, ucv_array_length(obj));
 	uc_vm_stack_push(vm, ucv_get(arr));
 
 	for (arrlen = ucv_array_length(obj), arridx = 0; arridx < arrlen; arridx++) {
@@ -1653,7 +1653,7 @@ uc_reverse(uc_vm_t *vm, size_t nargs)
 		if (!assert_mutable_array(vm, obj))
 			return NULL;
 
-		rv = ucv_array_new(vm);
+		rv = ucv_array_new_length(vm, ucv_array_length(obj));
 
 		for (arridx = ucv_array_length(obj); arridx > 0; arridx--)
 			ucv_array_push(rv, ucv_get(ucv_array_get(obj, arridx - 1)));
@@ -2025,7 +2025,7 @@ uc_slice(uc_vm_t *vm, size_t nargs)
 		end = len;
 	}
 
-	res = ucv_array_new(vm);
+	res = ucv_array_new_length(vm, off < end ? end - off : 0);
 
 	while (off < end)
 		ucv_array_push(res, ucv_get(ucv_array_get(arr, off++)));
@@ -2406,7 +2406,7 @@ uc_values(uc_vm_t *vm, size_t nargs)
 	if (ucv_type(obj) != UC_OBJECT)
 		return NULL;
 
-	arr = ucv_array_new(vm);
+	arr = ucv_array_new_length(vm, ucv_object_length(obj));
 
 	ucv_object_foreach(obj, key, val) {
 		(void)key;
@@ -3300,7 +3300,7 @@ uc_iptoarr(uc_vm_t *vm, size_t nargs)
 		return NULL;
 
 	if (inet_pton(AF_INET6, ucv_string_get(ip), &a)) {
-		res = ucv_array_new(vm);
+		res = ucv_array_new_length(vm, 16);
 
 		for (i = 0; i < 16; i++)
 			ucv_array_push(res, ucv_int64_new(a.in6.s6_addr[i]));
@@ -3308,7 +3308,7 @@ uc_iptoarr(uc_vm_t *vm, size_t nargs)
 		return res;
 	}
 	else if (inet_pton(AF_INET, ucv_string_get(ip), &a)) {
-		res = ucv_array_new(vm);
+		res = ucv_array_new_length(vm, 4);
 
 		ucv_array_push(res, ucv_int64_new(a.u8[0]));
 		ucv_array_push(res, ucv_int64_new(a.u8[1]));
@@ -3466,7 +3466,7 @@ uc_match(uc_vm_t *vm, size_t nargs)
 		if (!ucv_regexp_exec(pattern, p, nmatch, pmatch, eflags))
 			break;
 
-		m = ucv_array_new(vm);
+		m = ucv_array_new_length(vm, nsub);
 
 		for (i = 0; i < nsub; i++) {
 			if (pmatch[i].rm_so != -1)
@@ -5895,7 +5895,7 @@ uc_clock(uc_vm_t *vm, size_t nargs)
 	if (clock_gettime(id, &ts) == -1)
 		return NULL;
 
-	res = ucv_array_new(vm);
+	res = ucv_array_new_length(vm, 2);
 
 	ucv_array_set(res, 0, ucv_int64_new((int64_t)ts.tv_sec));
 	ucv_array_set(res, 1, ucv_int64_new((int64_t)ts.tv_nsec));
