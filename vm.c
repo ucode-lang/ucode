@@ -1941,11 +1941,11 @@ uc_vm_value_bitop(uc_vm_t *vm, uc_vm_insn_t operation, uc_value_t *value, uc_val
 	if (n1 < 0 || n2 < 0) {
 		switch (operation) {
 		case I_LSHIFT:
-			rv = ucv_int64_new(n1 << n2);
+			rv = ucv_int64_new((int64_t)((uint64_t)n1 << ((uint64_t)n2 % (sizeof(uint64_t) * CHAR_BIT))));
 			break;
 
 		case I_RSHIFT:
-			rv = ucv_int64_new(n1 >> n2);
+			rv = ucv_int64_new(n1 >> ((uint64_t)n2 % (sizeof(uint64_t) * CHAR_BIT)));
 			break;
 
 		case I_BAND:
