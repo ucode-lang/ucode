@@ -1,0 +1,31 @@
+Querying a signal without a per-VM handler reports the inherited process
+disposition. A process started with `nohup` inherits SIG_IGN; here the
+disposition is installed through the FFI instead.
+
+-- Testcase --
+{%
+import * as ffi from 'ffi';
+
+// SIGTERM is 15 on every Linux architecture. SIG_IGN is the function pointer
+// value 1 on the usual ABIs.
+let c_signal = ffi.C.wrap('void *signal(int, void *)');
+let sig_ign = ffi.cast('void *', ffi.ctype('int', 1));
+
+// C signal() returns the previous disposition; SIG_DFL is NULL on success.
+c_signal(15, sig_ign);
+
+print(signal('TERM'), "\n");
+print(signal('TERM', 'default'), "\n");
+print(signal('TERM'), "\n");
+%}
+-- End --
+
+-- Expect stdout --
+ignore
+default
+default
+-- End --
+
+-- Platform --
+Linux
+-- End --

@@ -139,9 +139,6 @@ struct uc_program {
 /* TLS data (internal) */
 
 typedef struct {
-	/* VM owning installed signal handlers */
-	uc_vm_t *signal_handler_vm;
-
 	/* Reference counter of this thread context for deallocation purposes */
 	size_t refcount;
 } uc_thread_context_t;

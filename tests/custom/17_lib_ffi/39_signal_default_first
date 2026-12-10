@@ -1,0 +1,18 @@
+An explicit `default` must work as the first signal() call of a process,
+before any VM subscribed to a signal or ignored one.
+
+-- Testcase --
+{%
+print(signal('USR1', 'default'), "\n");
+print(signal('USR1'), "\n");
+%}
+-- End --
+
+-- Expect stdout --
+default
+default
+-- End --
+
+-- Platform --
+Linux
+-- End --

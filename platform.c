@@ -171,7 +171,7 @@ sigtimedwait(const sigset_t *set, siginfo_t *info, const struct timespec *timeou
 		sigemptyset(&pending);
 		sigpending(&pending);
 
-		for (signo = 1; signo < NSIG; signo++) {
+		for (signo = 1; signo < UC_SYSTEM_SIGNAL_COUNT; signo++) {
 			if (!sigismember(set, signo) || !sigismember(&pending, signo))
 				continue;
 
