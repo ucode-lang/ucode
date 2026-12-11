@@ -165,4 +165,4 @@ function deepCopyObject(obj) {
 ```
 
 The object half of this pair is re-used by the
-[deep merge recipe](tutorial-03-objects.html).
+[deep merge recipe](https://ucode-lang.org/ucode/tutorial-03-objects.html).
