@@ -1921,8 +1921,8 @@ static cmsgtype_t cmsgtypes[] = {
 	{ SOL_SOCKET, SCM_RIGHTS, CV_FDS },
 #endif
 
-	{ IPPROTO_IP, IP_RECVOPTS, SV_BINARY },
-	{ IPPROTO_IP, IP_RETOPTS, SV_BINARY },
+	{ IPPROTO_IP, IP_RECVOPTS, CV_STRING },
+	{ IPPROTO_IP, IP_RETOPTS, CV_STRING },
 	{ IPPROTO_IP, IP_TOS, CV_INT },
 	{ IPPROTO_IP, IP_TTL, CV_INT },
 #if defined(__linux__)
