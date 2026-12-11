@@ -715,9 +715,20 @@ debug_setup_uloop(uc_vm_t *vm)
 {
 	int signal_fd = uc_vm_signal_notifyfd(vm);
 	int break_fd = uc_vm_break_notifyfd(vm);
+	struct sigaction sa;
+
+	if (sigaction(SIGCHLD, NULL, &sa) != 0)
+		sa.sa_handler = SIG_DFL;
 
 	if (uloop_init() < 0)
 		return;
+
+	if (sa.sa_handler == SIG_DFL && sigaction(SIGCHLD, NULL, &sa) == 0 &&
+	    sa.sa_handler != SIG_DFL && sa.sa_handler != SIG_IGN &&
+	    !(sa.sa_flags & SA_RESTART)) {
+		sa.sa_flags |= SA_RESTART;
+		sigaction(SIGCHLD, &sa, NULL);
+	}
 
 	if (signal_fd != -1) {
 		signal_handle.vm = vm;

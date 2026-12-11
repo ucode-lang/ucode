@@ -69,6 +69,7 @@
 #include <fcntl.h>
 #include <sys/wait.h>
 #include <sys/stat.h>
+#include <signal.h>
 
 #include <libubox/uloop.h>
 
@@ -79,6 +80,24 @@
 #define err_return(err) do { last_error = err; return NULL; } while(0)
 
 static int last_error = 0;
+
+static void
+uc_sigchld_restart(void)
+{
+	struct sigaction sa;
+
+	if (sigaction(SIGCHLD, NULL, &sa) != 0)
+		return;
+
+	if (sa.sa_handler == SIG_DFL || sa.sa_handler == SIG_IGN)
+		return;
+
+	if (sa.sa_flags & SA_RESTART)
+		return;
+
+	sa.sa_flags |= SA_RESTART;
+	sigaction(SIGCHLD, &sa, NULL);
+}
 
 /* A pinned instance is referenced by the event loop, so that it survives
  * without a script reference while its event source is live. */
@@ -238,6 +257,11 @@ uc_uloop_error(uc_vm_t *vm, size_t nargs)
  * This function initializes the uloop event loop, allowing subsequent
  * usage of uloop functionalities. It takes no arguments.
  *
+ * Initialization also makes the process-wide SIGCHLD handler restart blocking
+ * system calls (`SA_RESTART`), so child exits do not turn blocking reads into
+ * spurious `EINTR` results. Embedders that need a different SIGCHLD disposition
+ * can install their own handler before calling this or restore it afterwards.
+ *
  * Returns `true` on success.
  * Returns `null` if an error occurred during initialization.
  *
@@ -258,10 +282,21 @@ uc_uloop_error(uc_vm_t *vm, size_t nargs)
 static uc_value_t *
 uc_uloop_init(uc_vm_t *vm, size_t nargs)
 {
-	int rv = uloop_init();
+	struct sigaction sa;
+	int rv;
+
+	/* Query before uloop_init() so a host-provided SIGCHLD handler installed
+	 * after module load is not clobbered. */
+	if (sigaction(SIGCHLD, NULL, &sa) != 0)
+		sa.sa_handler = SIG_DFL;
+
+	rv = uloop_init();
 
 	if (rv == -1)
 		err_return(errno);
+
+	if (sa.sa_handler == SIG_DFL)
+		uc_sigchld_restart();
 
 	ok_return(ucv_boolean_new(true));
 }
@@ -2636,7 +2671,9 @@ uc_uloop_signal(uc_vm_t *vm, size_t nargs)
 	signal->signal.signo = signo;
 	signal->signal.cb = uc_uloop_signal_cb;
 
-	uloop_signal_add(&signal->signal);
+	if (uloop_signal_add(&signal->signal) == 0 && signo == SIGCHLD)
+		uc_sigchld_restart();
+
 	uc_uloop_cb_pin(&signal->cb);
 
 	ok_return(signal->cb.obj);
@@ -2799,6 +2836,7 @@ uc_uloop_vm_signal_cb(struct uloop_fd *ufd, unsigned int events)
 
 void uc_module_init(uc_vm_t *vm, uc_value_t *scope)
 {
+	struct sigaction sa;
 	int signal_fd;
 
 	uc_function_list_register(scope, global_fns);
@@ -2845,9 +2883,15 @@ void uc_module_init(uc_vm_t *vm, uc_value_t *scope)
 	uc_type_declare(vm, "uloop.signal", signal_fns, close_signal);
 #endif
 
+	if (sigaction(SIGCHLD, NULL, &sa) != 0)
+		sa.sa_handler = SIG_DFL;
+
 	signal_fd = uc_vm_signal_notifyfd(vm);
 
 	if (signal_fd != -1 && uloop_init() == 0) {
+		if (sa.sa_handler == SIG_DFL)
+			uc_sigchld_restart();
+
 		signal_handle.vm = vm;
 		signal_handle.ufd.cb = uc_uloop_vm_signal_cb;
 		signal_handle.ufd.fd = signal_fd;
