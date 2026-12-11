@@ -1,0 +1,83 @@
+An arithmetic update must not store a partial result when a tostring()
+callback aborts the operation.
+
+-- Testcase --
+let o = proto({}, { tostring: function() { die("no"); } });
+x = o;
+
+try {
+	x += "b";
+}
+catch (e) {
+	print("caught ", e.message, "\n");
+}
+
+print(type(x), "\n");
+-- End --
+
+-- Args --
+-R
+-- End --
+
+-- Expect stdout --
+caught no
+object
+-- End --
+
+
+The same must hold for a local variable.
+
+-- Testcase --
+function f() {
+	let t = proto({}, { tostring: function() { die("no"); } });
+
+	try {
+		t += "b";
+	}
+	catch (e) {
+		print("caught ", e.message, "\n");
+	}
+
+	print(type(t), "\n");
+}
+
+f();
+-- End --
+
+-- Args --
+-R
+-- End --
+
+-- Expect stdout --
+caught no
+object
+-- End --
+
+
+The same must hold for an upvalue.
+
+-- Testcase --
+let t = proto({}, { tostring: function() { die("no"); } });
+
+let g = function() {
+	try {
+		t += "b";
+	}
+	catch (e) {
+		print("caught ", e.message, "\n");
+	}
+};
+
+g();
+
+print(type(t), "\n");
+-- End --
+
+-- Args --
+-R
+-- End --
+
+-- Expect stdout --
+caught no
+object
+-- End --
