@@ -1,0 +1,29 @@
+Test that recvmsg() decodes IP_RECVOPTS ancillary data as a string.
+
+-- Testcase --
+{%
+	import * as socket from 'socket';
+
+	let rx = socket.create(socket.AF_INET, socket.SOCK_DGRAM);
+	rx.bind("127.0.0.1", 34574);
+
+	let tx = socket.create(socket.AF_INET, socket.SOCK_DGRAM);
+
+	rx.setopt(socket.IPPROTO_IP, socket.IP_RECVOPTS, true);
+	tx.setopt(socket.IPPROTO_IP, socket.IP_OPTIONS, "\x07\x07\x04\x00\x00\x00\x00");
+
+	tx.send("x", 0, "127.0.0.1:34574");
+
+	let msg = rx.recvmsg(16, 256);
+	let data = msg.ancillary?.[0]?.data;
+
+	printf("%s %d\n", type(data), length(data ?? "") > 0);
+
+	rx.close();
+	tx.close();
+%}
+-- End --
+
+-- Expect stdout --
+string 1
+-- End --
