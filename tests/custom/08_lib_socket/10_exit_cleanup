@@ -1,0 +1,61 @@
+Test that an exit() in a fileno() or tostring() callback during poll() or
+the conversion of a control message does not corrupt the VM stack.
+
+-- Testcase --
+{%
+	import * as socket from 'socket';
+
+	let sk = socket.pair(socket.SOCK_DGRAM);
+	let exiting = { fileno: () => exit(0) };
+
+	socket.poll(0, exiting);
+	print("not reached\n");
+%}
+-- End --
+
+-- Expect exitcode --
+0
+-- End --
+
+
+-- Testcase --
+{%
+	import * as socket from 'socket';
+	import * as fs from 'fs';
+
+	let sk = socket.pair(socket.SOCK_DGRAM);
+	let file = fs.open("/dev/null");
+	let exiting = { fileno: () => exit(0) };
+
+	sk[0].sendmsg("x", [
+		{ level: socket.SOL_SOCKET, type: socket.SCM_RIGHTS, data: [ exiting, file ] }
+	]);
+
+	print("not reached\n");
+%}
+-- End --
+
+-- Expect exitcode --
+0
+-- End --
+
+
+-- Testcase --
+{%
+	import * as socket from 'socket';
+
+	let sk = socket.pair(socket.SOCK_DGRAM);
+	let exiting = proto({}, { tostring: () => exit(0) });
+	let addr = { family: socket.AF_INET, address: exiting, port: 80 };
+
+	sk[0].sendmsg("x", [
+		{ level: socket.IPPROTO_IP, type: 20, data: addr }
+	]);
+
+	print("not reached\n");
+%}
+-- End --
+
+-- Expect exitcode --
+0
+-- End --

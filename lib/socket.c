@@ -2889,6 +2889,7 @@ uc_socket_poll(uc_vm_t *vm, size_t nargs)
 		err_return(ERANGE, "Invalid timeout value");
 
 	size_t argoff = vm->stack.count - nargs;
+	size_t rvoff = vm->stack.count;
 
 	rv = ucv_array_new(vm);
 	uc_vm_stack_push(vm, ucv_get(rv));
@@ -2902,7 +2903,9 @@ uc_socket_poll(uc_vm_t *vm, size_t nargs)
 
 		/* the next fileno call would clear the exception of this one */
 		if (vm->exception.type != EXCEPTION_NONE) {
-			ucv_put(uc_vm_stack_pop(vm));
+			if (vm->stack.count > rvoff)
+				ucv_put(uc_vm_stack_pop(vm));
+
 			ucv_put(rv);
 			uc_vector_clear(&pfds);
 
@@ -4057,6 +4060,7 @@ encode_cmsg(uc_vm_t *vm, uc_value_t *uv, struct cmsghdr *cmsg, size_t maxlen)
 
 	/* a fileno or tostring method that the conversion calls can remove the
 	 * data from the message object */
+	size_t stackoff = vm->stack.count;
 	uc_vm_stack_push(vm, ucv_get(data));
 
 	for (i = 0; i < ARRAY_SIZE(cmsgtypes); i++) {
@@ -4160,7 +4164,9 @@ encode_cmsg(uc_vm_t *vm, uc_value_t *uv, struct cmsghdr *cmsg, size_t maxlen)
 			memcpy(CMSG_DATA(cmsg), dataptr, datasz);
 	}
 
-	ucv_put(uc_vm_stack_pop(vm));
+	if (vm->stack.count > stackoff)
+		ucv_put(uc_vm_stack_pop(vm));
+
 	uc_vector_clear(&fds);
 	free(st);
 
