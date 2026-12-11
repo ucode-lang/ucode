@@ -144,8 +144,8 @@ getStatus(999);   // "Unknown"
 ## Deep cloning
 
 A deep clone re-uses the array and object halves from
-[the arrays page](tutorial-02-arrays.html); the object half, adapted to start
-from an object:
+[the arrays page](https://ucode-lang.org/ucode/tutorial-02-arrays.html);
+the object half, adapted to start from an object:
 
 ```ucode
 function deepCloneArray;
