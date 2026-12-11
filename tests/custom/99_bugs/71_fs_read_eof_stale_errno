@@ -1,0 +1,29 @@
+read("line") and read(<delimiter>) report a stale errno at end of file
+instead of a clean null, because getline() and getdelim() return -1 at EOF
+without setting errno.
+
+-- Testcase --
+{%
+	import { open, writefile, mkdir, error } from 'fs';
+
+	mkdir("files");
+
+	for (let mode in [ "line", ":" ]) {
+		writefile("files/eof.txt", "first\n");
+
+		let fp = open("files/eof.txt", "r");
+
+		// Leave errno set to ERANGE without touching fs.last_error
+		int("999999999999999999999999999999999999999999");
+
+		printf("%s: %J %J error: %J\n", mode, fp.read(mode), fp.read(mode), error());
+
+		fp.close();
+	}
+%}
+-- End --
+
+-- Expect stdout --
+line: "first\n" null error: null
+:: "first\n" null error: null
+-- End --
