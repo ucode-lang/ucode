@@ -351,6 +351,13 @@ uv_to_hwaddr(uc_vm_t *vm, uc_value_t *addr, uint8_t *out, size_t *outlen)
 	if (!s)
 		err_return(EINVAL, "Invalid hardware address");
 
+	if (vm->exception.type != EXCEPTION_NONE) {
+		if (freeable)
+			free(s);
+
+		return false;
+	}
+
 	p = s;
 	len = (freeable) ? strlen(s) : ucv_string_length(v);
 
@@ -761,6 +768,9 @@ uv_to_sockaddr(uc_vm_t *vm, uc_value_t *addr, struct sockaddr_storage *ss, sockl
 
 					if (freeable)
 						free(s);
+
+					if (vm->exception.type != EXCEPTION_NONE)
+						return NULL;
 				}
 			}
 
@@ -808,6 +818,14 @@ uv_to_sockaddr(uc_vm_t *vm, uc_value_t *addr, struct sockaddr_storage *ss, sockl
 			if (item) {
 				bool freeable;
 				char *as = uc_cast_string(vm, &item, &freeable);
+
+				if (vm->exception.type != EXCEPTION_NONE) {
+					if (freeable)
+						free(as);
+
+					return NULL;
+				}
+
 				size_t alen = (freeable) ? strlen(as) : ucv_string_length(item);
 
 				if (as && alen < sizeof(addrstr)) {
@@ -3728,6 +3746,9 @@ uc_socket_inst_send(uc_vm_t *vm, size_t nargs)
 		if (!uv_to_sockaddr(vm, addr, &ss, &salen))
 			return NULL;
 
+		if (vm->exception.type != EXCEPTION_NONE)
+			return NULL;
+
 		sa = (struct sockaddr *)&ss;
 	}
 
@@ -4254,6 +4275,7 @@ uc_socket_inst_sendmsg(uc_vm_t *vm, size_t nargs)
 	struct msghdr msg = { 0 };
 	struct iovec vec = { 0 };
 	bool ctl_allocated = false;
+	bool addr_failed = false;
 	int flagval, sockfd;
 	ssize_t ret = -1;
 	socklen_t slen;
@@ -4345,7 +4367,17 @@ uc_socket_inst_sendmsg(uc_vm_t *vm, size_t nargs)
 	}
 
 	/* prepare address */
-	if (addr && uv_to_sockaddr(vm, addr, &ss, &slen)) {
+	if (addr) {
+		if (!uv_to_sockaddr(vm, addr, &ss, &slen)) {
+			addr_failed = true;
+			goto out;
+		}
+
+		if (vm->exception.type != EXCEPTION_NONE) {
+			addr_failed = true;
+			goto out;
+		}
+
 		msg.msg_name = &ss;
 		msg.msg_namelen = slen;
 	}
@@ -4367,7 +4399,7 @@ out:
 	if (ctl_allocated)
 		free(msg.msg_control);
 
-	if (vm->exception.type != EXCEPTION_NONE)
+	if (vm->exception.type != EXCEPTION_NONE || addr_failed)
 		return NULL;
 
 	if (ret == -1)
