@@ -5314,6 +5314,11 @@ uc_uniq_ucv_hash(const void *k)
 	case UC_DOUBLE:
 		conv.d = ucv_double_get(uv);
 
+		if (isnan(conv.d))
+			conv.d = NAN;
+		else if (conv.d == 0)
+			conv.d = 0;
+
 		u8 = (uint8_t *)&conv.u;
 		len = sizeof(conv.u);
 		break;
@@ -5325,7 +5330,7 @@ uc_uniq_ucv_hash(const void *k)
 	}
 
 	while (len > 0) {
-		h = h * 129 + (*u8++) + LH_PRIME;
+		h = h * 129 + (*u8++) + 0x9e370001UL;
 		len--;
 	}
 
@@ -5370,31 +5375,24 @@ static uc_value_t *
 uc_uniq(uc_vm_t *vm, size_t nargs)
 {
 	uc_value_t *list = uc_fn_arg(0);
+	uc_set_t seen = { .hash = uc_uniq_ucv_hash, .equal = uc_uniq_ucv_equal };
 	uc_value_t *uniq = NULL;
-	struct lh_table *seen;
-	unsigned long hash;
 	uc_value_t *item;
 	size_t i, len;
 
 	if (ucv_type(list) != UC_ARRAY)
 		return NULL;
 
-	seen = lh_table_new(16, NULL, uc_uniq_ucv_hash, uc_uniq_ucv_equal);
 	uniq = ucv_array_new(vm);
-
-	assert(seen && uniq);
 
 	for (i = 0, len = ucv_array_length(list); i < len; i++) {
 		item = ucv_array_get(list, i);
-		hash = lh_get_hash(seen, item);
 
-		if (!lh_table_lookup_entry_w_hash(seen, item, hash)) {
-			lh_table_insert_w_hash(seen, item, NULL, hash, 0);
+		if (uc_set_add(&seen, item))
 			ucv_array_push(uniq, ucv_get(item));
-		}
 	}
 
-	lh_table_free(seen);
+	uc_set_free(&seen);
 
 	return uniq;
 }

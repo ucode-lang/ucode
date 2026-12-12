@@ -204,6 +204,98 @@ static inline void uc_list_remove(uc_list_t *item)
 	for (uc_list_t *item = (list)->next; item != (list); item = item->next)
 
 
+/* sets of pointers, kept in insertion order in `entries`; items are equal
+ * by `equal`, or as pointers if it is NULL, and `hash` must agree with it */
+
+typedef struct {
+	size_t count;
+	void **entries;
+	size_t *index;
+	size_t mask;
+	unsigned long (*hash)(const void *);
+	int (*equal)(const void *, const void *);
+} uc_set_t;
+
+/* The index takes the low bits of a hash, which pointers of aligned
+ * allocations and simple hash functions leave alike: mix all bits in. */
+static inline size_t
+uc_set_hash(uc_set_t *set, const void *item)
+{
+	uint64_t h = set->hash ? set->hash(item) : (uintptr_t)item;
+
+	h ^= h >> 33;
+	h *= 0xff51afd7ed558ccdULL;
+	h ^= h >> 33;
+	h *= 0xc4ceb9fe1a85ec53ULL;
+	h ^= h >> 33;
+
+	return (size_t)h;
+}
+
+static inline bool
+uc_set_has(uc_set_t *set, const void *item)
+{
+	if (!set->index)
+		return false;
+
+	for (size_t i = uc_set_hash(set, item) & set->mask; set->index[i]; i = (i + 1) & set->mask) {
+		void *e = set->entries[set->index[i] - 1];
+
+		if (set->equal ? set->equal(e, item) : (e == item))
+			return true;
+	}
+
+	return false;
+}
+
+static inline void
+uc_set_index_add(uc_set_t *set, size_t pos)
+{
+	size_t i = uc_set_hash(set, set->entries[pos]) & set->mask;
+
+	while (set->index[i])
+		i = (i + 1) & set->mask;
+
+	set->index[i] = pos + 1;
+}
+
+/* Adds `item` unless the set has it; returns whether it was added */
+static inline bool
+uc_set_add(uc_set_t *set, void *item)
+{
+	size_t slots = set->index ? set->mask + 1 : 0;
+
+	if (uc_set_has(set, item))
+		return false;
+
+	if ((set->count + 1) * 4 > slots * 3) {
+		slots = slots ? slots * 2 : 16;
+		free(set->index);
+		set->index = xcalloc(slots, sizeof(*set->index));
+		set->mask = slots - 1;
+		set->entries = xrealloc(set->entries, slots * sizeof(*set->entries));
+
+		for (size_t pos = 0; pos < set->count; pos++)
+			uc_set_index_add(set, pos);
+	}
+
+	set->entries[set->count] = item;
+	uc_set_index_add(set, set->count++);
+
+	return true;
+}
+
+static inline void
+uc_set_free(uc_set_t *set)
+{
+	free(set->entries);
+	free(set->index);
+	set->entries = NULL;
+	set->index = NULL;
+	set->count = 0;
+}
+
+
 /* vector macros */
 
 #define UC_VECTOR_INIT_SIZE 8
