@@ -34,7 +34,7 @@
 #define TAG_SET_STR_L(l)	(TAG_TYPE)((l & ((1 << (8 - TAG_BITS)) - 1)) << TAG_BITS)
 #define TAG_GET_STR_L(n)	(size_t)(((TAG_TYPE)n >> TAG_BITS) & ((1 << (8 - TAG_BITS)) - 1))
 #define TAG_GET_BOOL(n)		(bool)(((TAG_TYPE)n >> TAG_BITS) & 1)
-#define TAG_GET_OFFSET(n)	(size_t)(((TAG_TYPE)n >> TAG_BITS) & TAG_MASK)
+#define TAG_GET_OFFSET(n)	(uint64_t)(((TAG_TYPE)n >> TAG_BITS) & TAG_MASK)
 
 #define UC_VALLIST_CHUNK_SIZE	8
 
@@ -343,6 +343,13 @@ uc_vallist_data_u32(uc_value_list_t *list, size_t offset)
 	return be32toh(n);
 }
 
+/* compare by subtraction: an offset plus a length can wrap a 32 bit size_t */
+static bool
+uc_vallist_data_fits(uc_value_list_t *list, uint64_t offset, uint64_t len)
+{
+	return offset <= list->dsize && len <= list->dsize - offset;
+}
+
 static void
 add_num(uc_value_list_t *list, uint64_t n)
 {
@@ -386,7 +393,7 @@ find_num(uc_value_list_t *list, uint64_t n)
 			if (TAG_GET_TYPE(list->index[i]) != TAG_LNUM)
 				continue;
 
-			if (TAG_GET_OFFSET(list->index[i]) + sizeof(uint64_t) > list->dsize)
+			if (!uc_vallist_data_fits(list, TAG_GET_OFFSET(list->index[i]), sizeof(uint64_t)))
 				continue;
 
 			if (uc_vallist_data_u64(list, TAG_GET_OFFSET(list->index[i])) != n)
@@ -431,7 +438,7 @@ find_dbl(uc_value_list_t *list, double d)
 		if (TAG_GET_TYPE(list->index[i]) != TAG_DBL)
 			continue;
 
-		if (TAG_GET_OFFSET(list->index[i]) + sizeof(uint64_t) > list->dsize)
+		if (!uc_vallist_data_fits(list, TAG_GET_OFFSET(list->index[i]), sizeof(uint64_t)))
 			continue;
 
 		if (uc_double_unpack(list->data + TAG_GET_OFFSET(list->index[i]), false) != d)
@@ -512,7 +519,7 @@ find_str(uc_value_list_t *list, const char *s, size_t slen)
 			if (TAG_GET_TYPE(list->index[i]) != TAG_LSTR)
 				continue;
 
-			if (TAG_GET_OFFSET(list->index[i]) + sizeof(uint32_t) > list->dsize)
+			if (!uc_vallist_data_fits(list, TAG_GET_OFFSET(list->index[i]), sizeof(uint32_t)))
 				continue;
 
 			len = uc_vallist_data_u32(list, TAG_GET_OFFSET(list->index[i]));
@@ -520,7 +527,7 @@ find_str(uc_value_list_t *list, const char *s, size_t slen)
 			if (len != slen)
 				continue;
 
-			if (TAG_GET_OFFSET(list->index[i]) + sizeof(uint32_t) + len > list->dsize)
+			if (!uc_vallist_data_fits(list, TAG_GET_OFFSET(list->index[i]) + sizeof(uint32_t), len))
 				continue;
 
 			if (memcmp(list->data + TAG_GET_OFFSET(list->index[i]) + sizeof(uint32_t), s, slen))
@@ -610,13 +617,13 @@ uc_vallist_get(uc_value_list_t *list, size_t idx)
 		return ucv_uint64_new(TAG_GET_NV(list->index[idx]));
 
 	case TAG_LNUM:
-		if (TAG_GET_OFFSET(list->index[idx]) + sizeof(uint64_t) > list->dsize)
+		if (!uc_vallist_data_fits(list, TAG_GET_OFFSET(list->index[idx]), sizeof(uint64_t)))
 			return NULL;
 
 		return ucv_uint64_new(uc_vallist_data_u64(list, TAG_GET_OFFSET(list->index[idx])));
 
 	case TAG_DBL:
-		if (TAG_GET_OFFSET(list->index[idx]) + sizeof(double) > list->dsize)
+		if (!uc_vallist_data_fits(list, TAG_GET_OFFSET(list->index[idx]), sizeof(double)))
 			return NULL;
 
 		return ucv_double_new(uc_double_unpack(list->data + TAG_GET_OFFSET(list->index[idx]), false));
@@ -633,12 +640,12 @@ uc_vallist_get(uc_value_list_t *list, size_t idx)
 		return ucv_string_new_length((char *)str, len);
 
 	case TAG_LSTR:
-		if (TAG_GET_OFFSET(list->index[idx]) + sizeof(uint32_t) > list->dsize)
+		if (!uc_vallist_data_fits(list, TAG_GET_OFFSET(list->index[idx]), sizeof(uint32_t)))
 			return NULL;
 
 		len = uc_vallist_data_u32(list, TAG_GET_OFFSET(list->index[idx]));
 
-		if (TAG_GET_OFFSET(list->index[idx]) + sizeof(uint32_t) + len > list->dsize)
+		if (!uc_vallist_data_fits(list, TAG_GET_OFFSET(list->index[idx]) + sizeof(uint32_t), len))
 			return NULL;
 
 		return ucv_string_new_length(list->data + TAG_GET_OFFSET(list->index[idx]) + sizeof(uint32_t), len);
