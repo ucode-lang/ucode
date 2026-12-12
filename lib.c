@@ -2556,6 +2556,9 @@ enum {
 	FMT_C_JSON = (1 << 6),
 };
 
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wformat-nonliteral"
+
 static void
 uc_printf_common(uc_vm_t *vm, size_t nargs, uc_stringbuf_t *buf)
 {
@@ -2832,6 +2835,8 @@ parse_precision:
 
 	ucv_stringbuf_addstr(buf, last, p - last);
 }
+
+#pragma GCC diagnostic pop
 
 /**
  * Formats the given arguments according to the given format string.
@@ -3777,6 +3782,17 @@ uc_replace(uc_vm_t *vm, size_t nargs)
 	return ucv_stringbuf_finish(resbuf);
 }
 
+static bool
+uc_json_size_check(uc_vm_t *vm, size_t size)
+{
+	if (size <= INT_MAX)
+		return true;
+
+	uc_vm_raise_exception(vm, EXCEPTION_RUNTIME, "JSON data too large");
+
+	return false;
+}
+
 static struct json_tokener *
 uc_json_from_object(uc_vm_t *vm, uc_value_t *obj, json_object **jso)
 {
@@ -3832,6 +3848,12 @@ uc_json_from_object(uc_vm_t *vm, uc_value_t *obj, json_object **jso)
 			buf = uc_stringbuf_new();
 			ucv_to_stringbuf_formatted(vm, buf, rbuf, 0, '\0', 0);
 
+			if (!uc_json_size_check(vm, uc_stringbuf_length(buf))) {
+				uc_stringbuf_free(buf);
+
+				goto fail;
+			}
+
 			*jso = json_tokener_parse_ex(tok, buf->buf, uc_stringbuf_length(buf));
 
 			trail = (json_tokener_get_error(tok) == json_tokener_success &&
@@ -3840,6 +3862,9 @@ uc_json_from_object(uc_vm_t *vm, uc_value_t *obj, json_object **jso)
 			uc_stringbuf_free(buf);
 		}
 		else {
+			if (!uc_json_size_check(vm, ucv_string_length(rbuf)))
+				goto fail;
+
 			*jso = json_tokener_parse_ex(tok, ucv_string_get(rbuf), ucv_string_length(rbuf));
 
 			trail = (json_tokener_get_error(tok) == json_tokener_success &&
@@ -3871,9 +3896,14 @@ out:
 static struct json_tokener *
 uc_json_from_string(uc_vm_t *vm, uc_value_t *str, json_object **jso)
 {
-	struct json_tokener *tok = xjs_new_tokener();
+	struct json_tokener *tok;
 	size_t i;
 	char *p;
+
+	if (!uc_json_size_check(vm, ucv_string_length(str) + 1))
+		return NULL;
+
+	tok = xjs_new_tokener();
 
 	/* NB: the len + 1 here is intentional to pass the terminating \0 byte
 	 * to the json-c parser. This is required to work-around upstream

@@ -21,8 +21,8 @@
 
 #include <stdio.h>
 #include <stddef.h>
+#include <stdint.h>
 #include <stdlib.h>
-#include <limits.h>
 #include <stdbool.h>
 #include <stdarg.h> /* va_start(), va_end(), va_list */
 #include <string.h> /* strdup() */
@@ -129,65 +129,52 @@ static inline int xvasprintf(char **strp, const char *fmt, va_list ap) {
 
 /* string buffers; `buf` is NUL-terminated after `bpos` bytes */
 
-typedef struct printbuf uc_stringbuf_t;
+typedef struct {
+	char *buf;
+	size_t bpos;
+	size_t size;
+} uc_stringbuf_t;
 
-static inline uc_stringbuf_t *
-uc_stringbuf_new(void)
-{
-	uc_stringbuf_t *sb = printbuf_new();
-
-	if (!sb) {
-		fprintf(stderr, "Out of memory\n");
-		abort();
-	}
-
-	return sb;
-}
-
-static inline void
-uc_stringbuf_free(uc_stringbuf_t *sb)
-{
-	printbuf_free(sb);
-}
+uc_stringbuf_t *uc_stringbuf_new(void);
+void uc_stringbuf_free(uc_stringbuf_t *sb);
+void uc_stringbuf_grow(uc_stringbuf_t *sb, size_t size);
+int uc_stringbuf_memset(uc_stringbuf_t *sb, size_t offset, int c, size_t len);
+void uc_stringbuf_reset(uc_stringbuf_t *sb);
+__attribute__((format(printf, 2, 3)))
+int uc_stringbuf_printf(uc_stringbuf_t *sb, const char *fmt, ...);
 
 static inline void
 uc_stringbuf_add(uc_stringbuf_t *sb, const char *s, size_t len)
 {
-	printbuf_memappend_fast(sb, s, (int)len);
-}
+	if (len >= SIZE_MAX - sb->bpos) {
+		fprintf(stderr, "Out of memory\n");
+		abort();
+	}
 
-static inline int
-uc_stringbuf_memset(uc_stringbuf_t *sb, size_t offset, int c, size_t len)
-{
-	if (offset > INT_MAX || len > INT_MAX)
-		return -1;
+	if (sb->bpos + len + 1 > sb->size)
+		uc_stringbuf_grow(sb, sb->bpos + len + 1);
 
-	return printbuf_memset(sb, (int)offset, c, (int)len);
+	memcpy(sb->buf + sb->bpos, s, len);
+	sb->bpos += len;
+	sb->buf[sb->bpos] = 0;
 }
 
 static inline size_t
 uc_stringbuf_length(uc_stringbuf_t *sb)
 {
-	return (size_t)sb->bpos;
+	return sb->bpos;
 }
 
 static inline void
 uc_stringbuf_truncate(uc_stringbuf_t *sb, size_t len)
 {
-	if (len >= uc_stringbuf_length(sb))
+	if (len >= sb->bpos)
 		return;
 
 	sb->bpos = len;
 	sb->buf[len] = 0;
 }
 
-static inline void
-uc_stringbuf_reset(uc_stringbuf_t *sb)
-{
-	printbuf_reset(sb);
-}
-
-#define uc_stringbuf_printf(sb, ...) sprintbuf(sb, __VA_ARGS__)
 #define uc_stringbuf_append(sb, str) uc_stringbuf_add((sb), "" str, sizeof(str) - 1)
 
 

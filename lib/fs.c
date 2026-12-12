@@ -3035,7 +3035,7 @@ uc_fs_readfile(uc_vm_t *vm, size_t nargs)
 	uc_value_t *size = uc_fn_arg(1);
 	uc_value_t *res = NULL;
 	uc_stringbuf_t *buf;
-	ssize_t limit = -1;
+	int64_t limit = -1;
 	size_t off, rlen, blen;
 	FILE *fp;
 
@@ -3062,7 +3062,7 @@ uc_fs_readfile(uc_vm_t *vm, size_t nargs)
 	while (limit != 0) {
 		blen = 1024;
 
-		if (limit > 0 && blen > (size_t)limit)
+		if (limit > 0 && (uint64_t)limit < blen)
 			blen = (size_t)limit;
 
 		off = uc_stringbuf_length(buf);
@@ -3159,7 +3159,7 @@ uc_fs_writefile(uc_vm_t *vm, size_t nargs)
 	uc_value_t *data = uc_fn_arg(1);
 	uc_value_t *size = uc_fn_arg(2);
 	uc_stringbuf_t *buf = NULL;
-	ssize_t limit = -1;
+	int64_t limit = -1;
 	size_t wlen = 0;
 	int err = 0;
 	FILE *fp;
@@ -3183,10 +3183,10 @@ uc_fs_writefile(uc_vm_t *vm, size_t nargs)
 		buf = uc_stringbuf_new();
 		ucv_to_stringbuf_formatted(vm, buf, data, 0, '\0', 0);
 
-		if (limit < 0 || (size_t)limit > uc_stringbuf_length(buf))
-			limit = uc_stringbuf_length(buf);
+		if (limit < 0 || (uint64_t)limit > uc_stringbuf_length(buf))
+			limit = (int64_t)uc_stringbuf_length(buf);
 
-		wlen = fwrite(buf->buf, 1, limit, fp);
+		wlen = fwrite(buf->buf, 1, (size_t)limit, fp);
 
 		if (wlen < (size_t)limit)
 			err = errno;
@@ -3194,10 +3194,10 @@ uc_fs_writefile(uc_vm_t *vm, size_t nargs)
 		uc_stringbuf_free(buf);
 	}
 	else if (data) {
-		if (limit < 0 || (size_t)limit > ucv_string_length(data))
-			limit = ucv_string_length(data);
+		if (limit < 0 || (uint64_t)limit > ucv_string_length(data))
+			limit = (int64_t)ucv_string_length(data);
 
-		wlen = fwrite(ucv_string_get(data), 1, limit, fp);
+		wlen = fwrite(ucv_string_get(data), 1, (size_t)limit, fp);
 
 		if (wlen < (size_t)limit)
 			err = errno;

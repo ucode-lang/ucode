@@ -548,6 +548,134 @@ ucv_string_new_length(const char *str, size_t length)
 }
 
 uc_stringbuf_t *
+uc_stringbuf_new(void)
+{
+	uc_stringbuf_t *sb = xalloc(sizeof(*sb));
+
+	sb->size = 32;
+	sb->buf = xalloc(sb->size);
+
+	return sb;
+}
+
+void
+uc_stringbuf_free(uc_stringbuf_t *sb)
+{
+	if (!sb)
+		return;
+
+	free(sb->buf);
+	free(sb);
+}
+
+/* Grows the buffer to hold at least `size` bytes; a zeroed buffer is an
+ * empty one without storage */
+static bool
+uc_stringbuf_resize(uc_stringbuf_t *sb, size_t size)
+{
+	size_t next = sb->size ? sb->size : 32;
+	char *buf;
+
+	while (next < size)
+		next = (next > SIZE_MAX / 2) ? SIZE_MAX : next * 2;
+
+	buf = realloc(sb->buf, next);
+
+	if (!buf)
+		return false;
+
+	sb->buf = buf;
+	sb->size = next;
+
+	return true;
+}
+
+void
+uc_stringbuf_grow(uc_stringbuf_t *sb, size_t size)
+{
+	if (!uc_stringbuf_resize(sb, size)) {
+		fprintf(stderr, "Out of memory\n");
+		abort();
+	}
+}
+
+/* Fills `len` bytes from `offset` with `c`, and pads the bytes between the
+ * end and `offset` with NUL; returns -1 if the buffer cannot grow, so that
+ * callers can report it */
+int
+uc_stringbuf_memset(uc_stringbuf_t *sb, size_t offset, int c, size_t len)
+{
+	if (len >= SIZE_MAX - offset)
+		return -1;
+
+	if (offset + len + 1 > sb->size && !uc_stringbuf_resize(sb, offset + len + 1))
+		return -1;
+
+	if (sb->bpos < offset)
+		memset(sb->buf + sb->bpos, 0, offset - sb->bpos);
+
+	memset(sb->buf + offset, c, len);
+
+	if (sb->bpos < offset + len)
+		sb->bpos = offset + len;
+
+	sb->buf[sb->bpos] = 0;
+
+	return 0;
+}
+
+void
+uc_stringbuf_reset(uc_stringbuf_t *sb)
+{
+	sb->bpos = 0;
+
+	if (sb->buf)
+		sb->buf[0] = 0;
+}
+
+int
+uc_stringbuf_printf(uc_stringbuf_t *sb, const char *fmt, ...)
+{
+	size_t room = sb->size - sb->bpos;
+	size_t limit = room < INT_MAX ? room : INT_MAX;
+	va_list ap;
+	int len, rv;
+
+	va_start(ap, fmt);
+	len = vsnprintf(sb->buf + sb->bpos, limit, fmt, ap);
+	va_end(ap);
+
+	if (len < 0) {
+		if (sb->buf)
+			sb->buf[sb->bpos] = 0;
+
+		return -1;
+	}
+
+	if ((size_t)len >= limit) {
+		if ((size_t)len >= SIZE_MAX - sb->bpos) {
+			fprintf(stderr, "Out of memory\n");
+			abort();
+		}
+
+		uc_stringbuf_grow(sb, sb->bpos + (size_t)len + 1);
+		va_start(ap, fmt);
+		rv = vsnprintf(sb->buf + sb->bpos, (size_t)len + 1, fmt, ap);
+		va_end(ap);
+
+		if (rv != len) {
+			sb->buf[sb->bpos] = 0;
+
+			return -1;
+		}
+	}
+
+	sb->bpos += len;
+
+	return len;
+}
+
+uc_stringbuf_t *
 ucv_stringbuf_new(void)
 {
 	uc_stringbuf_t *sb = uc_stringbuf_new();
@@ -558,7 +686,7 @@ ucv_stringbuf_new(void)
 		}
 	};
 
-	uc_stringbuf_add(sb, (char *)&ustr, (int)sizeof(ustr));
+	uc_stringbuf_add(sb, (char *)&ustr, sizeof(ustr));
 
 	return sb;
 }

@@ -25,12 +25,11 @@
 #define DEBUG_PROTO_READ_CHUNK 1024
 
 /* Append a NUL-terminated string; like uc_stringbuf_append() but for
- * non-literal strings (uc_stringbuf_add() compares its size
- * argument against the buffer's int fields, hence the cast). */
+ * non-literal strings. */
 static void
 printbuf_strcat(uc_stringbuf_t *sb, const char *s)
 {
-	uc_stringbuf_add(sb, s, (int)strlen(s));
+	uc_stringbuf_add(sb, s, strlen(s));
 }
 
 void
