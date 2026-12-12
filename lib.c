@@ -51,7 +51,7 @@
 #include "ucode/internal/source.h"
 #include "ucode/internal/program.h"
 #include "ucode/internal/platform.h"
-#include "ucode/internal/json-c-compat.h"
+#include "ucode/json.h"
 
 /* Appends the printed form of `line`, followed by a marker underlining the
  * byte range [sbegin, send) of the enclosing statement within it. When no
@@ -3793,13 +3793,13 @@ uc_json_size_check(uc_vm_t *vm, size_t size)
 	return false;
 }
 
-static struct json_tokener *
-uc_json_from_object(uc_vm_t *vm, uc_value_t *obj, json_object **jso)
+static uc_json_parser_t *
+uc_json_from_object(uc_vm_t *vm, uc_value_t *obj, uc_value_t **val)
 {
 	bool trail = false, eof = false;
-	enum json_tokener_error err;
-	struct json_tokener *tok = NULL;
+	uc_json_parser_t *parser = NULL;
 	uc_value_t *rfn, *rbuf = NULL;
+	uc_json_error_t err;
 	uc_stringbuf_t *buf;
 
 	rfn = ucv_get(ucv_property_get(obj, "read"));
@@ -3811,7 +3811,7 @@ uc_json_from_object(uc_vm_t *vm, uc_value_t *obj, json_object **jso)
 		goto out;
 	}
 
-	tok = xjs_new_tokener();
+	parser = uc_json_parser_new(NULL);
 
 	while (true) {
 		uc_vm_stack_push(vm, ucv_get(obj));
@@ -3828,16 +3828,16 @@ uc_json_from_object(uc_vm_t *vm, uc_value_t *obj, json_object **jso)
 
 		/* on EOF, stop parsing unless trailing garbage was detected which handled below */
 		if (eof && !trail) {
-			/* Didn't parse a complete object yet, possibly a non-delimited atomic value
-			   such as `null`, `true` etc. - nudge parser by sending final zero byte.
-			   See json-c issue #681 <https://github.com/json-c/json-c/issues/681> */
-			if (json_tokener_get_error(tok) == json_tokener_continue)
-				*jso = json_tokener_parse_ex(tok, "\0", 1);
+			/* Didn't parse a complete value yet, possibly a non-delimited atomic
+			   value such as `null`, `true` etc. - nudge the parser by sending a
+			   final zero byte, which ends the input. */
+			if (uc_json_parser_error(parser) == UC_JSON_CONTINUE)
+				*val = uc_json_parse(parser, "\0", 1);
 
 			break;
 		}
 
-		if (trail || *jso) {
+		if (trail || *val) {
 			uc_vm_raise_exception(vm, EXCEPTION_SYNTAX,
 			                      "Trailing garbage after JSON data");
 
@@ -3854,10 +3854,10 @@ uc_json_from_object(uc_vm_t *vm, uc_value_t *obj, json_object **jso)
 				goto fail;
 			}
 
-			*jso = json_tokener_parse_ex(tok, buf->buf, uc_stringbuf_length(buf));
+			*val = uc_json_parse(parser, buf->buf, uc_stringbuf_length(buf));
 
-			trail = (json_tokener_get_error(tok) == json_tokener_success &&
-			         json_tokener_get_parse_end(tok) < uc_stringbuf_length(buf));
+			trail = (uc_json_parser_error(parser) == UC_JSON_SUCCESS &&
+			         uc_json_parser_end(parser) < uc_stringbuf_length(buf));
 
 			uc_stringbuf_free(buf);
 		}
@@ -3865,68 +3865,67 @@ uc_json_from_object(uc_vm_t *vm, uc_value_t *obj, json_object **jso)
 			if (!uc_json_size_check(vm, ucv_string_length(rbuf)))
 				goto fail;
 
-			*jso = json_tokener_parse_ex(tok, ucv_string_get(rbuf), ucv_string_length(rbuf));
+			*val = uc_json_parse(parser, ucv_string_get(rbuf), ucv_string_length(rbuf));
 
-			trail = (json_tokener_get_error(tok) == json_tokener_success &&
-			         json_tokener_get_parse_end(tok) < ucv_string_length(rbuf));
+			trail = (uc_json_parser_error(parser) == UC_JSON_SUCCESS &&
+			         uc_json_parser_end(parser) < ucv_string_length(rbuf));
 		}
 
 		ucv_put(rbuf);
 		rbuf = NULL;
 
-		err = json_tokener_get_error(tok);
+		err = uc_json_parser_error(parser);
 
-		if (err != json_tokener_success && err != json_tokener_continue)
+		if (err != UC_JSON_SUCCESS && err != UC_JSON_CONTINUE)
 			break;
 	}
 
 	goto out;
 
 fail:
-	json_tokener_free(tok);
-	tok = NULL;
+	uc_json_parser_free(parser);
+	parser = NULL;
 
 out:
 	ucv_put(rfn);
 	ucv_put(rbuf);
 
-	return tok;
+	return parser;
 }
 
-static struct json_tokener *
-uc_json_from_string(uc_vm_t *vm, uc_value_t *str, json_object **jso)
+static uc_json_parser_t *
+uc_json_from_string(uc_vm_t *vm, uc_value_t *str, uc_value_t **val)
 {
-	struct json_tokener *tok;
+	uc_json_parser_t *parser;
 	size_t i;
 	char *p;
 
 	if (!uc_json_size_check(vm, ucv_string_length(str) + 1))
 		return NULL;
 
-	tok = xjs_new_tokener();
+	parser = uc_json_parser_new(vm);
 
-	/* NB: the len + 1 here is intentional to pass the terminating \0 byte
-	 * to the json-c parser. This is required to work-around upstream
-	 * issue #681 <https://github.com/json-c/json-c/issues/681> */
-	*jso = json_tokener_parse_ex(tok, ucv_string_get(str), ucv_string_length(str) + 1);
+	/* NB: the len + 1 here is intentional, the terminating \0 byte ends the
+	 * input, so that values without delimiter such as `null` complete */
+	*val = uc_json_parse(parser, ucv_string_get(str), ucv_string_length(str) + 1);
 
-	if (json_tokener_get_error(tok) == json_tokener_success) {
+	if (uc_json_parser_error(parser) == UC_JSON_SUCCESS) {
 		p = ucv_string_get(str);
 
-		for (i = json_tokener_get_parse_end(tok); i < ucv_string_length(str); i++) {
+		for (i = uc_json_parser_end(parser); i < ucv_string_length(str); i++) {
 			if (!isspace(p[i])) {
 				uc_vm_raise_exception(vm, EXCEPTION_SYNTAX,
 				                      "Trailing garbage after JSON data");
 
 
-				json_tokener_free(tok);
+				uc_json_parser_free(parser);
 
 				return NULL;
 			}
 		}
 	}
 
-	return tok;
+	return parser;
 }
 
 /**
@@ -3970,20 +3969,19 @@ uc_json_from_string(uc_vm_t *vm, uc_value_t *str, json_object **jso)
 static uc_value_t *
 uc_json(uc_vm_t *vm, size_t nargs)
 {
-	uc_value_t *rv = NULL, *src = uc_fn_arg(0);
-	struct json_tokener *tok = NULL;
-	enum json_tokener_error err;
-	json_object *jso = NULL;
+	uc_value_t *rv = NULL, *val = NULL, *src = uc_fn_arg(0);
+	uc_json_parser_t *parser = NULL;
+	uc_json_error_t err;
 
 	switch (ucv_type(src)) {
 	case UC_STRING:
-		tok = uc_json_from_string(vm, src, &jso);
+		parser = uc_json_from_string(vm, src, &val);
 		break;
 
 	case UC_RESOURCE:
 	case UC_OBJECT:
 	case UC_ARRAY:
-		tok = uc_json_from_object(vm, src, &jso);
+		parser = uc_json_from_object(vm, src, &val);
 		break;
 
 	default:
@@ -3991,32 +3989,32 @@ uc_json(uc_vm_t *vm, size_t nargs)
 		                      "Passed value is neither a string nor an object");
 	}
 
-	if (!tok)
+	if (!parser)
 		goto out;
 
-	err = json_tokener_get_error(tok);
+	err = uc_json_parser_error(parser);
 
-	if (err == json_tokener_continue) {
+	if (err == UC_JSON_CONTINUE) {
 		uc_vm_raise_exception(vm, EXCEPTION_SYNTAX,
 		                      "Unexpected end of string in JSON data");
 
 		goto out;
 	}
-	else if (err != json_tokener_success) {
+	else if (err != UC_JSON_SUCCESS) {
 		uc_vm_raise_exception(vm, EXCEPTION_SYNTAX,
 		                      "Failed to parse JSON string: %s",
-		                      json_tokener_error_desc(err));
+		                      uc_json_error_desc(err));
 
 		goto out;
 	}
 
-	rv = ucv_from_json(vm, jso);
+	ucv_gc_register(vm, val);
+	rv = val;
+	val = NULL;
 
 out:
-	if (tok)
-		json_tokener_free(tok);
-
-	json_object_put(jso);
+	uc_json_parser_free(parser);
+	ucv_put(val);
 
 	return rv;
 }

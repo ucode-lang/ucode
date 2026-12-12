@@ -5167,6 +5167,49 @@ ucv_freeall(uc_vm_t *vm)
 }
 
 void
+ucv_gc_register(uc_vm_t *vm, uc_value_t *uv)
+{
+	uc_object_t *object;
+	uc_array_t *array;
+	size_t i;
+
+	switch (ucv_type(uv)) {
+	case UC_ARRAY:
+		array = ucv_as_array(uv);
+
+		if (array->ref.next)
+			return;
+
+		ucv_ref(&vm->values, &array->ref);
+		vm->alloc_refs++;
+		ucv_gc_register(vm, array->proto);
+
+		for (i = 0; i < array->count; i++)
+			ucv_gc_register(vm, array->entries[i]);
+
+		break;
+
+	case UC_OBJECT:
+		object = ucv_as_object(uv);
+
+		if (object->ref.next)
+			return;
+
+		ucv_ref(&vm->values, &object->ref);
+		vm->alloc_refs++;
+		ucv_gc_register(vm, object->proto);
+
+		for (i = 0; i < object->used; i++)
+			ucv_gc_register(vm, object->entries[i].value);
+
+		break;
+
+	default:
+		break;
+	}
+}
+
+void
 uc_search_path_init(uc_search_path_t *search_path)
 {
 	size_t i;

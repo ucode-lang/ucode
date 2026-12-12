@@ -74,6 +74,7 @@
 #include <libubox/uloop.h>
 
 #include "ucode/module.h"
+#include "ucode/json.h"
 #include "ucode/internal/platform.h"
 
 #define ok_return(expr) do { last_error = 0; return (expr); } while(0)
@@ -1551,39 +1552,37 @@ uc_uloop_pipe_send(uc_vm_t *vm, size_t nargs)
 }
 
 typedef struct {
-	json_tokener *tok;
-	json_object *jso;
-	enum json_tokener_error err;
+	uc_json_parser_t *json;
+	uc_value_t *val;
+	uc_json_error_t err;
 } uc_uloop_pipe_parser_t;
 
 static void
 uc_uloop_pipe_parser_init(uc_uloop_pipe_parser_t *parser)
 {
-	parser->tok = xjs_new_tokener();
-	parser->jso = NULL;
-	parser->err = json_tokener_continue;
+	parser->json = uc_json_parser_new(NULL);
+	parser->val = NULL;
+	parser->err = UC_JSON_CONTINUE;
 }
 
 static void
 uc_uloop_pipe_parser_feed(uc_uloop_pipe_parser_t *parser, const char *buf,
                           size_t len)
 {
-	if (!parser->tok || parser->err != json_tokener_continue)
+	if (!parser->json || parser->err != UC_JSON_CONTINUE)
 		return;
 
-	parser->jso = json_tokener_parse_ex(parser->tok, buf, len);
-	parser->err = json_tokener_get_error(parser->tok);
+	parser->val = uc_json_parse(parser->json, buf, len);
+	parser->err = uc_json_parser_error(parser->json);
 }
 
 static void
 uc_uloop_pipe_parser_free(uc_uloop_pipe_parser_t *parser)
 {
-	if (parser->tok)
-		json_tokener_free(parser->tok);
-
-	json_object_put(parser->jso);
-	parser->tok = NULL;
-	parser->jso = NULL;
+	uc_json_parser_free(parser->json);
+	ucv_put(parser->val);
+	parser->json = NULL;
+	parser->val = NULL;
 }
 
 static bool
@@ -1594,14 +1593,17 @@ uc_uloop_pipe_parser_finish(uc_vm_t *vm, uc_uloop_pipe_parser_t *parser,
 
 	*res = NULL;
 
-	if (!parser->tok)
+	if (!parser->json)
 		return false;
 
 	uc_uloop_pipe_parser_feed(parser, "\0", 1);
-	rv = (parser->err == json_tokener_success);
+	rv = (parser->err == UC_JSON_SUCCESS);
 
-	if (rv)
-		*res = ucv_from_json(vm, parser->jso);
+	if (rv) {
+		ucv_gc_register(vm, parser->val);
+		*res = parser->val;
+		parser->val = NULL;
+	}
 
 	uc_uloop_pipe_parser_free(parser);
 

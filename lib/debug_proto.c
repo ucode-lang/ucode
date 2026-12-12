@@ -20,6 +20,7 @@
 #include <errno.h>
 
 #include "ucode/util.h"
+#include "ucode/json.h"
 #include "debug_proto.h"
 
 #define DEBUG_PROTO_READ_CHUNK 1024
@@ -136,8 +137,8 @@ debug_proto_read(int fd, debug_proto_buf_t *buf, uc_vm_t *vm,
 {
 	char chunk[DEBUG_PROTO_READ_CHUNK];
 	char *line, *sp, *verb;
-	struct json_tokener *tok;
-	json_object *jso;
+	uc_json_parser_t *parser;
+	uc_value_t *val;
 	size_t line_len, verb_len, json_len;
 	ssize_t n;
 
@@ -198,26 +199,24 @@ debug_proto_read(int fd, debug_proto_buf_t *buf, uc_vm_t *vm,
 	json_len = sp ? line_len - verb_len - 1 : 0;
 
 	if (json_len > 0) {
-		tok = xjs_new_tokener();
+		parser = uc_json_parser_new(vm);
 
-		/* len + 1 to include the trailing NUL: works around json-c
-		 * treating a lone atomic value (e.g. `true`) as incomplete
-		 * without a following delimiter, see json-c issue #681. */
-		jso = json_tokener_parse_ex(tok, sp + 1, (int)json_len + 1);
+		/* len + 1 to include the trailing NUL, which ends the input, so
+		 * that a lone atomic value (e.g. `true`) completes */
+		val = uc_json_parse(parser, sp + 1, json_len + 1);
 
-		if (json_tokener_get_error(tok) != json_tokener_success) {
-			json_tokener_free(tok);
-			json_object_put(jso);
+		if (uc_json_parser_error(parser) != UC_JSON_SUCCESS) {
+			uc_json_parser_free(parser);
+			ucv_put(val);
 			free(verb);
 			free(line);
 
 			return -2;
 		}
 
-		*payload_out = ucv_from_json(vm, jso);
+		*payload_out = val;
 
-		json_tokener_free(tok);
-		json_object_put(jso);
+		uc_json_parser_free(parser);
 	}
 
 	free(line);

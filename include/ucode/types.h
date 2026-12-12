@@ -713,4 +713,8 @@ ucv_clear_mark(uc_value_t *uv)
 
 void ucv_gc(uc_vm_t *);
 
+/* Registers the arrays and objects of a value that was created without a VM
+ * with the collector of `vm`, which must not be NULL. */
+void ucv_gc_register(uc_vm_t *, uc_value_t *);
+
 #endif /* UCODE_TYPES_H */

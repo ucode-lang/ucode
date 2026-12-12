@@ -87,17 +87,6 @@ static inline char *xstrdup(const char *s) {
 	return ptr;
 }
 
-static inline struct json_tokener *xjs_new_tokener(void) {
-	struct json_tokener *tok = json_tokener_new();
-
-	if (!tok) {
-		fprintf(stderr, "Out of memory\n");
-		abort();
-	}
-
-	return tok;
-}
-
 __attribute__((format(printf, 2, 0)))
 static inline int xasprintf(char **strp, const char *fmt, ...) {
 	va_list ap;
