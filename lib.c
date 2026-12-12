@@ -4247,6 +4247,15 @@ uc_warn(uc_vm_t *vm, size_t nargs)
 	return uc_print_common(vm, nargs, stderr);
 }
 
+static void
+uc_system_args_free(const char **arglist)
+{
+	for (size_t i = 0; arglist[i]; i++)
+		free((char *)arglist[i]);
+
+	free(arglist);
+}
+
 /**
  * Executes the given command, waits for completion, and returns the resulting
  * exit code.
@@ -4329,12 +4338,16 @@ uc_system(uc_vm_t *vm, size_t nargs)
 			return NULL;
 		}
 
-		arglist = xalloc(sizeof(*arglist) * (len + 1));
+		arglist = xcalloc(len + 1, sizeof(*arglist));
 
-		for (i = 0; i < len; i++)
+		for (i = 0; i < len && vm->exception.type == EXCEPTION_NONE; i++)
 			arglist[i] = ucv_to_string(vm, ucv_array_get(cmdline, i));
 
-		arglist[i] = NULL;
+		if (vm->exception.type != EXCEPTION_NONE) {
+			uc_system_args_free(arglist);
+
+			return NULL;
+		}
 
 		break;
 
@@ -4405,10 +4418,7 @@ uc_system(uc_vm_t *vm, size_t nargs)
 		if (tms > 0)
 			sigprocmask(SIG_SETMASK, &sigomask, NULL);
 
-		for (i = 0; arglist[i]; i++)
-			free((char *)arglist[i]);
-
-		free(arglist);
+		uc_system_args_free(arglist);
 
 		if (WIFEXITED(rc))
 			return ucv_int64_new(WEXITSTATUS(rc));
@@ -4424,10 +4434,7 @@ fail:
 	if (tms > 0)
 		sigprocmask(SIG_SETMASK, &sigomask, NULL);
 
-	for (i = 0; arglist[i]; i++)
-		free((char *)arglist[i]);
-
-	free(arglist);
+	uc_system_args_free(arglist);
 
 	uc_vm_raise_exception(vm, EXCEPTION_RUNTIME,
 	                      "%s(): %s", fn, strerror(errno));
