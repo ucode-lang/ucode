@@ -1393,7 +1393,7 @@ uc_nl_parse_attrs(struct nl_msg *msg, char *base, const uc_nl_attr_spec_t *attrs
 		}
 	}
 
-	return true;
+	return vm->exception.type == EXCEPTION_NONE;
 }
 
 static bool
