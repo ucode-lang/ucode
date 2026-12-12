@@ -1813,6 +1813,7 @@ typedef struct {
 	ffi_cif cif;
 	void *codeloc;
 	uc_vm_t *vm;
+	/* borrowed: the closure resource or the stack of the call holds it */
 	uc_value_t *func;
 	CType *ct;
 	/* Return type descriptor, when one had to be synthesized for it. Nothing
@@ -1957,7 +1958,7 @@ ct_to_closure(uc_vm_t *vm, CTState *cts, CType *ct, uc_value_t *func)
 	}
 
 	context->codeloc = codeloc;
-	context->func = ucv_get(func);
+	context->func = func;
 	context->vm = vm;
 	context->ct = ct;
 
@@ -2604,7 +2605,6 @@ out:
 			uc_closure_context_t *cc =
 				(uc_closure_context_t *)((uintptr_t)ptr & ~(uintptr_t)1u);
 
-			ucv_put(cc->func);
 			uc_closure_context_free(cc);
 		}
 		else {
