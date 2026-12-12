@@ -215,6 +215,11 @@ uc_fs_read_common(uc_vm_t *vm, size_t nargs, FILE **fp)
 
 			if (llen == -1) {
 				free(p);
+
+				/* getline() returns -1 at EOF without setting errno */
+				if (feof(*fp))
+					return NULL;
+
 				err_return(errno);
 			}
 
@@ -245,6 +250,11 @@ uc_fs_read_common(uc_vm_t *vm, size_t nargs, FILE **fp)
 
 			if (llen == -1) {
 				free(p);
+
+				/* getdelim() returns -1 at EOF without setting errno */
+				if (feof(*fp))
+					return NULL;
+
 				err_return(errno);
 			}
 
