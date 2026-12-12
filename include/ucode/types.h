@@ -21,7 +21,6 @@
 #include <stdint.h>
 #include <regex.h>
 #include <signal.h>
-#include <json-c/json.h>
 
 #include <ucode/util.h>
 #include <ucode/platform.h>

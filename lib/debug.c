@@ -57,6 +57,7 @@
  */
 
 #include <assert.h>
+#include <inttypes.h>
 #include <unistd.h>
 #include <signal.h>
 #include <sys/ioctl.h>

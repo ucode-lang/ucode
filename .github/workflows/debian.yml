@@ -16,7 +16,7 @@ jobs:
       - name: Install dependencies
         run: |
           sudo apt update
-          sudo apt install devscripts build-essential lintian libjson-c-dev debhelper-compat debhelper cmake libffi-dev
+          sudo apt install devscripts build-essential lintian debhelper-compat debhelper cmake libffi-dev
 
       - name: Build package
         run: |

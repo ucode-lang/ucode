@@ -26,7 +26,6 @@
 #include <stdbool.h>
 #include <stdarg.h> /* va_start(), va_end(), va_list */
 #include <string.h> /* strdup() */
-#include <json-c/json.h>
 
 
 /* alignment & array size */

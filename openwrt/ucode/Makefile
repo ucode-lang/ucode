@@ -56,7 +56,6 @@ define Package/libucode
   CATEGORY:=Libraries
   TITLE+= (library)
   ABI_VERSION:=$(PKG_ABI_VERSION)
-  DEPENDS:=+libjson-c
 endef
 
 define Package/libucode/description
@@ -133,7 +132,7 @@ endef
 define Package/ucode-mod-ubus
   $(Package/ucode/default)
   TITLE+= (ubus module)
-  DEPENDS:=ucode +libubus +libblobmsg-json
+  DEPENDS:=ucode +libubus
 endef
 
 define Package/ucode-mod-ubus/description
