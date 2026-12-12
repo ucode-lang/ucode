@@ -45,6 +45,6 @@ __hidden void uc_vallist_free(uc_value_list_t *list);
 
 __hidden ssize_t uc_vallist_add(uc_value_list_t *list, uc_value_t *value);
 __hidden uc_value_type_t uc_vallist_type(uc_value_list_t *list, size_t idx);
-__hidden uc_value_t *uc_vallist_get(uc_value_list_t *list, size_t idx);
+uc_value_t *uc_vallist_get(uc_value_list_t *list, size_t idx);
 
 #endif /* UCODE_VALUE_H */
