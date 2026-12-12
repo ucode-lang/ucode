@@ -1645,13 +1645,14 @@ uc_ubus_defer_common(uc_vm_t *vm, uc_ubus_connection_t *c, uc_ubus_call_res_t *r
 		uloop_timeout_set(&defer->timeout, c->timeout * 1000);
 	}
 	else {
+		ucv_put(res->res);
+		res->res = NULL;
+
 		uc_vm_stack_push(vm, ucv_get(replycb));
 		uc_vm_stack_push(vm, ucv_int64_new(rv));
 
 		if (uc_ubus_vm_call(vm, false, 1))
 			ucv_put(uc_vm_stack_pop(vm));
-
-		ucv_put(res->res);
 	}
 
 	return rv;
