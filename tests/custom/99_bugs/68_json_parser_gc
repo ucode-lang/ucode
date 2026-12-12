@@ -1,0 +1,93 @@
+json() keeps the arrays and objects of an unfinished value away from the
+collector of the VM until the value is complete. A collection that runs
+before then, from the read() method or from the periodic collector, must
+not free them.
+
+-- Testcase --
+{%
+	let chunks = [ '{"a":[1,2,{"b":"', 'xxxxxxxxxxxxxxxx"},[', '{"c":1},{"d":[1,2,3]}', ']],"e":{"f":', '"gggggggggggg"}}' ];
+	let v = json(proto(chunks, { read: function() { gc(); return shift(this); } }));
+
+	gc();
+	printf("%J\n", v);
+%}
+-- End --
+
+-- Expect stdout --
+{ "a": [ 1, 2, { "b": "xxxxxxxxxxxxxxxx" }, [ { "c": 1 }, { "d": [ 1, 2, 3 ] } ] ], "e": { "f": "gggggggggggg" } }
+-- End --
+
+
+The same applied to a complete value, which json() holds while it calls
+read() once more to find the end of the input.
+
+-- Testcase --
+{%
+	let chunks = [ '{"a":[1,2,{"b":"cccccccccccccccc"}]}' ];
+
+	printf("%J\n", json(proto(chunks, { read: function() { gc(); return shift(this); } })));
+%}
+-- End --
+
+-- Expect stdout --
+{ "a": [ 1, 2, { "b": "cccccccccccccccc" } ] }
+-- End --
+
+
+The periodic collector runs when read() creates enough values.
+
+-- Testcase --
+{%
+	let chunks = [ '{"a":[1,2,{"b":"cccccccccccccccc"}],"d":[', '3,4]}' ];
+	let src = proto(chunks, { read: function() {
+		let t = [];
+
+		for (let i = 0; i < 50; i++)
+			push(t, {});
+
+		return shift(this);
+	} });
+
+	printf("%J\n", json(src));
+%}
+-- End --
+
+-- Args --
+-g 10
+-- End --
+
+-- Expect stdout --
+{ "a": [ 1, 2, { "b": "cccccccccccccccc" } ], "d": [ 3, 4 ] }
+-- End --
+
+
+The collector frees the parts of a failed input, and it finds a cycle in a
+value that json() returned.
+
+-- Testcase --
+{%
+	let chunks = [ '{"a":[1,{"b":[', '{"c":[]}],"d":', ' x' ];
+
+	try {
+		json(proto(chunks, { read: function() { gc(); return shift(this); } }));
+	}
+	catch (e) {
+		print(e.message, "\n");
+	}
+
+	let v = json('{"a":[1,{"b":[]}]}');
+
+	v.a[1].b[0] = v;
+	v = null;
+
+	let count = gc("count");
+
+	gc();
+	print(count - gc("count"), "\n");
+%}
+-- End --
+
+-- Expect stdout --
+Failed to parse JSON string: unexpected character
+4
+-- End --

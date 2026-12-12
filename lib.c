@@ -3782,17 +3782,6 @@ uc_replace(uc_vm_t *vm, size_t nargs)
 	return ucv_stringbuf_finish(resbuf);
 }
 
-static bool
-uc_json_size_check(uc_vm_t *vm, size_t size)
-{
-	if (size <= INT_MAX)
-		return true;
-
-	uc_vm_raise_exception(vm, EXCEPTION_RUNTIME, "JSON data too large");
-
-	return false;
-}
-
 static uc_json_parser_t *
 uc_json_from_object(uc_vm_t *vm, uc_value_t *obj, uc_value_t **val)
 {
@@ -3848,12 +3837,6 @@ uc_json_from_object(uc_vm_t *vm, uc_value_t *obj, uc_value_t **val)
 			buf = uc_stringbuf_new();
 			ucv_to_stringbuf_formatted(vm, buf, rbuf, 0, '\0', 0);
 
-			if (!uc_json_size_check(vm, uc_stringbuf_length(buf))) {
-				uc_stringbuf_free(buf);
-
-				goto fail;
-			}
-
 			*val = uc_json_parse(parser, buf->buf, uc_stringbuf_length(buf));
 
 			trail = (uc_json_parser_error(parser) == UC_JSON_SUCCESS &&
@@ -3862,9 +3845,6 @@ uc_json_from_object(uc_vm_t *vm, uc_value_t *obj, uc_value_t **val)
 			uc_stringbuf_free(buf);
 		}
 		else {
-			if (!uc_json_size_check(vm, ucv_string_length(rbuf)))
-				goto fail;
-
 			*val = uc_json_parse(parser, ucv_string_get(rbuf), ucv_string_length(rbuf));
 
 			trail = (uc_json_parser_error(parser) == UC_JSON_SUCCESS &&
@@ -3896,14 +3876,9 @@ out:
 static uc_json_parser_t *
 uc_json_from_string(uc_vm_t *vm, uc_value_t *str, uc_value_t **val)
 {
-	uc_json_parser_t *parser;
+	uc_json_parser_t *parser = uc_json_parser_new(vm);
 	size_t i;
 	char *p;
-
-	if (!uc_json_size_check(vm, ucv_string_length(str) + 1))
-		return NULL;
-
-	parser = uc_json_parser_new(vm);
 
 	/* NB: the len + 1 here is intentional, the terminating \0 byte ends the
 	 * input, so that values without delimiter such as `null` complete */

@@ -529,9 +529,6 @@ bool ucv_prototype_set(uc_value_t *, uc_value_t *);
 
 uc_value_t *ucv_property_get(uc_value_t *, const char *);
 
-uc_value_t *ucv_from_json(uc_vm_t *, json_object *);
-json_object *ucv_to_json(uc_value_t *);
-
 char *ucv_to_string(uc_vm_t *, uc_value_t *);
 char *ucv_to_jsonstring_formatted(uc_vm_t *, uc_value_t *, char, size_t);
 void ucv_to_stringbuf_formatted(uc_vm_t *, uc_stringbuf_t *, uc_value_t *, size_t, char, size_t);

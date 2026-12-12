@@ -33,3 +33,18 @@ false 2 true false
 2 1 2
 
 -- End --
+
+
+The same applied to keys that json() parsed: "a\u0000b" replaced the
+key "a".
+
+-- Testcase --
+{%
+	let v = json('{ "a\\u0000b": 1, "a": 2 }');
+	print(length(v), " ", v["a\u0000b"], " ", v.a, "\n");
+%}
+-- End --
+
+-- Expect stdout --
+2 1 2
+-- End --
