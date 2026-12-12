@@ -69,7 +69,7 @@ bool uc_vm_gc_stop(uc_vm_t *vm);
 
 uc_exception_type_t uc_vm_call(uc_vm_t *vm, bool mcall, size_t nargs);
 
-void __attribute__((format(printf, 3, 0)))
+void __attribute__((format(printf, 3, 4)))
 uc_vm_raise_exception(uc_vm_t *vm, uc_exception_type_t type, const char *fmt, ...);
 uc_value_t *uc_vm_exception_object(uc_vm_t *vm);
 

@@ -1,0 +1,56 @@
+The child process of a task called the task function with a reference that
+it did not own. A tail call in the function released the closure, which the
+arguments of uloop.task() still referred to, so a later collection in the
+child read released memory. The child counts its values before and after
+the tail call: the count is one lower if the tail call released the closure.
+The program waits for the end of its task, so that the task does not end
+while the program exits.
+
+-- Testcase --
+{%
+	import * as uloop from 'uloop';
+
+	uloop.init();
+
+	// With an old libubox, uloop.run() with a timeout returns only when the
+	// loop ends: end the loop from a timer.
+	function run(msecs) {
+		uloop.timer(msecs, () => uloop.end());
+		uloop.run();
+	}
+
+	function wait_task(task) {
+		for (let i = 0; i < 500 && !task.finished(); i++)
+			run(10);
+
+		if (!task.finished())
+			print("task still runs\n");
+	}
+
+	function count() {
+		gc();
+
+		return gc("count");
+	}
+
+	function work(before) {
+		let keep = [];
+
+		for (let i = 0; i < 64; i++)
+			push(keep, [ i ], { i }, "a string that is not a tagged pointer " + i);
+
+		keep = null;
+
+		return count() - before;
+	}
+
+	let task = uloop.task(() => work(count()), (msg) => { print("result ", msg, "\n"); uloop.end(); });
+	uloop.timer(5000, () => { print("no result\n"); uloop.end(); });
+	uloop.run();
+	wait_task(task);
+%}
+-- End --
+
+-- Expect stdout --
+result 0
+-- End --

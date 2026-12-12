@@ -1,0 +1,143 @@
+A function that converts several arguments to text stops at the argument
+whose tostring method called exit(): print() and warn() write the arguments
+before it, and printf() writes nothing.
+
+-- Testcase --
+{%
+	let o = proto({}, { tostring: function() { exit(18); } });
+
+	try {
+		print("a\n", o, "b\n");
+	}
+	catch (e) {
+		print("caught\n");
+	}
+
+	print("not reached\n");
+%}
+-- End --
+
+-- Expect stdout --
+a
+-- End --
+
+-- Expect exitcode --
+18
+-- End --
+
+-- Testcase --
+{%
+	let o = proto({}, { tostring: function() { exit(19); } });
+
+	warn("a\n", o, "b\n");
+%}
+-- End --
+
+-- Expect stderr --
+a
+-- End --
+
+-- Expect exitcode --
+19
+-- End --
+
+-- Testcase --
+{%
+	let o = proto({}, { tostring: function() { exit(20); } });
+
+	printf("%s%s%s\n", "a", o, "b");
+%}
+-- End --
+
+-- Expect stdout --
+-- End --
+
+-- Expect exitcode --
+20
+-- End --
+
+
+The same applies to an exception of the tostring method.
+
+-- Testcase --
+{%
+	let o = proto({}, { tostring: function() { die("failed"); } });
+
+	for (let fn in [
+		() => print("a", o, "b\n"),
+		() => printf("%s%s%s\n", "a", o, "b")
+	]) {
+		try {
+			fn();
+		}
+		catch (e) {
+			print("caught ", e.message, "\n");
+		}
+	}
+%}
+-- End --
+
+-- Expect stdout --
+acaught failed
+caught failed
+-- End --
+
+
+An exception of the replace() callback ends the replacement, so that the call
+for the next match does not drop it.
+
+-- Testcase --
+{%
+	let n = 0;
+
+	try {
+		replace("aaa", /a/g, function() { if (!n++) die("first match"); return "b"; });
+		print("not reached\n");
+	}
+	catch (e) {
+		print(e.message, " ", n, "\n");
+	}
+
+	n = 0;
+
+	try {
+		replace("aaa", "a", function() { if (!n++) die("first match"); return "b"; });
+		print("not reached\n");
+	}
+	catch (e) {
+		print(e.message, " ", n, "\n");
+	}
+%}
+-- End --
+
+-- Expect stdout --
+first match 1
+first match 1
+-- End --
+
+
+replace() calls no callback after the conversion of the subject or of the
+pattern raised an exception.
+
+-- Testcase --
+{%
+	let failing = proto({}, { tostring: function() { die("failed"); } });
+	let subject = [ "abc", failing ];
+	let calls = 0;
+
+	for (let args in [ [ subject, /[a-z]/g ], [ "abc", failing ] ]) {
+		try {
+			replace(args[0], args[1], () => { calls++; return "x"; });
+			print("not reached\n");
+		}
+		catch (e) {
+			print("caught ", e.message, ", calls ", calls, "\n");
+		}
+	}
+%}
+-- End --
+
+-- Expect stdout --
+caught failed, calls 0
+caught failed, calls 0
+-- End --

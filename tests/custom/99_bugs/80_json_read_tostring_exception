@@ -1,0 +1,22 @@
+json() converts a chunk that the read() method of its argument returns to
+text if it is not a string. An exception of that conversion ends json(), so
+that the next call of read() does not drop it.
+
+-- Testcase --
+{%
+	let failing = proto({}, { tostring: function() { die("failed"); } });
+	let reads = 0;
+
+	try {
+		json({ read: function() { return reads++ ? null : [ 1, failing ]; } });
+		print("not reached\n");
+	}
+	catch (e) {
+		print("caught ", e.message, " after ", reads, " read\n");
+	}
+%}
+-- End --
+
+-- Expect stdout --
+caught failed after 1 read
+-- End --

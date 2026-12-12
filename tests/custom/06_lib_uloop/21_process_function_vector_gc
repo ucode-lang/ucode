@@ -1,0 +1,27 @@
+The child of process() converts the argument vector that a function as
+executable returns. The vector stays alive during a collection that a
+tostring method of one of its elements runs.
+
+-- Testcase --
+{%
+	import * as uloop from 'uloop';
+
+	uloop.init();
+
+	uloop.process((args, env) => {
+		let collecting = proto({}, { tostring: function() { gc(); return "x"; } });
+
+		return [ "/bin/echo", collecting, "y" ];
+	}, [], null, (rc) => {
+		print("exit code ", rc, "\n");
+		uloop.end();
+	});
+
+	uloop.run();
+%}
+-- End --
+
+-- Expect stdout --
+x y
+exit code 0
+-- End --

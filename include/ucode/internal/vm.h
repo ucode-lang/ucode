@@ -104,6 +104,8 @@ typedef enum {
 	__I_MAX
 } uc_vm_insn_t;
 
+#define UC_VM_RECURSION_LIMIT 1000
+
 extern uint32_t insns[__I_MAX];
 
 extern const int8_t uc_vm_insn_format[__I_MAX];

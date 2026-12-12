@@ -1242,28 +1242,40 @@ uc_uloop_process_argv(uc_vm_t *vm, uc_value_t *arg0, uc_value_t *list,
 static char **
 uc_uloop_process_envp(uc_vm_t *vm, uc_value_t *env_arg)
 {
+	uc_value_t *entries, *key;
 	uc_stringbuf_t *buf;
 	char **envp;
-	size_t i = 0;
+	size_t i, n;
 
 	if (!env_arg)
 		return environ;
 
-	envp = calloc(ucv_object_length(env_arg) + 1, sizeof(char *));
-
-	if (!envp)
-		return NULL;
+	/* a tostring method of a value can change the object, so convert a
+	 * copy of its entries, which the stack keeps reachable */
+	entries = ucv_array_new(vm);
+	uc_vm_stack_push(vm, entries);
 
 	ucv_object_foreach(env_arg, envk, envv) {
+		ucv_array_push(entries, ucv_string_new(envk));
+		ucv_array_push(entries, ucv_get(envv));
+	}
+
+	n = ucv_array_length(entries) / 2;
+	envp = xcalloc(n + 1, sizeof(char *));
+
+	for (i = 0; i < n; i++) {
+		key = ucv_array_get(entries, i * 2);
 		buf = xprintbuf_new();
 
-		ucv_stringbuf_printf(buf, "%s=", envk);
-		ucv_to_stringbuf(vm, buf, envv, false);
+		ucv_stringbuf_printf(buf, "%s=", ucv_string_get(key));
+		ucv_to_stringbuf(vm, buf, ucv_array_get(entries, i * 2 + 1), false);
 
-		envp[i++] = buf->buf;
+		envp[i] = buf->buf;
 
 		free(buf);
 	}
+
+	ucv_put(uc_vm_stack_pop(vm));
 
 	return envp;
 }
@@ -1285,7 +1297,8 @@ uc_uloop_process_exec(uc_vm_t *vm, uc_value_t *executable,
 		if (!uc_uloop_vm_call(vm, false, 2))
 			_exit(vm->exception.type == EXCEPTION_EXIT ? vm->arg.s32 : -1);
 
-		argv = uc_vm_stack_pop(vm);
+		/* the stack holds the vector while its elements are converted */
+		argv = uc_vm_stack_peek(vm, 0);
 
 		if (ucv_type(argv) != UC_ARRAY || !ucv_array_length(argv))
 			_exit(-1);
@@ -2189,7 +2202,7 @@ uc_uloop_task(uc_vm_t *vm, size_t nargs)
 
 		p = ucv_resource_create(vm, "uloop.pipe", tpipe);
 
-		uc_vm_stack_push(vm, func);
+		uc_vm_stack_push(vm, ucv_get(func));
 		uc_vm_stack_push(vm, ucv_get(p));
 
 		if (uc_uloop_vm_call(vm, false, 1)) {

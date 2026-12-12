@@ -172,6 +172,7 @@ __hidden void uc_thread_context_free(void);
 /* Internal value entry points */
 
 __hidden bool ucv_compare(int, uc_value_t *, uc_value_t *, int *);
+__hidden uc_value_t *ucv_key_resolve_upval(uc_vm_t *, uc_value_t *);
 
 __hidden uc_value_t *ucv_closure_new(uc_vm_t *, uc_function_t *, bool);
 
@@ -179,6 +180,18 @@ __hidden void ucv_free(uc_value_t *, bool);
 __hidden void ucv_unref(uc_weakref_t *);
 __hidden void ucv_ref(uc_weakref_t *, uc_weakref_t *);
 __hidden void ucv_freeall(uc_vm_t *);
+
+__hidden void ucv_stringbuf_overflow(uc_vm_t *);
+__hidden void ucv_stringbuf_add_checked(uc_vm_t *, uc_stringbuf_t *, const char *, size_t);
+
+#define ucv_stringbuf_append_checked(vm, pb, str) \
+	ucv_stringbuf_add_checked(vm, pb, _ucv_is_literal(str), sizeof(str) - 1)
+
+#define ucv_stringbuf_printf_checked(vm, pb, ...) \
+	do { \
+		if (ucv_stringbuf_printf(pb, __VA_ARGS__) < 0) \
+			ucv_stringbuf_overflow(vm); \
+	} while (0)
 
 /* Type-cast helpers */
 #define ucv_as_integer(v)   ((uc_integer_t *)   (v))

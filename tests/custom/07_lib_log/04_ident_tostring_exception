@@ -1,0 +1,32 @@
+openlog() keeps the ident and the options of the earlier call if the
+conversion of the new ident raised an exception. The option 0x20 is
+LOG_PERROR, which copies the messages of syslog() to stderr.
+
+-- Testcase --
+{%
+	import * as log from 'log';
+
+	let failing = proto({}, { tostring: function() { die("failed"); } });
+
+	log.openlog("first", 0x20, "user");
+
+	try {
+		log.openlog([ "second", failing ], 0x20, "user");
+		print("not reached\n");
+	}
+	catch (e) {
+		print("openlog: ", e.message, "\n");
+	}
+
+	log.syslog("info", "message");
+	log.closelog();
+%}
+-- End --
+
+-- Expect stdout --
+openlog: failed
+-- End --
+
+-- Expect stderr --
+first: message
+-- End --

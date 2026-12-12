@@ -611,6 +611,7 @@ typedef struct {
 
 typedef struct {
 	bool mret;
+	uc_value_t *replies;
 	uc_value_t *res;
 } uc_ubus_call_res_t;
 
@@ -1012,13 +1013,14 @@ uc_ubus_connect(uc_vm_t *vm, size_t nargs)
 static void
 uc_ubus_signatures_cb(struct ubus_context *c, struct ubus_object_data *o, void *p)
 {
+	uc_ubus_connection_t *conn = container_of(c, uc_ubus_connection_t, ctx);
 	uc_value_t *arr = p;
 	uc_value_t *sig;
 
 	if (!o->signature)
 		return;
 
-	sig = blob_array_to_ucv(NULL, blob_data(o->signature), blob_len(o->signature), true);
+	sig = blob_array_to_ucv(conn->vm, blob_data(o->signature), blob_len(o->signature), true);
 
 	if (sig)
 		ucv_array_push(arr, sig);
@@ -1112,10 +1114,15 @@ uc_ubus_list(uc_vm_t *vm, size_t nargs)
 
 	res = ucv_array_new(vm);
 
+	/* a callback of another request can start a collection during the lookup */
+	uc_vm_stack_push(vm, ucv_get(res));
+
 	rv = ubus_lookup(&c->ctx,
 	                 objname ? ucv_string_get(objname) : NULL,
 	                 objname ? uc_ubus_signatures_cb : uc_ubus_objects_cb,
 	                 res);
+
+	ucv_put(uc_vm_stack_pop(vm));
 
 	if (rv != UBUS_STATUS_OK) {
 		ucv_put(res);
@@ -1128,24 +1135,17 @@ uc_ubus_list(uc_vm_t *vm, size_t nargs)
 static void
 uc_ubus_call_cb(struct ubus_request *req, int type, struct blob_attr *msg)
 {
+	uc_ubus_deferred_t *defer = container_of(req, uc_ubus_deferred_t, request);
 	uc_ubus_call_res_t *res = req->priv;
 	uc_value_t *val;
 
-	val = msg ? blob_array_to_ucv(NULL, blob_data(msg), blob_len(msg), true) : NULL;
+	val = msg ? blob_array_to_ucv(defer->vm, blob_data(msg), blob_len(msg), true) : NULL;
 
-	if (res->mret) {
-		if (!res->res)
-			res->res = ucv_array_new(NULL);
-
-		ucv_array_push(res->res, val);
-	}
-	else if (!res->res) {
-		res->res = val;
-	}
-	else {
-		/* single-return mode keeps the first reply only */
+	/* single-return mode keeps the first reply only */
+	if (res->mret || (val && !ucv_array_length(res->replies)))
+		ucv_array_push(res->replies, val);
+	else
 		ucv_put(val);
-	}
 }
 
 static void
@@ -1321,6 +1321,29 @@ get_fd(uc_vm_t *vm, uc_value_t *val, bool *handle)
 	return (int)n;
 }
 
+/* Script code can run and start a collection while the request waits for
+ * its replies, so the stack holds the replies until the request ends. */
+static int
+uc_ubus_call_complete(uc_vm_t *vm, uc_ubus_connection_t *c,
+                      uc_ubus_deferred_t *defer, uc_ubus_call_res_t *res)
+{
+	int rv;
+
+	res->replies = ucv_array_new(vm);
+	uc_vm_stack_push(vm, res->replies);
+
+	rv = ubus_complete_request(&c->ctx, &defer->request, c->timeout * 1000);
+
+	if (rv == UBUS_STATUS_OK && !res->mret)
+		res->res = ucv_get(ucv_array_get(res->replies, 0));
+	else if (rv == UBUS_STATUS_OK && ucv_array_length(res->replies))
+		res->res = ucv_get(res->replies);
+
+	ucv_put(uc_vm_stack_pop(vm));
+
+	return rv;
+}
+
 static int
 uc_ubus_call_common(uc_vm_t *vm, uc_ubus_connection_t *c, uc_ubus_call_res_t *res,
                     uint32_t id, uc_value_t *funname, uc_value_t *funargs,
@@ -1406,15 +1429,7 @@ uc_ubus_call_common(uc_vm_t *vm, uc_ubus_connection_t *c, uc_ubus_call_res_t *re
 		if (ret_mode == RET_MODE_IGNORE)
 			ubus_abort_request(&c->ctx, &defer.request);
 		else
-			rv = ubus_complete_request(&c->ctx, &defer.request, c->timeout * 1000);
-	}
-
-	/* replies already converted by uc_ubus_call_cb() are ours to release when
-	 * the request ends non-OK; the callers only hand res->res to the script on
-	 * success */
-	if (rv != UBUS_STATUS_OK) {
-		ucv_put(res->res);
-		res->res = NULL;
+			rv = uc_ubus_call_complete(vm, c, &defer, res);
 	}
 
 	return rv;
@@ -1630,13 +1645,14 @@ uc_ubus_defer_common(uc_vm_t *vm, uc_ubus_connection_t *c, uc_ubus_call_res_t *r
 		uloop_timeout_set(&defer->timeout, c->timeout * 1000);
 	}
 	else {
+		ucv_put(res->res);
+		res->res = NULL;
+
 		uc_vm_stack_push(vm, ucv_get(replycb));
 		uc_vm_stack_push(vm, ucv_int64_new(rv));
 
 		if (uc_ubus_vm_call(vm, false, 1))
 			ucv_put(uc_vm_stack_pop(vm));
-
-		ucv_put(res->res);
 	}
 
 	return rv;
@@ -2321,8 +2337,12 @@ uc_ubus_object_notify(uc_vm_t *vm, size_t nargs)
 	ucv_resource_value_set(res, NOTIFY_RES_STATUS_CB, ucv_get(status_cb));
 
 	if (t >= 0) {
+		/* a callback of another request can start a collection meanwhile */
+		uc_vm_stack_push(vm, ucv_get(res));
+
 		rv = ubus_complete_request(uuobj->ctx, &notifyctx->req.req, t);
 
+		ucv_put(uc_vm_stack_pop(vm));
 		ucv_put(res);
 
 		ok_return(ucv_int64_new(rv));
@@ -2861,7 +2881,12 @@ uc_ubus_object_register(uc_vm_t *vm, uc_ubus_connection_t *c, const char *ubus_o
 	obj->type->methods = obj->methods;
 	obj->type->n_methods = obj->n_methods;
 
+	/* a callback of another request can start a collection meanwhile */
+	uc_vm_stack_push(vm, ucv_get(res));
+
 	rv = ubus_add_object(ctx, obj);
+
+	ucv_put(uc_vm_stack_pop(vm));
 
 	if (rv != UBUS_STATUS_OK)
 		goto out;
@@ -3085,8 +3110,13 @@ uc_ubus_listener(uc_vm_t *vm, size_t nargs)
 	uul->res = res;
 	uul->ev.cb = uc_ubus_listener_cb;
 
+	/* a callback of another request can start a collection meanwhile */
+	uc_vm_stack_push(vm, ucv_get(res));
+
 	rv = ubus_register_event_handler(&c->ctx, &uul->ev,
 	                                 ucv_string_get(pattern));
+
+	ucv_put(uc_vm_stack_pop(vm));
 
 	if (rv != UBUS_STATUS_OK) {
 		ucv_put(res);
@@ -3446,7 +3476,12 @@ uc_ubus_subscriber(uc_vm_t *vm, size_t nargs)
 		uusub->sub.new_obj_cb = uc_ubus_subscriber_new_object_cb;
 #endif
 
+	/* a callback of another request can start a collection meanwhile */
+	uc_vm_stack_push(vm, ucv_get(res));
+
 	rv = ubus_register_subscriber(&c->ctx, &uusub->sub);
+
+	ucv_put(uc_vm_stack_pop(vm));
 
 	if (rv != UBUS_STATUS_OK) {
 		ucv_put(uusub->res);

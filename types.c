@@ -18,6 +18,7 @@
 #include <stdlib.h>
 #include <assert.h>
 #include <errno.h>
+#include <limits.h>
 #include <math.h>
 #include <float.h>
 
@@ -962,6 +963,11 @@ ucv_array_set(uc_value_t *uv, size_t index, uc_value_t *item)
 
 	if (index >= array->count) {
 		uc_vector_extend_init(array, UC_ARRAY_INIT_SIZE, index + 1 - array->count);
+
+		/* the slots above count hold the pointers of removed elements */
+		memset(&array->entries[array->count], 0,
+		       (index - array->count) * sizeof(array->entries[0]));
+
 		array->count = index + 1;
 	}
 	else {
@@ -2972,13 +2978,31 @@ utf8_sequence_length(const char *s, size_t len)
 	return size;
 }
 
+void
+ucv_stringbuf_overflow(uc_vm_t *vm)
+{
+	if (vm != NULL && vm->exception.type == EXCEPTION_NONE)
+		uc_vm_raise_exception(vm, EXCEPTION_RUNTIME, "String too long");
+}
+
+void
+ucv_stringbuf_add_checked(uc_vm_t *vm, uc_stringbuf_t *pb, const char *str, size_t len)
+{
+	int before = printbuf_length(pb);
+
+	_ucv_stringbuf_append(pb, str, len);
+
+	if ((size_t)(printbuf_length(pb) - before) != len)
+		ucv_stringbuf_overflow(vm);
+}
+
 static void
-ucv_to_string_json_encoded(uc_stringbuf_t *pb, const char *s, size_t len, bool regexp)
+ucv_to_string_json_encoded(uc_vm_t *vm, uc_stringbuf_t *pb, const char *s, size_t len, bool regexp)
 {
 	size_t i, size = 0;
 
 	if (!regexp)
-		ucv_stringbuf_append(pb, "\"");
+		ucv_stringbuf_append_checked(vm, pb, "\"");
 
 	for (i = 0; s != NULL && i < len; i++) {
 		/* index-based rather than advancing `s` alongside `i`, since the
@@ -2988,46 +3012,46 @@ ucv_to_string_json_encoded(uc_stringbuf_t *pb, const char *s, size_t len, bool r
 
 		switch (*b) {
 		case '"':
-			ucv_stringbuf_append(pb, "\\\"");
+			ucv_stringbuf_append_checked(vm, pb, "\\\"");
 			break;
 
 		case '\\':
-			ucv_stringbuf_append(pb, "\\\\");
+			ucv_stringbuf_append_checked(vm, pb, "\\\\");
 			break;
 
 		case '\b':
-			ucv_stringbuf_append(pb, "\\b");
+			ucv_stringbuf_append_checked(vm, pb, "\\b");
 			break;
 
 		case '\f':
-			ucv_stringbuf_append(pb, "\\f");
+			ucv_stringbuf_append_checked(vm, pb, "\\f");
 			break;
 
 		case '\n':
-			ucv_stringbuf_append(pb, "\\n");
+			ucv_stringbuf_append_checked(vm, pb, "\\n");
 			break;
 
 		case '\r':
-			ucv_stringbuf_append(pb, "\\r");
+			ucv_stringbuf_append_checked(vm, pb, "\\r");
 			break;
 
 		case '\t':
-			ucv_stringbuf_append(pb, "\\t");
+			ucv_stringbuf_append_checked(vm, pb, "\\t");
 			break;
 
 		case '/':
-			ucv_stringbuf_append(pb, "/");
+			ucv_stringbuf_append_checked(vm, pb, "/");
 			break;
 
 		default:
 			if (*b < 0x20) {
-				ucv_stringbuf_printf(pb, "\\u%04x", *b);
+				ucv_stringbuf_printf_checked(vm, pb, "\\u%04x", *b);
 
 				break;
 			}
 
 			if (*b < 0x80) {
-				ucv_stringbuf_addstr(pb, s + i, 1);
+				ucv_stringbuf_add_checked(vm, pb, s + i, 1);
 
 				break;
 			}
@@ -3041,19 +3065,19 @@ ucv_to_string_json_encoded(uc_stringbuf_t *pb, const char *s, size_t len, bool r
 			size = utf8_sequence_length(s + i, len - i);
 
 			if (size > 0) {
-				ucv_stringbuf_addstr(pb, s + i, size);
+				ucv_stringbuf_add_checked(vm, pb, s + i, size);
 
 				i += size - 1;
 			}
 			else
-				ucv_stringbuf_addstr(pb, "\\ufffd", 6);
+				ucv_stringbuf_add_checked(vm, pb, "\\ufffd", 6);
 
 			break;
 		}
 	}
 
 	if (!regexp)
-		ucv_stringbuf_append(pb, "\"");
+		ucv_stringbuf_append_checked(vm, pb, "\"");
 }
 
 static bool
@@ -3087,12 +3111,12 @@ ucv_call_tostring(uc_vm_t *vm, uc_stringbuf_t *pb, uc_value_t *uv, bool json)
 		l = ucv_string_length(str);
 
 		if (json)
-			ucv_to_string_json_encoded(pb, s, l, false);
+			ucv_to_string_json_encoded(vm, pb, s, l, false);
 		else if (s)
-			ucv_stringbuf_addstr(pb, s, l);
+			ucv_stringbuf_add_checked(vm, pb, s, l);
 	}
 	else if (json) {
-		ucv_stringbuf_append(pb, "\"\"");
+		ucv_stringbuf_append_checked(vm, pb, "\"\"");
 	}
 
 	ucv_put(str);
@@ -3103,25 +3127,37 @@ ucv_call_tostring(uc_vm_t *vm, uc_stringbuf_t *pb, uc_value_t *uv, bool json)
 void
 _ucv_stringbuf_append(uc_stringbuf_t *pb, const char *str, size_t len)
 {
+	/* printbuf takes an int length; a longer append cannot succeed */
+	if (len > INT_MAX)
+		return;
+
 	printbuf_memappend_fast(pb, str, (int)len);
 }
 
 static void
-ucv_to_stringbuf_add_padding(uc_stringbuf_t *pb, char pad_char, size_t pad_size)
+ucv_to_stringbuf_add_padding(uc_vm_t *vm, uc_stringbuf_t *pb, char pad_char, size_t pad_size)
 {
 	if (pad_char != '\0' && pad_char != '\1') {
-		ucv_stringbuf_append(pb, "\n");
-		printbuf_memset(pb, -1, pad_char, pad_size);
+		ucv_stringbuf_append_checked(vm, pb, "\n");
+
+		if (printbuf_memset(pb, -1, pad_char, pad_size) < 0)
+			ucv_stringbuf_overflow(vm);
 	}
 	else {
-		ucv_stringbuf_append(pb, " ");
+		ucv_stringbuf_append_checked(vm, pb, " ");
 	}
 }
 
 static void
-ucv_to_stringbuf_add_double(uc_stringbuf_t *pb, double val, bool json)
+ucv_to_stringbuf_add_double(uc_vm_t *vm, uc_stringbuf_t *pb, double val, bool json)
 {
 	int len = ucv_stringbuf_printf(pb, "%.14g", val);
+
+	if (len < 0) {
+		ucv_stringbuf_overflow(vm);
+
+		return;
+	}
 
 	if (!json)
 		return;
@@ -3130,7 +3166,7 @@ ucv_to_stringbuf_add_double(uc_stringbuf_t *pb, double val, bool json)
 		if (*p == '.' || *p == 'e')
 			return;
 
-	ucv_stringbuf_append(pb, ".0");
+	ucv_stringbuf_append_checked(vm, pb, ".0");
 }
 
 void
@@ -3152,7 +3188,7 @@ ucv_to_stringbuf_formatted(uc_vm_t *vm, uc_stringbuf_t *pb, uc_value_t *uv, size
 	char *s;
 
 	if (ucv_is_marked(uv)) {
-		ucv_stringbuf_append(pb, "null");
+		ucv_stringbuf_append_checked(vm, pb, "null");
 
 		return;
 	}
@@ -3183,40 +3219,40 @@ ucv_to_stringbuf_formatted(uc_vm_t *vm, uc_stringbuf_t *pb, uc_value_t *uv, size
 
 	switch (ucv_type(uv)) {
 	case UC_NULL:
-		ucv_stringbuf_append(pb, "null");
+		ucv_stringbuf_append_checked(vm, pb, "null");
 		break;
 
 	case UC_BOOLEAN:
 		if (ucv_boolean_get(uv))
-			ucv_stringbuf_append(pb, "true");
+			ucv_stringbuf_append_checked(vm, pb, "true");
 		else
-			ucv_stringbuf_append(pb, "false");
+			ucv_stringbuf_append_checked(vm, pb, "false");
 		break;
 
 	case UC_INTEGER:
 		if (ucv_is_u64(uv))
-			ucv_stringbuf_printf(pb, "%" PRIu64, ucv_uint64_get(uv));
+			ucv_stringbuf_printf_checked(vm, pb, "%" PRIu64, ucv_uint64_get(uv));
 		else
-			ucv_stringbuf_printf(pb, "%" PRId64, ucv_int64_get(uv));
+			ucv_stringbuf_printf_checked(vm, pb, "%" PRId64, ucv_int64_get(uv));
 		break;
 
 	case UC_DOUBLE:
 		d = ucv_double_get(uv);
 
 		if (json && isnan(d))
-			ucv_stringbuf_append(pb, "\"NaN\"");
+			ucv_stringbuf_append_checked(vm, pb, "\"NaN\"");
 		else if (json && d == INFINITY)
-			ucv_stringbuf_append(pb, "1e309");
+			ucv_stringbuf_append_checked(vm, pb, "1e309");
 		else if (json && d == -INFINITY)
-			ucv_stringbuf_append(pb, "-1e309");
+			ucv_stringbuf_append_checked(vm, pb, "-1e309");
 		else if (isnan(d))
-			ucv_stringbuf_append(pb, "NaN");
+			ucv_stringbuf_append_checked(vm, pb, "NaN");
 		else if (d == INFINITY)
-			ucv_stringbuf_append(pb, "Infinity");
+			ucv_stringbuf_append_checked(vm, pb, "Infinity");
 		else if (d == -INFINITY)
-			ucv_stringbuf_append(pb, "-Infinity");
+			ucv_stringbuf_append_checked(vm, pb, "-Infinity");
 		else
-			ucv_to_stringbuf_add_double(pb, d, json);
+			ucv_to_stringbuf_add_double(vm, pb, d, json);
 
 		break;
 
@@ -3226,9 +3262,9 @@ ucv_to_stringbuf_formatted(uc_vm_t *vm, uc_stringbuf_t *pb, uc_value_t *uv, size
 
 		if (s) {
 			if (json)
-				ucv_to_string_json_encoded(pb, s, l, false);
+				ucv_to_string_json_encoded(vm, pb, s, l, false);
 			else
-				ucv_stringbuf_addstr(pb, s, l);
+				ucv_stringbuf_add_checked(vm, pb, s, l);
 		}
 
 		break;
@@ -3236,68 +3272,68 @@ ucv_to_stringbuf_formatted(uc_vm_t *vm, uc_stringbuf_t *pb, uc_value_t *uv, size
 	case UC_ARRAY:
 		array = ucv_as_array(uv);
 
-		ucv_stringbuf_append(pb, "[");
+		ucv_stringbuf_append_checked(vm, pb, "[");
 
 		for (i = 0; i < array->count; i++) {
 			if (i)
-				ucv_stringbuf_append(pb, ",");
+				ucv_stringbuf_append_checked(vm, pb, ",");
 
-			ucv_to_stringbuf_add_padding(pb, pad_char, (depth + 1) * pad_size);
+			ucv_to_stringbuf_add_padding(vm, pb, pad_char, (depth + 1) * pad_size);
 			ucv_to_stringbuf_formatted(vm, pb, array->entries[i], depth + 1, pad_char ? pad_char : '\1', pad_size);
 
 			if (vm != NULL && !pending && vm->exception.type != EXCEPTION_NONE)
 				break;
 		}
 
-		ucv_to_stringbuf_add_padding(pb, pad_char, depth * pad_size);
-		ucv_stringbuf_append(pb, "]");
+		ucv_to_stringbuf_add_padding(vm, pb, pad_char, depth * pad_size);
+		ucv_stringbuf_append_checked(vm, pb, "]");
 		break;
 
 	case UC_OBJECT:
-		ucv_stringbuf_append(pb, "{");
+		ucv_stringbuf_append_checked(vm, pb, "{");
 
 		i = 0;
 		ucv_object_foreach(uv, key, val) {
 			if (i++)
-				ucv_stringbuf_append(pb, ",");
+				ucv_stringbuf_append_checked(vm, pb, ",");
 
-			ucv_to_stringbuf_add_padding(pb, pad_char, (depth + 1) * pad_size);
-			ucv_to_string_json_encoded(pb, key, strlen(key), false);
-			ucv_stringbuf_append(pb, ": ");
+			ucv_to_stringbuf_add_padding(vm, pb, pad_char, (depth + 1) * pad_size);
+			ucv_to_string_json_encoded(vm, pb, key, strlen(key), false);
+			ucv_stringbuf_append_checked(vm, pb, ": ");
 			ucv_to_stringbuf_formatted(vm, pb, val, depth + 1, pad_char ? pad_char : '\1', pad_size);
 
 			if (vm != NULL && !pending && vm->exception.type != EXCEPTION_NONE)
 				break;
 		}
 
-		ucv_to_stringbuf_add_padding(pb, pad_char, depth * pad_size);
-		ucv_stringbuf_append(pb, "}");
+		ucv_to_stringbuf_add_padding(vm, pb, pad_char, depth * pad_size);
+		ucv_stringbuf_append_checked(vm, pb, "}");
 		break;
 
 	case UC_REGEXP:
 		regexp = ucv_as_regexp(uv);
 
 		if (json)
-			ucv_stringbuf_append(pb, "\"");
+			ucv_stringbuf_append_checked(vm, pb, "\"");
 
-		ucv_stringbuf_append(pb, "/");
-		ucv_to_string_json_encoded(pb, regexp->source, strlen(regexp->source), true);
-		ucv_stringbuf_append(pb, "/");
+		ucv_stringbuf_append_checked(vm, pb, "/");
+		ucv_to_string_json_encoded(vm, pb, regexp->source, strlen(regexp->source), true);
+		ucv_stringbuf_append_checked(vm, pb, "/");
 
 		if (regexp->global)
-			ucv_stringbuf_append(pb, "g");
+			ucv_stringbuf_append_checked(vm, pb, "g");
 
 		if (regexp->icase)
-			ucv_stringbuf_append(pb, "i");
+			ucv_stringbuf_append_checked(vm, pb, "i");
 
 		if (regexp->newline)
-			ucv_stringbuf_append(pb, "s");
+			ucv_stringbuf_append_checked(vm, pb, "s");
 
 		if (regexp->multiline)
-			ucv_stringbuf_append(pb, "m");
+			ucv_stringbuf_append_checked(vm, pb, "m");
 
 		if (json)
-			ucv_stringbuf_append(pb, "\"");
+			ucv_stringbuf_append_checked(vm, pb, "\"");
 
 		break;
 
@@ -3306,44 +3342,44 @@ ucv_to_stringbuf_formatted(uc_vm_t *vm, uc_stringbuf_t *pb, uc_value_t *uv, size
 		function = closure->function;
 
 		if (json)
-			ucv_stringbuf_append(pb, "\"");
+			ucv_stringbuf_append_checked(vm, pb, "\"");
 
 		if (!closure->is_arrow) {
-			ucv_stringbuf_append(pb, "function");
+			ucv_stringbuf_append_checked(vm, pb, "function");
 
 			if (function->name[0]) {
-				ucv_stringbuf_append(pb, " ");
-				ucv_stringbuf_addstr(pb, function->name, strlen(function->name));
+				ucv_stringbuf_append_checked(vm, pb, " ");
+				ucv_stringbuf_add_checked(vm, pb, function->name, strlen(function->name));
 			}
 		}
 
-		ucv_stringbuf_append(pb, "(");
+		ucv_stringbuf_append_checked(vm, pb, "(");
 
 		for (i = 1; i <= function->nargs; i++) {
 			argname = uc_chunk_debug_get_variable(&function->chunk, i - 1, i, false);
 
 			if (i > 1)
-				ucv_stringbuf_append(pb, ", ");
+				ucv_stringbuf_append_checked(vm, pb, ", ");
 
 			if (i == function->nargs && function->vararg)
-				ucv_stringbuf_append(pb, "...");
+				ucv_stringbuf_append_checked(vm, pb, "...");
 
 			if (argname) {
 				s = ucv_string_get(argname);
 				l = ucv_string_length(argname);
 
 				if (s)
-					ucv_stringbuf_addstr(pb, s, l);
+					ucv_stringbuf_add_checked(vm, pb, s, l);
 
 				ucv_put(argname);
 
 				continue;
 			}
 
-			ucv_stringbuf_printf(pb, "[arg%zu]", i);
+			ucv_stringbuf_printf_checked(vm, pb, "[arg%zu]", i);
 		}
 
-		ucv_stringbuf_printf(pb, ")%s { ... }%s",
+		ucv_stringbuf_printf_checked(vm, pb, ")%s { ... }%s",
 			closure->is_arrow ? " =>" : "",
 			json ? "\"" : "");
 
@@ -3352,7 +3388,7 @@ ucv_to_stringbuf_formatted(uc_vm_t *vm, uc_stringbuf_t *pb, uc_value_t *uv, size
 	case UC_CFUNCTION:
 		cfunction = ucv_as_cfunction(uv);
 
-		ucv_stringbuf_printf(pb, "%sfunction%s%s(...) { [native code] }%s",
+		ucv_stringbuf_printf_checked(vm, pb, "%sfunction%s%s(...) { [native code] }%s",
 			json ? "\"" : "",
 			cfunction->name[0] ? " " : "",
 			cfunction->name[0] ? cfunction->name : "",
@@ -3363,7 +3399,7 @@ ucv_to_stringbuf_formatted(uc_vm_t *vm, uc_stringbuf_t *pb, uc_value_t *uv, size
 	case UC_RESOURCE:
 		restype = ucv_resource_type(uv);
 
-		ucv_stringbuf_printf(pb, "%s<%s %p>%s",
+		ucv_stringbuf_printf_checked(vm, pb, "%s<%s %p>%s",
 			json ? "\"" : "",
 			restype ? restype->name : "resource",
 			ucv_resource_data(uv, NULL),
@@ -3379,7 +3415,7 @@ ucv_to_stringbuf_formatted(uc_vm_t *vm, uc_stringbuf_t *pb, uc_value_t *uv, size
 		else if (vm != NULL && ref->slot < vm->stack.count)
 			ucv_to_stringbuf_formatted(vm, pb, vm->stack.entries[ref->slot], depth, pad_char, pad_size);
 		else
-			ucv_stringbuf_printf(pb, "%s<upvalref %p>%s",
+			ucv_stringbuf_printf_checked(vm, pb, "%s<upvalref %p>%s",
 				json ? "\"" : "",
 				uv,
 				json ? "\"" : "");
@@ -3387,7 +3423,7 @@ ucv_to_stringbuf_formatted(uc_vm_t *vm, uc_stringbuf_t *pb, uc_value_t *uv, size
 		break;
 
 	case UC_PROGRAM:
-		ucv_stringbuf_printf(pb, "%s<program %p>%s",
+		ucv_stringbuf_printf_checked(vm, pb, "%s<program %p>%s",
 			json ? "\"" : "",
 			uv,
 			json ? "\"" : "");
@@ -3395,7 +3431,7 @@ ucv_to_stringbuf_formatted(uc_vm_t *vm, uc_stringbuf_t *pb, uc_value_t *uv, size
 		break;
 
 	case UC_SOURCE:
-		ucv_stringbuf_printf(pb, "%s<source %p>%s",
+		ucv_stringbuf_printf_checked(vm, pb, "%s<source %p>%s",
 			json ? "\"" : "",
 			uv,
 			json ? "\"" : "");
@@ -3762,6 +3798,15 @@ ucv_key_to_string(uc_vm_t *vm, uc_value_t *val)
 	return NULL;
 }
 
+/* A tostring method of a key can raise an exception. The text of the key is
+ * not complete then, and a metamethod call would drop the exception. */
+static bool
+ucv_key_failed(uc_vm_t *vm, uc_value_t *key)
+{
+	return vm != NULL && ucv_type(key) != UC_STRING &&
+	       vm->exception.type != EXCEPTION_NONE;
+}
+
 static int64_t
 ucv_key_to_index(uc_value_t *val)
 {
@@ -3826,6 +3871,12 @@ ucv_key_get_raw(uc_vm_t *vm, uc_value_t *scope, uc_value_t *key, bool *found)
 	if (!*found) {
 		k = ucv_key_to_string(vm, key);
 
+		if (ucv_key_failed(vm, key)) {
+			free(k);
+
+			return NULL;
+		}
+
 		/* Check resource type prototype first */
 		if (ucv_type(scope) == UC_RESOURCE) {
 			uc_value_t *uv = scope;
@@ -3872,7 +3923,7 @@ ucv_key_get_raw(uc_vm_t *vm, uc_value_t *scope, uc_value_t *key, bool *found)
 }
 
 /* Resolve an upvalue reference (if any) to its current value. */
-static uc_value_t *
+uc_value_t *
 ucv_key_resolve_upval(uc_vm_t *vm, uc_value_t *v)
 {
 	uc_upvalref_t *ref;
@@ -3914,14 +3965,43 @@ ucv_key_resolve_upval(uc_vm_t *vm, uc_value_t *v)
  * A metamethod which is an object (or array) rather than a function is not
  * invoked: the operation is re-dispatched on that value with the same key,
  * which gives the delegated value a chance to store or delete the key itself
- * or provide its own metamethod. Cycles are not a problem, each hop is a
- * fresh property access bound by the VM's recursion limit.
+ * or provide its own metamethod. A hop recurses without a call frame, so the
+ * call frame limit of the VM does not count it: UC_VM_RECURSION_LIMIT active
+ * hops, in a cycle for instance, raise "Too much recursion" on their own.
  *
  * Arrays keep their dense storage: keys which are valid indices never dispatch
  * a metamethod at all, on the delete path such a key is refused outright since
  * array elements are positional and not deletable. Passing vm == NULL performs
  * the raw operation only.
  */
+
+/* The hops on the C stack of this thread. A metamethod function that a hop
+ * ends in can start further hops, which add to the same count. */
+static __thread size_t delegation_hops;
+
+/* The stack holds the target during the hop: the operation converts the key
+ * again, and that code can remove the target from the prototype. */
+static bool
+ucv_delegation_enter(uc_vm_t *vm, uc_value_t *target)
+{
+	if (delegation_hops >= UC_VM_RECURSION_LIMIT) {
+		uc_vm_raise_exception(vm, EXCEPTION_RUNTIME, "Too much recursion");
+
+		return false;
+	}
+
+	delegation_hops++;
+	uc_vm_stack_push(vm, ucv_get(target));
+
+	return true;
+}
+
+static void
+ucv_delegation_leave(uc_vm_t *vm)
+{
+	ucv_put(uc_vm_stack_pop(vm));
+	delegation_hops--;
+}
 
 /* Invoke `meta` as method on `scope`, passing `key` and optionally `val` and
  * storing the result in `rvp`. Returns false if the metamethod raised, in
@@ -3985,7 +4065,9 @@ ucv_object_has_key(uc_vm_t *vm, uc_value_t *obj, uc_value_t *key)
 	char *s = ucv_key_to_string(vm, key);
 	bool found = false;
 
-	ucv_object_get(obj, s ? s : ucv_string_get(key), &found);
+	if (!ucv_key_failed(vm, key))
+		ucv_object_get(obj, s ? s : ucv_string_get(key), &found);
+
 	free(s);
 
 	return found;
@@ -3995,9 +4077,11 @@ static bool
 ucv_object_put_key(uc_vm_t *vm, uc_value_t *obj, uc_value_t *key, uc_value_t *val)
 {
 	char *s = ucv_key_to_string(vm, key);
-	bool rv;
+	bool rv = false;
 
-	rv = ucv_object_add(obj, s ? s : ucv_string_get(key), val);
+	if (!ucv_key_failed(vm, key))
+		rv = ucv_object_add(obj, s ? s : ucv_string_get(key), val);
+
 	free(s);
 
 	if (!rv)
@@ -4010,9 +4094,11 @@ static bool
 ucv_object_del_key(uc_vm_t *vm, uc_value_t *obj, uc_value_t *key)
 {
 	char *s = ucv_key_to_string(vm, key);
-	bool rv;
+	bool rv = false;
 
-	rv = ucv_object_delete(obj, s ? s : ucv_string_get(key));
+	if (!ucv_key_failed(vm, key))
+		rv = ucv_object_delete(obj, s ? s : ucv_string_get(key));
+
 	free(s);
 
 	return rv;
@@ -4051,6 +4137,9 @@ ucv_key_get(uc_vm_t *vm, uc_value_t *scope, uc_value_t *key)
 
 	val = ucv_key_get_raw(vm, scope, key, &found);
 
+	if (ucv_key_failed(vm, key))
+		return NULL;
+
 	if (found)
 		return ucv_key_resolve_upval(vm, val);
 
@@ -4063,9 +4152,17 @@ ucv_key_get(uc_vm_t *vm, uc_value_t *scope, uc_value_t *key)
 
 	/* a __get__ which is itself an object is a delegation target: look the key
 	 * up inside it instead, where it may exist, be virtual, or miss just as
-	 * on the original scope */
-	if (ucv_type(meta) == UC_OBJECT || ucv_type(meta) == UC_ARRAY)
-		return ucv_key_get(vm, meta, key);
+	 * on the original scope. The stack holds the target: the lookup converts
+	 * the key again, and that code can remove the target from the prototype. */
+	if (ucv_type(meta) == UC_OBJECT || ucv_type(meta) == UC_ARRAY) {
+		if (!ucv_delegation_enter(vm, meta))
+			return NULL;
+
+		val = ucv_key_get(vm, meta, key);
+		ucv_delegation_leave(vm);
+
+		return val;
+	}
 
 	if (!ucv_is_callable(meta))
 		return NULL;
@@ -4079,7 +4176,7 @@ ucv_key_get(uc_vm_t *vm, uc_value_t *scope, uc_value_t *key)
 uc_value_t *
 ucv_key_set(uc_vm_t *vm, uc_value_t *scope, uc_value_t *key, uc_value_t *val)
 {
-	uc_value_t *meta = NULL;
+	uc_value_t *meta = NULL, *rv;
 	int64_t idx;
 
 	/* only a null key is invalid, a null value stores null */
@@ -4125,6 +4222,9 @@ ucv_key_set(uc_vm_t *vm, uc_value_t *scope, uc_value_t *key, uc_value_t *val)
 		return NULL;
 	}
 
+	if (ucv_key_failed(vm, key))
+		return NULL;
+
 	/* meta may already be set from the strict array check above */
 	if (vm != NULL) {
 		if (meta == NULL)
@@ -4132,8 +4232,15 @@ ucv_key_set(uc_vm_t *vm, uc_value_t *scope, uc_value_t *key, uc_value_t *val)
 
 		/* a __set__ which is itself an object is a delegation target: store the
 		 * key inside it instead, mirroring an object __get__ */
-		if (ucv_type(meta) == UC_OBJECT || ucv_type(meta) == UC_ARRAY)
-			return ucv_key_set(vm, meta, key, val);
+		if (ucv_type(meta) == UC_OBJECT || ucv_type(meta) == UC_ARRAY) {
+			if (!ucv_delegation_enter(vm, meta))
+				return NULL;
+
+			rv = ucv_key_set(vm, meta, key, val);
+			ucv_delegation_leave(vm);
+
+			return rv;
+		}
 
 		if (ucv_is_callable(meta)) {
 			if (!ucv_meta_invoke(vm, scope, meta, key, val))
@@ -4190,38 +4297,46 @@ ucv_key_delete(uc_vm_t *vm, uc_value_t *scope, uc_value_t *key)
 		break;
 	}
 
-	if (vm != NULL) {
-		if (!refused) {
-			meta = ucv_metamethod_lookup(scope, "__delete__");
+	if (ucv_key_failed(vm, key))
+		return false;
 
-			/* a __delete__ which is itself an object is a delegation target:
-			 * delete the key inside it, mirroring an object __get__ */
-			if (ucv_type(meta) == UC_OBJECT || ucv_type(meta) == UC_ARRAY)
-				return ucv_key_delete(vm, meta, key);
+	if (vm != NULL && !refused) {
+		meta = ucv_metamethod_lookup(scope, "__delete__");
 
-			if (ucv_is_callable(meta)) {
-				/* by convention, a truthy return value means "deleted" */
-				deleted = ucv_meta_call(vm, scope, meta, key, NULL, &rv) && ucv_is_truish(rv);
-				ucv_put(rv);
+		/* a __delete__ which is itself an object is a delegation target:
+		 * delete the key inside it, mirroring an object __get__ */
+		if (ucv_type(meta) == UC_OBJECT || ucv_type(meta) == UC_ARRAY) {
+			if (!ucv_delegation_enter(vm, meta))
+				return false;
 
-				return deleted;
-			}
+			deleted = ucv_key_delete(vm, meta, key);
+			ucv_delegation_leave(vm);
 
-			/* objects delete the key as own property below, arrays and resources
-			 * have no storage to remove it from */
-			refused = (ucv_type(scope) != UC_OBJECT);
+			return deleted;
 		}
 
-		/* a key which neither own storage nor a __delete__ metamethod can handle
-		 * makes this an unsupported operation, reported the way the VM reports
-		 * `delete 1` and friends: a plain false would merely read as "the key
-		 * wasn't there" */
-		if (refused) {
-			uc_vm_raise_exception(vm, EXCEPTION_REFERENCE,
-			                      "left-hand side expression is not an object");
+		if (ucv_is_callable(meta)) {
+			/* by convention, a truthy return value means "deleted" */
+			deleted = ucv_meta_call(vm, scope, meta, key, NULL, &rv) && ucv_is_truish(rv);
+			ucv_put(rv);
 
-			return false;
+			return deleted;
 		}
+
+		/* objects delete the key as own property below, arrays and resources
+		 * have no storage to remove it from */
+		refused = (ucv_type(scope) != UC_OBJECT);
+	}
+
+	/* a key which neither own storage nor a __delete__ metamethod can handle
+	 * makes this an unsupported operation, reported the way the VM reports
+	 * `delete 1` and friends: a plain false would merely read as "the key
+	 * wasn't there" */
+	if (vm != NULL && refused) {
+		uc_vm_raise_exception(vm, EXCEPTION_REFERENCE,
+		                      "left-hand side expression is not an object");
+
+		return false;
 	}
 
 	return ucv_object_del_key(vm, scope, key);

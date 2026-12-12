@@ -346,6 +346,12 @@ uc_print_common(uc_vm_t *vm, size_t nargs, FILE *fh)
 		}
 		else if (item != NULL) {
 			p = ucv_to_string(vm, item);
+
+			if (vm->exception.type != EXCEPTION_NONE) {
+				free(p);
+				break;
+			}
+
 			len = strlen(p);
 			reslen += fwrite(p, 1, len, fh);
 			free(p);
@@ -2404,7 +2410,7 @@ uc_values(uc_vm_t *vm, size_t nargs)
 
 	ucv_object_foreach(obj, key, val) {
 		(void)key;
-		ucv_array_push(arr, ucv_get(val));
+		ucv_array_push(arr, ucv_key_resolve_upval(vm, val));
 	}
 
 	return arr;
@@ -2569,7 +2575,7 @@ uc_printf_common(uc_vm_t *vm, size_t nargs, uc_stringbuf_t *buf)
 
 	for (last = p = fstr; *p; p++) {
 		if (*p == '%') {
-			ucv_stringbuf_addstr(buf, last, p - last);
+			ucv_stringbuf_add_checked(vm, buf, last, p - last);
 
 			last = p++;
 
@@ -2750,7 +2756,7 @@ parse_precision:
 
 			switch (conv) {
 			case FMT_C_NONE:
-				ucv_stringbuf_addstr(buf, cfmt, strlen(cfmt));
+				ucv_stringbuf_add_checked(vm, buf, cfmt, strlen(cfmt));
 				break;
 
 			case FMT_C_INT:
@@ -2761,7 +2767,7 @@ parse_precision:
 				if (errno == ERANGE)
 					n = (int64_t)ucv_to_unsigned(arg);
 
-				ucv_stringbuf_printf(buf, sfmt, n);
+				ucv_stringbuf_printf_checked(vm, buf, sfmt, n);
 				break;
 
 			case FMT_C_UINT:
@@ -2772,19 +2778,19 @@ parse_precision:
 				if (errno == ERANGE)
 					u = (uint64_t)ucv_to_integer(arg);
 
-				ucv_stringbuf_printf(buf, sfmt, u);
+				ucv_stringbuf_printf_checked(vm, buf, sfmt, u);
 				break;
 
 			case FMT_C_DBL:
 				argidx++;
 				d = ucv_to_double(uc_fn_arg(argpos));
-				ucv_stringbuf_printf(buf, sfmt, d);
+				ucv_stringbuf_printf_checked(vm, buf, sfmt, d);
 				break;
 
 			case FMT_C_CHR:
 				argidx++;
 				n = ucv_to_integer(uc_fn_arg(argpos));
-				ucv_stringbuf_printf(buf, sfmt, (int)n);
+				ucv_stringbuf_printf_checked(vm, buf, sfmt, (int)n);
 				break;
 
 			case FMT_C_STR:
@@ -2793,16 +2799,16 @@ parse_precision:
 
 				switch (ucv_type(arg)) {
 				case UC_STRING:
-					ucv_stringbuf_printf(buf, sfmt, ucv_string_get(arg));
+					ucv_stringbuf_printf_checked(vm, buf, sfmt, ucv_string_get(arg));
 					break;
 
 				case UC_NULL:
-					ucv_stringbuf_append(buf, "(null)");
+					ucv_stringbuf_append_checked(vm, buf, "(null)");
 					break;
 
 				default:
 					s = ucv_to_string(vm, arg);
-					ucv_stringbuf_printf(buf, sfmt, s ? s : "(null)");
+					ucv_stringbuf_printf_checked(vm, buf, sfmt, s ? s : "(null)");
 					free(s);
 				}
 
@@ -2815,7 +2821,7 @@ parse_precision:
 					precision > 0 ? (precision > 1 ? ' ' : '\t') : '\0',
 					precision > 0 ? (precision > 1 ? precision - 1 : 1) : 0);
 
-				ucv_stringbuf_printf(buf, sfmt, s ? s : "null");
+				ucv_stringbuf_printf_checked(vm, buf, sfmt, s ? s : "null");
 				free(s);
 				break;
 			}
@@ -2824,7 +2830,7 @@ parse_precision:
 		}
 	}
 
-	ucv_stringbuf_addstr(buf, last, p - last);
+	ucv_stringbuf_add_checked(vm, buf, last, p - last);
 }
 
 /**
@@ -2920,11 +2926,12 @@ static uc_value_t *
 uc_printf(uc_vm_t *vm, size_t nargs)
 {
 	uc_stringbuf_t *buf = xprintbuf_new();
-	size_t len;
+	size_t len = 0;
 
 	uc_printf_common(vm, nargs, buf);
 
-	len = fwrite(buf->buf, 1, printbuf_length(buf), vm->output);
+	if (vm->exception.type == EXCEPTION_NONE)
+		len = fwrite(buf->buf, 1, printbuf_length(buf), vm->output);
 
 	printbuf_free(buf);
 
@@ -3603,6 +3610,19 @@ uc_replace_str(uc_vm_t *vm, uc_value_t *str,
 	free(r);
 }
 
+static bool
+uc_replace_match(uc_vm_t *vm, uc_value_t *replace,
+                 const char *subject, regmatch_t *pmatch, size_t plen,
+                 uc_stringbuf_t *resbuf)
+{
+	if (ucv_is_callable(replace))
+		uc_replace_cb(vm, replace, subject, pmatch, plen, resbuf);
+	else
+		uc_replace_str(vm, replace, subject, pmatch, plen, resbuf);
+
+	return vm->exception.type == EXCEPTION_NONE;
+}
+
 /**
  * Replace occurrences of the specified pattern in the string passed as the
  * first argument.
@@ -3659,11 +3679,12 @@ uc_replace(uc_vm_t *vm, size_t nargs)
 	uc_value_t *pattern = uc_fn_arg(1);
 	uc_value_t *replace = uc_fn_arg(2);
 	uc_value_t *limitval = uc_fn_arg(3);
-	bool sb_freeable, pt_freeable;
+	bool sb_freeable, pt_freeable = false;
 	regmatch_t *pmatch = NULL;
 	size_t pl, nmatch, nvis, limit;
 	uc_regexp_t *re = NULL;
 	uc_stringbuf_t *resbuf;
+	uc_value_t *rv = NULL;
 	int eflags = 0;
 
 	if (!pattern || !subject || !replace)
@@ -3683,6 +3704,12 @@ uc_replace(uc_vm_t *vm, size_t nargs)
 		return NULL;
 
 	sb = uc_cast_string(vm, &subject, &sb_freeable);
+	pt = re ? NULL : uc_cast_string(vm, &pattern, &pt_freeable);
+
+	/* the call of a replace callback drops a pending exception */
+	if (vm->exception.type != EXCEPTION_NONE)
+		goto out;
+
 	resbuf = ucv_stringbuf_new();
 	limit = limitval ? ucv_uint64_get(limitval) : SIZE_MAX;
 
@@ -3695,10 +3722,8 @@ uc_replace(uc_vm_t *vm, size_t nargs)
 
 			ucv_stringbuf_addstr(resbuf, p, pmatch[0].rm_so);
 
-			if (ucv_is_callable(replace))
-				uc_replace_cb(vm, replace, p, pmatch, nvis, resbuf);
-			else
-				uc_replace_str(vm, replace, p, pmatch, nvis, resbuf);
+			if (!uc_replace_match(vm, replace, p, pmatch, nvis, resbuf))
+				break;
 
 			if (pmatch[0].rm_so != pmatch[0].rm_eo) {
 				p += pmatch[0].rm_eo;
@@ -3725,7 +3750,6 @@ uc_replace(uc_vm_t *vm, size_t nargs)
 		ucv_stringbuf_addstr(resbuf, p, strlen(p));
 	}
 	else {
-		pt = uc_cast_string(vm, &pattern, &pt_freeable);
 		pl = strlen(pt);
 
 		l = p = sb;
@@ -3737,10 +3761,8 @@ uc_replace(uc_vm_t *vm, size_t nargs)
 				pmatch[0].rm_so = p - l;
 				pmatch[0].rm_eo = pmatch[0].rm_so + pl;
 
-				if (ucv_is_callable(replace))
-					uc_replace_cb(vm, replace, l, pmatch, 1, resbuf);
-				else
-					uc_replace_str(vm, replace, l, pmatch, 1, resbuf);
+				if (!uc_replace_match(vm, replace, l, pmatch, 1, resbuf))
+					break;
 
 				if (pl) {
 					l = p + pl;
@@ -3758,17 +3780,20 @@ uc_replace(uc_vm_t *vm, size_t nargs)
 		}
 
 		ucv_stringbuf_addstr(resbuf, l, strlen(l));
-
-		if (pt_freeable)
-			free(pt);
 	}
+
+	rv = ucv_stringbuf_finish(resbuf);
+
+out:
+	if (pt_freeable)
+		free(pt);
 
 	free(pmatch);
 
 	if (sb_freeable)
 		free(sb);
 
-	return ucv_stringbuf_finish(resbuf);
+	return rv;
 }
 
 static struct json_tokener *
@@ -3825,6 +3850,13 @@ uc_json_from_object(uc_vm_t *vm, uc_value_t *obj, json_object **jso)
 		if (ucv_type(rbuf) != UC_STRING) {
 			buf = xprintbuf_new();
 			ucv_to_stringbuf_formatted(vm, buf, rbuf, 0, '\0', 0);
+
+			/* the next call of read() drops a pending exception */
+			if (vm->exception.type != EXCEPTION_NONE) {
+				printbuf_free(buf);
+
+				goto fail;
+			}
 
 			*jso = json_tokener_parse_ex(tok, buf->buf, printbuf_length(buf));
 
@@ -4240,6 +4272,15 @@ uc_warn(uc_vm_t *vm, size_t nargs)
 	return uc_print_common(vm, nargs, stderr);
 }
 
+static void
+uc_system_args_free(const char **arglist)
+{
+	for (size_t i = 0; arglist[i]; i++)
+		free((char *)arglist[i]);
+
+	free(arglist);
+}
+
 /**
  * Executes the given command, waits for completion, and returns the resulting
  * exit code.
@@ -4322,12 +4363,16 @@ uc_system(uc_vm_t *vm, size_t nargs)
 			return NULL;
 		}
 
-		arglist = xalloc(sizeof(*arglist) * (len + 1));
+		arglist = xcalloc(len + 1, sizeof(*arglist));
 
-		for (i = 0; i < len; i++)
+		for (i = 0; i < len && vm->exception.type == EXCEPTION_NONE; i++)
 			arglist[i] = ucv_to_string(vm, ucv_array_get(cmdline, i));
 
-		arglist[i] = NULL;
+		if (vm->exception.type != EXCEPTION_NONE) {
+			uc_system_args_free(arglist);
+
+			return NULL;
+		}
 
 		break;
 
@@ -4398,10 +4443,7 @@ uc_system(uc_vm_t *vm, size_t nargs)
 		if (tms > 0)
 			sigprocmask(SIG_SETMASK, &sigomask, NULL);
 
-		for (i = 0; arglist[i]; i++)
-			free((char *)arglist[i]);
-
-		free(arglist);
+		uc_system_args_free(arglist);
 
 		if (WIFEXITED(rc))
 			return ucv_int64_new(WEXITSTATUS(rc));
@@ -4417,10 +4459,7 @@ fail:
 	if (tms > 0)
 		sigprocmask(SIG_SETMASK, &sigomask, NULL);
 
-	for (i = 0; arglist[i]; i++)
-		free((char *)arglist[i]);
-
-	free(arglist);
+	uc_system_args_free(arglist);
 
 	uc_vm_raise_exception(vm, EXCEPTION_RUNTIME,
 	                      "%s(): %s", fn, strerror(errno));
@@ -5048,7 +5087,7 @@ uc_b64dec(uc_vm_t *vm, size_t nargs)
 	const char *src;
 	unsigned int ch;
 	uint8_t val;
-	size_t off;
+	size_t off, len;
 
 	if (ucv_type(str) != UC_STRING)
 		return NULL;
@@ -5056,12 +5095,14 @@ uc_b64dec(uc_vm_t *vm, size_t nargs)
 	buf = ucv_stringbuf_new();
 	src = ucv_string_get(str);
 	off = printbuf_length(buf);
+	len = ((ucv_string_length(str) + 3) / 4) * 3;
 
 	state = BYTE1;
 
 	/* memset the last expected output char to pre-grow the output buffer */
-	if (printbuf_memset(buf, off + ((ucv_string_length(str) + 3) / 4) * 3, 0, 1)) {
+	if (len > INT_MAX - off || printbuf_memset(buf, off + len, 0, 1)) {
 		printbuf_free(buf);
+		ucv_stringbuf_overflow(vm);
 
 		return NULL;
 	}
@@ -5205,9 +5246,16 @@ uc_b64enc(uc_vm_t *vm, size_t nargs)
 	if (ucv_type(str) != UC_STRING)
 		return NULL;
 
+	len = ucv_string_length(str);
+
+	if ((len + 2) / 3 > (INT_MAX - 1) / 4) {
+		ucv_stringbuf_overflow(vm);
+
+		return NULL;
+	}
+
 	buf = ucv_stringbuf_new();
 	src = ucv_string_get(str);
-	len = ucv_string_length(str);
 
 	while (2 < len) {
 		input[0] = (unsigned char)*src++;
@@ -5930,7 +5978,12 @@ uc_hexenc(uc_vm_t *vm, size_t nargs)
 	len = printbuf_length(buf) - off;
 
 	/* memset the last expected output char to grow the output buffer */
-	printbuf_memset(buf, off + len * 2, 0, 1);
+	if (len > (INT_MAX - off) / 2 || printbuf_memset(buf, off + len * 2, 0, 1)) {
+		printbuf_free(buf);
+		ucv_stringbuf_overflow(vm);
+
+		return NULL;
+	}
 
 	/* translate string into hex back to front to reuse the same buffer */
 	while (len > 0) {
@@ -6011,7 +6064,12 @@ uc_hexdec(uc_vm_t *vm, size_t nargs)
 	off = printbuf_length(buf);
 
 	/* preallocate the output buffer */
-	printbuf_memset(buf, off, 0, n / 2 + 1);
+	if (n / 2 >= INT_MAX || printbuf_memset(buf, off, 0, n / 2 + 1)) {
+		printbuf_free(buf);
+		ucv_stringbuf_overflow(vm);
+
+		return NULL;
+	}
 
 	for (i = 0, n = 0; i < len; i++) {
 		if (!isxdigit(p[i]))

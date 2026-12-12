@@ -3118,51 +3118,6 @@ next_step(uc_vm_t *vm, uc_function_t **fnp, uint8_t *ip, bool single, size_t *de
 	return next_parent(vm, fnp);
 }
 
-static uc_value_t *
-load_constval(uc_value_list_t *vallist, size_t cidx)
-{
-	uc_value_type_t t = (cidx < vallist->isize)
-		? (vallist->index[cidx] & 7) : TAG_INVAL;
-
-	if (t == TAG_STR) {
-		char buf[sizeof(vallist->index[0])] = { 0 };
-		size_t len = (vallist->index[cidx] >> 3) & 31;
-
-		for (size_t j = 1; j <= len; j++)
-			buf[j-1] = (vallist->index[cidx] >> (j << 3));
-
-		return ucv_string_new_length(buf, len);
-	}
-	else if (t == TAG_LSTR) {
-		size_t off = (vallist->index[cidx] >> 3);
-
-		if (off + sizeof(uint32_t) <= vallist->dsize) {
-			char *p = vallist->data + off;
-			size_t len = be32toh(*(uint32_t *)p);
-
-			if (off + sizeof(uint32_t) + len <= vallist->dsize)
-				return ucv_string_new_length(p + sizeof(uint32_t), len);
-		}
-	}
-	else if (t == TAG_DBL) {
-		size_t off = (vallist->index[cidx] >> 3);
-
-		if (off + sizeof(double) <= vallist->dsize)
-			return ucv_double_new(uc_double_unpack(vallist->data + off, false));
-	}
-	else if (t == TAG_NUM) {
-		return ucv_uint64_new(vallist->index[cidx] >> 3);
-	}
-	else if (t == TAG_LNUM) {
-		size_t off = (vallist->index[cidx] >> 3);
-
-		if (off + sizeof(uint64_t) <= vallist->dsize)
-			return ucv_uint64_new(be64toh(*(uint64_t *)(vallist->data + off)));
-	}
-
-	return NULL;
-}
-
 /* Data-only extraction of local variables/upvalues for the current frame,
  * for the VARIABLES protocol response and BACKTRACE's optional per-frame
  * variable dump - the client owns all rendering (column widths, colors,
@@ -3198,7 +3153,7 @@ build_variables_json(uc_vm_t *vm, uc_callframe_t *frame)
 		if (decls->entries[i].from > pos || decls->entries[i].to < pos)
 			continue;
 
-		uc_value_t *vname = load_constval(names, decls->entries[i].nameidx);
+		uc_value_t *vname = uc_vallist_get(names, decls->entries[i].nameidx);
 		size_t slot = decls->entries[i].slot;
 		bool is_upval = slot >= (size_t)-1 / 2;
 		uc_value_t *item = ucv_object_new(vm);
@@ -3222,7 +3177,7 @@ build_variables_json(uc_vm_t *vm, uc_callframe_t *frame)
 				if (decls->entries[j].from > pos || decls->entries[j].to < pos)
 					continue;
 
-				uc_value_t *other = load_constval(names, decls->entries[j].nameidx);
+				uc_value_t *other = uc_vallist_get(names, decls->entries[j].nameidx);
 				bool same = other && ucv_is_equal(vname, other);
 
 				ucv_put(other);
@@ -3582,7 +3537,7 @@ eval_expr(uc_vm_t *vm, uc_callframe_t *frame, char *expr, uc_value_t **res,
 		if (decls->entries[i].from > pos || decls->entries[i].to < pos)
 			continue;
 
-		uc_value_t *vname = load_constval(names, decls->entries[i].nameidx);
+		uc_value_t *vname = uc_vallist_get(names, decls->entries[i].nameidx);
 		bool already;
 
 		if (!vname)
@@ -3698,7 +3653,7 @@ eval_expr(uc_vm_t *vm, uc_callframe_t *frame, char *expr, uc_value_t **res,
 		if (decls->entries[i].from > pos || decls->entries[i].to < pos)
 			continue;
 
-		uc_value_t *vname = load_constval(names, decls->entries[i].nameidx);
+		uc_value_t *vname = uc_vallist_get(names, decls->entries[i].nameidx);
 		bool exists = false;
 		uc_value_t *newval = vname
 			? ucv_object_get(scope, ucv_string_get(vname), &exists) : NULL;
@@ -4822,7 +4777,7 @@ proto_cmd_disasm(uc_vm_t *vm, debug_breakpoint_t *dbk, uc_value_t *payload, int 
 			operand = ucv_uint64_new(arg.u32);
 
 			if (insn == I_LOAD) {
-				uc_value_t *cv = load_constval(&target->program->constants, arg.u32);
+				uc_value_t *cv = uc_vallist_get(&target->program->constants, arg.u32);
 				ucv_object_add(item, "constant", cv);
 			}
 			else if (insn == I_LLOC || insn == I_SLOC || insn == I_LUPV || insn == I_SUPV) {
@@ -4835,7 +4790,7 @@ proto_cmd_disasm(uc_vm_t *vm, debug_breakpoint_t *dbk, uc_value_t *payload, int 
 					ucv_string_new(vn ? ucv_string_get(vn) : "(unknown)"));
 			}
 			else if (insn == I_LVAR || insn == I_SVAR) {
-				uc_value_t *vn = load_constval(&target->program->constants, arg.u32);
+				uc_value_t *vn = uc_vallist_get(&target->program->constants, arg.u32);
 
 				ucv_object_add(item, "variable_kind", ucv_string_new("global"));
 				ucv_object_add(item, "variable_name",

@@ -226,7 +226,11 @@ _write_vector(size_t count, size_t itemsize, void *data, FILE *file)
 	char z[sizeof(uint32_t) - 1] = { 0 };
 
 	write_u32(count, file);
-	fwrite(data, itemsize, count, file);
+
+	/* an empty vector has no data allocated for it */
+	if (count)
+		fwrite(data, itemsize, count, file);
+
 	fwrite(z, 1, pad, file);
 }
 

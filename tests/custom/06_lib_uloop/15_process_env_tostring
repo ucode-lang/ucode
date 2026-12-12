@@ -1,0 +1,64 @@
+process() iterated over the environment dictionary while it converted the
+values. A tostring method of a value that added keys made it write past the
+end of the array that it had sized by the number of keys, and a growth of
+the table of the object released the entry that the iteration read next.
+The environment holds the entries that the dictionary had before the
+conversion, for a program name and for a function as the executable.
+
+-- Testcase --
+{%
+	import * as uloop from 'uloop';
+	import * as fs from 'fs';
+
+	uloop.init();
+
+	const tmpdir = fs.mkdtemp('./ucode-uloop-env-XXXXXX');
+	const outfile = tmpdir + '/out';
+
+	let env = {};
+
+	function run(executable, args) {
+		env = {};
+
+		env.FIRST = proto({}, {
+			tostring: function() {
+				for (let i = 0; i < 20; i++)
+					env[`ADDED_${i}`] = `v${i}`;
+
+				return "first";
+			}
+		});
+
+		env.LAST = "last";
+
+		uloop.process(executable, args, env, (status) => {
+			printf("status: %d\n", status);
+			print(fs.readfile(outfile));
+			uloop.end();
+		});
+
+		let timeout = uloop.timer(5000, () => {
+			print("timeout\n");
+			uloop.end();
+		});
+
+		uloop.run();
+		timeout.cancel();
+	}
+
+	const args = [ "-c", `echo "$FIRST [$ADDED_0] [$ADDED_19] $LAST" > ${outfile}` ];
+
+	run("/bin/sh", args);
+	run((args, env) => [ "/bin/sh", ...args ], args);
+
+	fs.unlink(outfile);
+	fs.rmdir(tmpdir);
+%}
+-- End --
+
+-- Expect stdout --
+status: 0
+first [] [] last
+status: 0
+first [] [] last
+-- End --

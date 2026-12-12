@@ -160,6 +160,47 @@ typedef struct {
 	char *breakpoint;
 } compile_opts_t;
 
+static uc_vm_status_t
+result_print(uc_vm_t *vm, uc_value_t **res)
+{
+	uc_exception_handler_t *exhandler;
+	uc_stringbuf_t *pb;
+
+	if (ucv_type(*res) == UC_STRING) {
+		fwrite(ucv_string_get(*res), ucv_string_length(*res), 1, stdout);
+
+		return STATUS_OK;
+	}
+
+	pb = xprintbuf_new();
+
+	ucv_to_stringbuf_formatted(vm, pb, *res, 0, '\t', 1);
+
+	if (vm->exception.type == EXCEPTION_NONE)
+		fwrite(pb->buf, pb->bpos, 1, stdout);
+
+	printbuf_free(pb);
+
+	switch (vm->exception.type) {
+	case EXCEPTION_NONE:
+		return STATUS_OK;
+
+	case EXCEPTION_EXIT:
+		ucv_put(*res);
+		*res = ucv_int64_new(vm->arg.s32);
+
+		return STATUS_EXIT;
+
+	default:
+		exhandler = uc_vm_exception_handler_get(vm);
+
+		if (exhandler)
+			exhandler(vm, &vm->exception);
+
+		return ERROR_RUNTIME;
+	}
+}
+
 static int
 compile(uc_vm_t *vm, uc_source_t *src, FILE *precompile, const compile_opts_t *opts)
 {
@@ -285,23 +326,13 @@ compile(uc_vm_t *vm, uc_source_t *src, FILE *precompile, const compile_opts_t *o
 
 	uc_vm_status_t status = uc_vm_execute(vm, program, &res);
 
+	if (status == STATUS_OK && autoprint)
+		status = result_print(vm, &res);
+
 	rc = status;
 
 	switch (rc) {
 	case STATUS_OK:
-		if (autoprint) {
-			if (ucv_type(res) == UC_STRING) {
-				fwrite(ucv_string_get(res), ucv_string_length(res), 1, stdout);
-			}
-			else {
-				uc_stringbuf_t *pb = xprintbuf_new();
-
-				ucv_to_stringbuf_formatted(vm, pb, res, 0, '\t', 1);
-				fwrite(pb->buf, pb->bpos, 1, stdout);
-				printbuf_free(pb);
-			}
-		}
-
 		rc = 0;
 		break;
 
@@ -457,8 +488,9 @@ parse_compile_flags(char *opt, char **interp, uc_search_path_t *dynlink_list,
 }
 
 static bool
-parse_define_file(char *opt, uc_value_t *globals)
+parse_define_file(char *opt, uc_vm_t *vm)
 {
+	uc_value_t *globals = uc_vm_scope_get(vm);
 	enum json_tokener_error err = json_tokener_continue;
 	char buf[128], *name = NULL, *p;
 	struct json_tokener *tok;
@@ -525,11 +557,11 @@ parse_define_file(char *opt, uc_value_t *globals)
 	}
 
 	if (name && *name) {
-		ucv_object_add(globals, name, ucv_from_json(NULL, jso));
+		ucv_object_add(globals, name, ucv_from_json(vm, jso));
 	}
 	else {
 		json_object_object_foreach(jso, key, val)
-			ucv_object_add(globals, key, ucv_from_json(NULL, val));
+			ucv_object_add(globals, key, ucv_from_json(vm, val));
 	}
 
 	json_object_put(jso);
@@ -538,8 +570,9 @@ parse_define_file(char *opt, uc_value_t *globals)
 }
 
 static bool
-parse_define_string(char *opt, uc_value_t *globals)
+parse_define_string(char *opt, uc_vm_t *vm)
 {
+	uc_value_t *globals = uc_vm_scope_get(vm);
 	enum json_tokener_error err;
 	struct json_tokener *tok;
 	json_object *jso = NULL;
@@ -589,12 +622,12 @@ parse_define_string(char *opt, uc_value_t *globals)
 	}
 
 	if (name && *name) {
-		ucv_object_add(globals, name, ucv_from_json(NULL, jso));
+		ucv_object_add(globals, name, ucv_from_json(vm, jso));
 		rv = true;
 	}
 	else if (json_object_is_type(jso, json_type_object)) {
 		json_object_object_foreach(jso, key, val)
-			ucv_object_add(globals, key, ucv_from_json(NULL, val));
+			ucv_object_add(globals, key, ucv_from_json(vm, val));
 		rv = true;
 	}
 	else {
@@ -622,7 +655,7 @@ parse_search_path(char *pattern, uc_parse_config_t *config)
 	if (!len)
 		return;
 
-	while (pattern[len-1] == '/')
+	while (len > 0 && pattern[len-1] == '/')
 		pattern[--len] = 0;
 
 	xasprintf(&p, "%s/*.so", pattern);
@@ -784,7 +817,7 @@ main(int argc, char **argv)
 			break;
 
 		case 'D':
-			if (!parse_define_string(optarg, uc_vm_scope_get(&vm))) {
+			if (!parse_define_string(optarg, &vm)) {
 				rv = 1;
 				goto out;
 			}
@@ -792,7 +825,7 @@ main(int argc, char **argv)
 			break;
 
 		case 'F':
-			if (!parse_define_file(optarg, uc_vm_scope_get(&vm))) {
+			if (!parse_define_file(optarg, &vm)) {
 				rv = 1;
 				goto out;
 			}

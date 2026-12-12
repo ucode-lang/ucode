@@ -883,7 +883,7 @@ uc_vm_call_function(uc_vm_t *vm, uc_value_t *ctx, uc_value_t *fno, bool mcall,
 	uint16_t slot, tmp;
 
 	/* a tail invocation reuses the current frame, so it never grows the stack */
-	if (!tail && vm->callframes.count >= 1000) {
+	if (!tail && vm->callframes.count >= UC_VM_RECURSION_LIMIT) {
 		uc_vm_raise_exception(vm, EXCEPTION_RUNTIME, "Too much recursion");
 		ucv_put(ctx);
 		ucv_put(fno);
@@ -1482,7 +1482,7 @@ uc_vm_exit_pending(uc_vm_t *vm)
 	return vm->exception.type == EXCEPTION_EXIT && vm->callframes.count > 0;
 }
 
-void __attribute__((format(printf, 3, 0)))
+void __attribute__((format(printf, 3, 4)))
 uc_vm_raise_exception(uc_vm_t *vm, uc_exception_type_t type, const char *fmt, ...)
 {
 	va_list ap;
@@ -2658,14 +2658,15 @@ uc_vm_insn_nobj(uc_vm_t *vm, uc_vm_insn_t insn)
 static void
 uc_vm_insn_stcall(uc_vm_t *vm, uc_vm_insn_t insn)
 {
-	uc_cfn_ptr_t fptr = uc_stdlib_function_by_slot(vm->arg.u32 >> 16);
+	size_t slot = vm->arg.u32 >> 16;
+	uc_cfn_ptr_t fptr = uc_stdlib_function_by_slot(slot);
 	size_t nargs = vm->arg.u32 & 0xffff;
 	size_t keep = vm->stack.count - nargs;
 	uc_value_t *res = NULL;
 
 	if (!fptr) {
 		uc_vm_raise_exception(vm, EXCEPTION_RUNTIME,
-		                      "unknown standard library slot %zu", vm->arg.u32 >> 16);
+		                      "unknown standard library slot %zu", slot);
 	}
 	else {
 		res = fptr(vm, nargs);
@@ -2714,7 +2715,7 @@ uc_vm_insn_mobj(uc_vm_t *vm, uc_vm_insn_t insn)
 	case UC_OBJECT:
 		; /* a label can only be part of a statement and a declaration is not a statement */
 		ucv_object_foreach(src, k, v)
-			ucv_object_add(dst, k, ucv_get(v));
+			ucv_object_add(dst, k, ucv_key_resolve_upval(vm, v));
 
 		ucv_put(src);
 		break;
@@ -3214,7 +3215,10 @@ uc_vm_insn_print(uc_vm_t *vm, uc_vm_insn_t insn)
 	case UC_OBJECT:
 	case UC_ARRAY:
 		p = ucv_to_jsonstring(vm, v);
-		fwrite(p, 1, strlen(p), vm->output);
+
+		if (vm->exception.type == EXCEPTION_NONE)
+			fwrite(p, 1, strlen(p), vm->output);
+
 		free(p);
 		break;
 
@@ -3227,7 +3231,10 @@ uc_vm_insn_print(uc_vm_t *vm, uc_vm_insn_t insn)
 
 	default:
 		p = ucv_to_string(vm, v);
-		fwrite(p, 1, strlen(p), vm->output);
+
+		if (vm->exception.type == EXCEPTION_NONE)
+			fwrite(p, 1, strlen(p), vm->output);
+
 		free(p);
 	}
 

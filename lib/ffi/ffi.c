@@ -553,11 +553,24 @@
 
 #define CLNS_INDEX ((1u<<CT_FUNC)|(1u<<CT_EXTERN)|(1u<<CT_CONSTVAL))
 
+/* The slot owns the symbol cache, so that the collector finds it */
+enum {
+	CLIB_SLOT_CACHE,
+	CLIB_SLOT_MAX
+};
+
 typedef struct {
 	void *dlh;
 	char *name;
 	uc_value_t *cache;
 } uc_ffi_clib_t;
+
+static void
+clib_cache_init(uc_vm_t *vm, uc_value_t *res, uc_ffi_clib_t *lib)
+{
+	lib->cache = ucv_object_new(vm);
+	ucv_resource_value_set(res, CLIB_SLOT_CACHE, lib->cache);
+}
 
 /* A wrapped C function. The value is an "ffi.cfn" resource whose prototype
  * carries a __call__ metamethod; the C symbol pointer and its C type id live
@@ -1800,6 +1813,7 @@ typedef struct {
 	ffi_cif cif;
 	void *codeloc;
 	uc_vm_t *vm;
+	/* borrowed: the closure resource or the stack of the call holds it */
 	uc_value_t *func;
 	CType *ct;
 	/* Return type descriptor, when one had to be synthesized for it. Nothing
@@ -1944,7 +1958,7 @@ ct_to_closure(uc_vm_t *vm, CTState *cts, CType *ct, uc_value_t *func)
 	}
 
 	context->codeloc = codeloc;
-	context->func = ucv_get(func);
+	context->func = func;
 	context->vm = vm;
 	context->ct = ct;
 
@@ -2109,6 +2123,9 @@ uc_closure_tostring(uc_vm_t *vm, size_t nargs)
 }
 
 static uc_value_t *
+ffi_cast(uc_vm_t *vm, CTState *cts, CTypeID id, uc_value_t *src, GCcdata *src_cd);
+
+static uc_value_t *
 uc_closure_cast(uc_vm_t *vm, size_t nargs)
 {
 	uc_value_t *this_arg = _uc_fn_this_res(vm);
@@ -2133,14 +2150,7 @@ uc_closure_cast(uc_vm_t *vm, size_t nargs)
 		return NULL;
 	}
 
-	if (cd->ctypeid == id)
-		return ucv_get(this_arg);
-
-	/* create a new plain cdata with the target type, copying the pointer value */
-	uc_value_t *res = uc_cdata_new(vm, id, d->size);
-	*(void **)uc_cdata_dataptr(res) = *(void **)cdataptr(cd);
-
-	return res;
+	return ffi_cast(vm, cts, id, this_arg, cd);
 }
 
 /* Create a C closure bound to a ucode function: allocate a libffi closure
@@ -2595,7 +2605,6 @@ out:
 			uc_closure_context_t *cc =
 				(uc_closure_context_t *)((uintptr_t)ptr & ~(uintptr_t)1u);
 
-			ucv_put(cc->func);
 			uc_closure_context_free(cc);
 		}
 		else {
@@ -4800,6 +4809,71 @@ uc_ffi_fill(uc_vm_t *vm, size_t nargs)
 	return NULL;
 }
 
+/* A pointer cast keeps its source and the references of the source. The
+ * collector follows value slots only, so the cast value is an extended
+ * resource whose slot holds a second reference to the array in `refs`. */
+static uc_value_t *
+cdata_new_cast(uc_vm_t *vm, CTypeID id, CTSize sz, uc_value_t *src, GCcdata *src_cd)
+{
+	uc_value_t *res;
+	GCcdata *cd;
+
+	res = ucv_resource_create_ex(vm, "ffi.ctype", (void **)&cd, 1, sizeof(*cd) + sz);
+
+	if (!res)
+		return NULL;
+
+	cd->ctypeid = ctype_check(ctype_cts(vm), id);
+	cd->isvla = 0;
+	cd->refs = ucv_array_new(NULL);
+	ucv_resource_value_set(res, 0, ucv_get(cd->refs));
+
+	ucv_array_push(cd->refs, ucv_get(src));
+
+	for (size_t i = 0; i < ucv_array_length(src_cd->refs); i++)
+		ucv_array_push(cd->refs, ucv_get(ucv_array_get(src_cd->refs, i)));
+
+	return res;
+}
+
+static uc_value_t *
+ffi_cast(uc_vm_t *vm, CTState *cts, CTypeID id, uc_value_t *src, GCcdata *src_cd)
+{
+	CType *d = ctype_raw(cts, id);
+	uc_value_t *res;
+	GCcdata *cd;
+
+	if (!ctype_isnum(d->info) && !ctype_isptr(d->info) && !ctype_isenum(d->info)) {
+		uc_value_t *repr = uc_ctype_repr(vm, id, NULL);
+
+		uc_vm_raise_exception(vm, EXCEPTION_TYPE,
+		                      "invalid cast to type '%s', only casts to "
+							  "numbers, enums or pointers are allowed",
+							  ucv_string_get(repr));
+
+		ucv_put(repr);
+
+		return NULL;
+	}
+
+	if (src_cd && src_cd->ctypeid == id)
+		return ucv_get(src);
+
+	if (src_cd && ctype_isptr(d->info))
+		res = cdata_new_cast(vm, id, d->size, src, src_cd);
+	else
+		res = uc_cdata_new(vm, id, d->size);
+
+	cd = ucv_resource_data(res, "ffi.ctype");
+
+	if (!cd)
+		return NULL;
+
+	uc_cconv_ct_tv(cts, d, cdataptr(cd), src, CCF_CAST, &cd->refs);
+
+	return res;
+}
+
 /**
  * Cast a value to a different C type.
  *
@@ -4848,49 +4922,9 @@ uc_ffi_cast(uc_vm_t *vm, size_t nargs)
 {
 	CTState *cts = ctype_cts(vm);
 	CTypeID id = ffi_checkctype(vm, nargs, 0, cts, NULL);
-	CType *d = ctype_raw(cts, id);
 	uc_value_t *init = uc_fn_arg(1);
-	GCcdata *cd = ucv_cdata_data(init);
 
-	if (!ctype_isnum(d->info) && !ctype_isptr(d->info) && !ctype_isenum(d->info)) {
-		uc_value_t *repr = uc_ctype_repr(vm, id, NULL);
-
-		uc_vm_raise_exception(vm, EXCEPTION_TYPE,
-		                      "invalid cast to type '%s', only casts to "
-							  "numbers, enums or pointers are allowed",
-							  ucv_string_get(repr));
-
-		ucv_put(repr);
-
-		return NULL;
-	}
-
-	if (cd && cd->ctypeid == id)
-		return ucv_get(init);
-
-	uc_value_t *res = uc_cdata_new(vm, id, d->size);
-	uc_value_t *refs = NULL;
-
-	/* when we're casting to pointer, keep references to original memory */
-	if (cd && ctype_isptr(d->info)) {
-		refs = ucv_array_new(vm);
-
-		/* keep reference to original value itself */
-		ucv_array_push(refs, ucv_get(init));
-
-		/* merge original values references */
-		uc_value_t *src_refs = cd->refs;
-
-		for (size_t i = 0; i < ucv_array_length(src_refs); i++)
-			ucv_array_push(refs, ucv_get(ucv_array_get(src_refs, i)));
-	}
-
-	uc_cconv_ct_tv(cts, d, uc_cdata_dataptr(res), init, CCF_CAST, &refs);
-
-	cd = ucv_resource_data(res, "ffi.ctype");
-	cd->refs = refs;
-
-	return res;
+	return ffi_cast(vm, cts, id, init, ucv_cdata_data(init));
 }
 
 /**
@@ -4935,47 +4969,8 @@ uc_ctype_cast(uc_vm_t *vm, size_t nargs)
 
 	CTState *cts = ctype_cts(vm);
 	CTypeID id = ffi_checkctype(vm, nargs, 0, cts, NULL);
-	CType *d = ctype_raw(cts, id);
 
-	if (!ctype_isnum(d->info) && !ctype_isptr(d->info) && !ctype_isenum(d->info)) {
-		uc_value_t *repr = uc_ctype_repr(vm, id, NULL);
-
-		uc_vm_raise_exception(vm, EXCEPTION_TYPE,
-		                      "invalid cast to type '%s', only casts to "
-							  "numbers, enums or pointers are allowed",
-							  ucv_string_get(repr));
-
-		ucv_put(repr);
-
-		return NULL;
-	}
-
-	if (cd->ctypeid == id)
-		return ucv_get(this_arg);
-
-	uc_value_t *res = uc_cdata_new(vm, id, d->size);
-	uc_value_t *refs = NULL;
-
-	/* when we're casting to pointer, keep references to original memory */
-	if (ctype_isptr(d->info)) {
-		refs = ucv_array_new(vm);
-
-		/* keep reference to original value itself */
-		ucv_array_push(refs, ucv_get(this_arg));
-
-		/* merge original values references */
-		uc_value_t *src_refs = cd->refs;
-
-		for (size_t i = 0; i < ucv_array_length(src_refs); i++)
-			ucv_array_push(refs, ucv_get(ucv_array_get(src_refs, i)));
-	}
-
-	uc_cconv_ct_tv(cts, d, uc_cdata_dataptr(res), this_arg, CCF_CAST, &refs);
-
-	GCcdata *res_cd = ucv_resource_data(res, "ffi.ctype");
-	res_cd->refs = refs;
-
-	return res;
+	return ffi_cast(vm, cts, id, this_arg, cd);
 }
 
 /**
@@ -5357,9 +5352,9 @@ uc_ffi_dlopen(uc_vm_t *vm, size_t nargs)
 
 	uc_value_t *lib_obj = ucv_resource_new_with_proto(
 		vm, ucv_resource_type_lookup(vm, "ffi.clib"),
-		(void **)&lib, 0, datasize, methods);
+		(void **)&lib, CLIB_SLOT_MAX, datasize, methods);
 
-	lib->cache = ucv_object_new(vm);
+	clib_cache_init(vm, lib_obj, lib);
 	lib->dlh = dlh;
 
 	/* Copy library name into the allocated block right after the struct */
@@ -5622,8 +5617,6 @@ close_clib(void *ud)
 {
 	uc_ffi_clib_t *clib = ud;
 
-	ucv_put(clib->cache);
-
 	if (clib->dlh != RTLD_DEFAULT)
 		dlclose(clib->dlh);
 }
@@ -5699,11 +5692,11 @@ void uc_module_init(uc_vm_t *vm, uc_value_t *scope)
 
 	uc_value_t *stdlib = ucv_resource_new_with_proto(
 		vm, ucv_resource_type_lookup(vm, "ffi.clib"),
-		(void **)&C, 0, sizeof(*C), global_proto);
+		(void **)&C, CLIB_SLOT_MAX, sizeof(*C), global_proto);
 
 	C->dlh = RTLD_DEFAULT;
 	C->name = NULL;
-	C->cache = ucv_object_new(vm);
+	clib_cache_init(vm, stdlib, C);
 
 	ucv_object_add(scope, "C", stdlib);
 	ucv_object_add(clibs, "", ucv_get(stdlib));

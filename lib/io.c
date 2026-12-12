@@ -625,6 +625,13 @@ uc_io_write(uc_vm_t *vm, size_t nargs)
 	}
 	else {
 		str = ucv_to_jsonstring(vm, data);
+
+		if (vm->exception.type != EXCEPTION_NONE) {
+			free(str);
+
+			return NULL;
+		}
+
 		len = str ? strlen(str) : 0;
 		wlen = write(fd, str, len);
 		free(str);
