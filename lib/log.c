@@ -422,15 +422,17 @@ parse_ident(uc_vm_t *vm, uc_value_t *ident)
 static uc_value_t *
 uc_openlog(uc_vm_t *vm, size_t nargs)
 {
-	char *ident = parse_ident(vm, uc_fn_arg(0));
 	int options = parse_options(uc_fn_arg(1));
 	int facility = parse_facility(uc_fn_arg(2));
-
-	if (vm->exception.type != EXCEPTION_NONE)
-		return NULL;
+	char *ident;
 
 	if (options == -1 || facility == -1)
 		return ucv_boolean_new(false);
+
+	ident = parse_ident(vm, uc_fn_arg(0));
+
+	if (vm->exception.type != EXCEPTION_NONE)
+		return NULL;
 
 	openlog(ident, options, uc_fn_arg(2) ? facility : LOG_USER);
 
@@ -696,13 +698,15 @@ uc_ulog_open(uc_vm_t *vm, size_t nargs)
 {
 	int channels = parse_channels(uc_fn_arg(0));
 	int facility = parse_facility(uc_fn_arg(1));
-	char *ident = parse_ident(vm, uc_fn_arg(2));
-
-	if (vm->exception.type != EXCEPTION_NONE)
-		return NULL;
+	char *ident;
 
 	if (channels == -1 || facility == -1)
 		return ucv_boolean_new(false);
+
+	ident = parse_ident(vm, uc_fn_arg(2));
+
+	if (vm->exception.type != EXCEPTION_NONE)
+		return NULL;
 
 	/* -1 lets libubox pick its context dependent defaults */
 	if (!uc_fn_arg(0))
