@@ -297,6 +297,14 @@ uc_program_instance_free(uc_program_t *program, uc_closure_t *closure, bool reta
 	uc_vector_clear(&exports);
 }
 
+/* Bound the depth of recursive traversals over nested values so that a
+ * pathologically deep structure cannot drive them past the C stack. Shared
+ * by value stringification and by the recursive free below. Reference cycles
+ * are handled separately (via the per-value mark) and never reach this. */
+#define UCV_MAX_NESTING_DEPTH 1000
+
+static __thread size_t ucv_free_depth = 0;
+
 void
 ucv_free(uc_value_t *uv, bool retain)
 {
@@ -316,7 +324,15 @@ ucv_free(uc_value_t *uv, bool retain)
 	if (uv->mark)
 		return;
 
+	if (ucv_free_depth >= UCV_MAX_NESTING_DEPTH)
+		/* Stop descending: a pathologically deep, non-cyclic value would
+		 * otherwise drive this recursion past the C stack. The unreached
+		 * tail is leaked rather than crashing the interpreter; normal and
+		 * cyclic values never reach this depth. */
+		return;
+
 	uv->mark = true;
+	ucv_free_depth++;
 
 	ref = NULL;
 
@@ -423,6 +439,8 @@ ucv_free(uc_value_t *uv, bool retain)
 	else {
 		uv->type = UC_NULL;
 	}
+
+	ucv_free_depth--;
 }
 
 void
@@ -3150,6 +3168,17 @@ ucv_to_stringbuf_formatted(uc_vm_t *vm, uc_stringbuf_t *pb, uc_value_t *uv, size
 	size_t i, l;
 	double d;
 	char *s;
+
+	if (depth >= UCV_MAX_NESTING_DEPTH) {
+		/* Bound stringification depth so a pathologically deep value cannot
+		 * overflow the C stack; emit a valid placeholder and stop. */
+		if (json)
+			ucv_stringbuf_append(pb, "null");
+		else
+			ucv_stringbuf_append(pb, "...");
+
+		return;
+	}
 
 	if (ucv_is_marked(uv)) {
 		ucv_stringbuf_append(pb, "null");
