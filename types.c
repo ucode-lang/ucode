@@ -550,7 +550,7 @@ ucv_string_new_length(const char *str, size_t length)
 uc_stringbuf_t *
 ucv_stringbuf_new(void)
 {
-	uc_stringbuf_t *sb = xprintbuf_new();
+	uc_stringbuf_t *sb = uc_stringbuf_new();
 	uc_string_t ustr = {
 		.header = {
 			.type = UC_STRING,
@@ -558,7 +558,7 @@ ucv_stringbuf_new(void)
 		}
 	};
 
-	printbuf_memappend_fast(sb, (char *)&ustr, (int)sizeof(ustr));
+	uc_stringbuf_add(sb, (char *)&ustr, (int)sizeof(ustr));
 
 	return sb;
 }
@@ -568,7 +568,7 @@ ucv_stringbuf_finish(uc_stringbuf_t *sb)
 {
 	uc_string_t *ustr = (uc_string_t *)sb->buf;
 
-	ustr->length = printbuf_length(sb) - offsetof(uc_string_t, str);
+	ustr->length = uc_stringbuf_length(sb) - offsetof(uc_string_t, str);
 
 	free(sb);
 
@@ -3732,18 +3732,12 @@ ucv_call_tostring(uc_vm_t *vm, uc_stringbuf_t *pb, uc_value_t *uv, bool json)
 	return true;
 }
 
-void
-_ucv_stringbuf_append(uc_stringbuf_t *pb, const char *str, size_t len)
-{
-	printbuf_memappend_fast(pb, str, (int)len);
-}
-
 static void
 ucv_to_stringbuf_add_padding(uc_stringbuf_t *pb, char pad_char, size_t pad_size)
 {
 	if (pad_char != '\0' && pad_char != '\1') {
 		ucv_stringbuf_append(pb, "\n");
-		printbuf_memset(pb, -1, pad_char, pad_size);
+		uc_stringbuf_memset(pb, uc_stringbuf_length(pb), pad_char, pad_size);
 	}
 	else {
 		ucv_stringbuf_append(pb, " ");
@@ -3758,7 +3752,7 @@ ucv_to_stringbuf_add_double(uc_stringbuf_t *pb, double val, bool json)
 	if (!json)
 		return;
 
-	for (char *p = pb->buf + pb->bpos - len; len > 0; len--, p++)
+	for (char *p = pb->buf + uc_stringbuf_length(pb) - len; len > 0; len--, p++)
 		if (*p == '.' || *p == 'e')
 			return;
 
@@ -4050,7 +4044,7 @@ out:
 static char *
 ucv_to_string_any(uc_vm_t *vm, uc_value_t *uv, char pad_char, size_t pad_size)
 {
-	uc_stringbuf_t *pb = xprintbuf_new();
+	uc_stringbuf_t *pb = uc_stringbuf_new();
 	char *rv;
 
 	ucv_to_stringbuf_formatted(vm, pb, uv, 0, pad_char, pad_size);

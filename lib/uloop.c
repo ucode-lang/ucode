@@ -1255,7 +1255,7 @@ uc_uloop_process_envp(uc_vm_t *vm, uc_value_t *env_arg)
 		return NULL;
 
 	ucv_object_foreach(env_arg, envk, envv) {
-		buf = xprintbuf_new();
+		buf = uc_stringbuf_new();
 
 		ucv_stringbuf_printf(buf, "%s=", envk);
 		ucv_to_stringbuf(vm, buf, envv, false);
@@ -1490,17 +1490,17 @@ uc_uloop_pipe_send_common(uc_vm_t *vm, uc_value_t *msg, int fd)
 	size_t len;
 	bool rv;
 
-	buf = xprintbuf_new();
+	buf = uc_stringbuf_new();
 
-	printbuf_memset(buf, 0, 0, sizeof(len));
+	uc_stringbuf_memset(buf, 0, 0, sizeof(len));
 	ucv_to_stringbuf(vm, buf, msg, true);
 
-	len = printbuf_length(buf);
+	len = uc_stringbuf_length(buf);
 	memcpy(buf->buf, &len, sizeof(len));
 
 	rv = writeall(fd, buf->buf, len);
 
-	printbuf_free(buf);
+	uc_stringbuf_free(buf);
 
 	if (!rv)
 		err_return(errno);

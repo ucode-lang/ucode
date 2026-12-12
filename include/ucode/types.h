@@ -278,8 +278,6 @@ uc_declare_vector(uc_callframes_t, uc_callframe_t);
 uc_declare_vector(uc_stack_t, uc_value_t *);
 uc_declare_vector(uc_breakpoints_t, uc_breakpoint_t *);
 
-typedef struct printbuf uc_stringbuf_t;
-
 typedef void (uc_exception_handler_t)(uc_vm_t *, uc_exception_t *);
 
 uc_declare_vector(uc_modexports_t, uc_upvalref_t *);
@@ -344,12 +342,9 @@ char *_ucv_string_get(uc_value_t **);
 uc_stringbuf_t *ucv_stringbuf_new(void);
 uc_value_t *ucv_stringbuf_finish(uc_stringbuf_t *);
 
-void _ucv_stringbuf_append(uc_stringbuf_t *, const char *, size_t);
-
-#define _ucv_is_literal(str) ("" str)
-#define ucv_stringbuf_append(buf, str) _ucv_stringbuf_append(buf, _ucv_is_literal(str), sizeof(str) - 1)
-#define ucv_stringbuf_addstr(buf, str, len) _ucv_stringbuf_append(buf, str, len)
-#define ucv_stringbuf_printf(buf, fmt, ...) sprintbuf(buf, fmt, __VA_ARGS__)
+#define ucv_stringbuf_append(buf, str) uc_stringbuf_append(buf, str)
+#define ucv_stringbuf_addstr(buf, str, len) uc_stringbuf_add(buf, str, len)
+#define ucv_stringbuf_printf(buf, fmt, ...) uc_stringbuf_printf(buf, fmt, __VA_ARGS__)
 
 uc_value_t *ucv_int64_new(int64_t);
 uc_value_t *ucv_uint64_new(uint64_t);

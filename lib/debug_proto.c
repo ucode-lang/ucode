@@ -24,13 +24,13 @@
 
 #define DEBUG_PROTO_READ_CHUNK 1024
 
-/* Append a NUL-terminated string; like printbuf_strappend() but for
- * non-literal strings (printbuf_memappend_fast() compares its size
+/* Append a NUL-terminated string; like uc_stringbuf_append() but for
+ * non-literal strings (uc_stringbuf_add() compares its size
  * argument against the buffer's int fields, hence the cast). */
 static void
 printbuf_strcat(uc_stringbuf_t *sb, const char *s)
 {
-	printbuf_memappend_fast(sb, s, (int)strlen(s));
+	uc_stringbuf_add(sb, s, (int)strlen(s));
 }
 
 void
@@ -53,7 +53,7 @@ debug_proto_buf_free(debug_proto_buf_t *buf)
 void
 debug_proto_write(int fd, uc_vm_t *vm, const char *verb, uc_value_t *payload)
 {
-	uc_stringbuf_t *sb = xprintbuf_new();
+	uc_stringbuf_t *sb = uc_stringbuf_new();
 	const char *p;
 	size_t remaining;
 	ssize_t n;
@@ -65,16 +65,16 @@ debug_proto_write(int fd, uc_vm_t *vm, const char *verb, uc_value_t *payload)
 		json = ucv_to_jsonstring(vm, payload);
 
 		if (json) {
-			printbuf_memappend_fast(sb, " ", 1);
+			uc_stringbuf_add(sb, " ", 1);
 			printbuf_strcat(sb, json);
 			free(json);
 		}
 	}
 
-	printbuf_memappend_fast(sb, "\n", 1);
+	uc_stringbuf_add(sb, "\n", 1);
 
 	p = sb->buf;
-	remaining = (size_t)printbuf_length(sb);
+	remaining = uc_stringbuf_length(sb);
 
 	while (remaining > 0) {
 		n = write(fd, p, remaining);
@@ -90,7 +90,7 @@ debug_proto_write(int fd, uc_vm_t *vm, const char *verb, uc_value_t *payload)
 		remaining -= (size_t)n;
 	}
 
-	printbuf_free(sb);
+	uc_stringbuf_free(sb);
 }
 
 /* Append `len` bytes to the tail of buf, growing its backing storage as
