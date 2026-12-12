@@ -160,6 +160,47 @@ typedef struct {
 	char *breakpoint;
 } compile_opts_t;
 
+static uc_vm_status_t
+result_print(uc_vm_t *vm, uc_value_t **res)
+{
+	uc_exception_handler_t *exhandler;
+	uc_stringbuf_t *pb;
+
+	if (ucv_type(*res) == UC_STRING) {
+		fwrite(ucv_string_get(*res), ucv_string_length(*res), 1, stdout);
+
+		return STATUS_OK;
+	}
+
+	pb = xprintbuf_new();
+
+	ucv_to_stringbuf_formatted(vm, pb, *res, 0, '\t', 1);
+
+	if (vm->exception.type == EXCEPTION_NONE)
+		fwrite(pb->buf, pb->bpos, 1, stdout);
+
+	printbuf_free(pb);
+
+	switch (vm->exception.type) {
+	case EXCEPTION_NONE:
+		return STATUS_OK;
+
+	case EXCEPTION_EXIT:
+		ucv_put(*res);
+		*res = ucv_int64_new(vm->arg.s32);
+
+		return STATUS_EXIT;
+
+	default:
+		exhandler = uc_vm_exception_handler_get(vm);
+
+		if (exhandler)
+			exhandler(vm, &vm->exception);
+
+		return ERROR_RUNTIME;
+	}
+}
+
 static int
 compile(uc_vm_t *vm, uc_source_t *src, FILE *precompile, const compile_opts_t *opts)
 {
@@ -285,23 +326,13 @@ compile(uc_vm_t *vm, uc_source_t *src, FILE *precompile, const compile_opts_t *o
 
 	uc_vm_status_t status = uc_vm_execute(vm, program, &res);
 
+	if (status == STATUS_OK && autoprint)
+		status = result_print(vm, &res);
+
 	rc = status;
 
 	switch (rc) {
 	case STATUS_OK:
-		if (autoprint) {
-			if (ucv_type(res) == UC_STRING) {
-				fwrite(ucv_string_get(res), ucv_string_length(res), 1, stdout);
-			}
-			else {
-				uc_stringbuf_t *pb = xprintbuf_new();
-
-				ucv_to_stringbuf_formatted(vm, pb, res, 0, '\t', 1);
-				fwrite(pb->buf, pb->bpos, 1, stdout);
-				printbuf_free(pb);
-			}
-		}
-
 		rc = 0;
 		break;
 
