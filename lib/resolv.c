@@ -1183,6 +1183,13 @@ parse_options(uc_vm_t *vm, resolve_ctx_t *ctx, uc_value_t *opts)
 		bool freeable;
 		char *s = uc_cast_string(vm, &server, &freeable);
 
+		if (vm->exception.type != EXCEPTION_NONE) {
+			if (freeable)
+				free(s);
+
+			return false;
+		}
+
 		if (!s)
 			err_return(EINVAL, "Nameserver value could not be converted");
 
@@ -1382,6 +1389,11 @@ uc_resolv_query(uc_vm_t *vm, size_t nargs)
 
 		if (ucv_type(name) != UC_STRING) {
 			char *s = ucv_to_string(vm, name);
+
+			if (vm->exception.type != EXCEPTION_NONE) {
+				free(s);
+				goto err;
+			}
 
 			if (!s) {
 				set_error(EINVAL, "Domain name value could not be converted");
