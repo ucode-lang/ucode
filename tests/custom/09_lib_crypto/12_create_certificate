@@ -1,0 +1,513 @@
+The crypto module can create X.509 certificates and certificate signing
+requests on its own, which lets a TLS server generate the key material it
+needs without calling out to a command line tool.  The created certificates
+carry the requested subject, alternative names, validity period and
+extensions, are signed by the key given for them or by an issuing authority,
+and are accepted by a TLS connection which trusts the issuing certificate.
+
+-- Args --
+-R
+-- End --
+
+-- Testcase --
+import * as crypto from 'crypto';
+
+function ext_value(cert, name) {
+	for (let ext in cert.extensions())
+		if (ext.name == name)
+			return ext.value;
+
+	return null;
+}
+
+let cert = crypto.createCertificate({
+	type: 'ec',
+	namedCurve: 'secp384r1',
+	subject: { CN: 'api.example.com', O: 'Example Org', C: 'DE' },
+	altNames: ['api.example.com', '127.0.0.1', '2001:db8::1'],
+	notBefore: 1700000000,
+	notAfter: 1700000008,
+	serial: 1234567890,
+	keyUsage: ['digitalSignature', 'keyEncipherment'],
+	extendedKeyUsage: ['serverAuth'],
+	extensions: { 'basicConstraints': 'CA:FALSE', 'nameConstraints': 'permitted;DNS:.example.com' },
+});
+
+print('subject: ', cert.certificate.subject(), '\n');
+print('issuer: ', cert.certificate.issuer(), '\n');
+print('serial: ', cert.certificate.serialNumber(), '\n');
+print('valid: ', cert.certificate.validFrom(), ' -> ', cert.certificate.validTo(), '\n');
+print('host: ', cert.certificate.checkHost('api.example.com'), '\n');
+print('ip: ', cert.certificate.checkIP('127.0.0.1'), '\n');
+print('ipv6: ', cert.certificate.checkIP('2001:db8::1'), '\n');
+print('other host: ', cert.certificate.checkHost('other.example.com'), '\n');
+print('verify own key: ', cert.certificate.verify(cert.publicKey), '\n');
+print('verify foreign key: ', cert.certificate.verify(crypto.generateKeyPair('ec').publicKey), '\n');
+print('key private: ', cert.privateKey.type(), ' public: ', cert.publicKey.type(), '\n');
+print('key details: ', cert.publicKey.details().type, ' ', cert.publicKey.details().bits,
+	' ', cert.publicKey.details().curve, ' ', cert.publicKey.details().private, '\n');
+print('private pem: ', match(cert.privateKey.export(), /^-----BEGIN [A-Z ]*PRIVATE KEY-----/) != null, '\n');
+print('public pem private: ', match(cert.publicKey.export(), /PRIVATE/) != null, '\n');
+print('public pem public: ', match(cert.publicKey.export(), /^-----BEGIN PUBLIC KEY-----/) != null, '\n');
+print('pem roundtrip: ', crypto.parseCertificate(cert.certificate.toPEM()).subject() == cert.certificate.subject(), '\n');
+
+print('alternative names: ', ext_value(cert.certificate, 'X509v3 Subject Alternative Name'), '\n');
+print('key usage: ', ext_value(cert.certificate, 'X509v3 Key Usage'), '\n');
+print('extended key usage: ', ext_value(cert.certificate, 'X509v3 Extended Key Usage'), '\n');
+print('name constraints: ', ext_value(cert.certificate, 'X509v3 Name Constraints'), '\n');
+print('basic constraints: ', ext_value(cert.certificate, 'X509v3 Basic Constraints'), '\n');
+print('subject key rendered: ', length(ext_value(cert.certificate, 'X509v3 Subject Key Identifier')) > 0, '\n');
+print('no authority key without issuer: ', ext_value(cert.certificate, 'X509v3 Authority Key Identifier') == null, '\n');
+
+for (let ext in cert.certificate.extensions())
+	printf('ext critical=%s %s\n', ext.critical, ext.name);
+
+
+-- Args --
+-R
+-- End --
+
+-- Expect stdout --
+subject: C=DE,O=Example Org,CN=api.example.com
+issuer: C=DE,O=Example Org,CN=api.example.com
+serial: 499602D2
+valid: Nov 14 22:13:20 2023 GMT -> Nov 14 22:13:28 2023 GMT
+host: true
+ip: true
+ipv6: true
+other host: false
+verify own key: true
+verify foreign key: false
+key private: private public: public
+key details: ec 384 secp384r1 false
+private pem: true
+public pem private: false
+public pem public: true
+pem roundtrip: true
+alternative names: DNS:api.example.com, IP Address:127.0.0.1, IP Address:2001:DB8:0:0:0:0:0:1
+key usage: Digital Signature, Key Encipherment
+extended key usage: TLS Web Server Authentication
+name constraints: Permitted:
+  DNS:.example.com
+basic constraints: CA:FALSE
+subject key rendered: true
+no authority key without issuer: true
+ext critical=false X509v3 Basic Constraints
+ext critical=false X509v3 Name Constraints
+ext critical=false X509v3 Subject Alternative Name
+ext critical=false X509v3 Key Usage
+ext critical=false X509v3 Extended Key Usage
+ext critical=false X509v3 Subject Key Identifier
+-- End --
+
+-- Testcase --
+import * as crypto from 'crypto';
+
+function ext_value(cert, name) {
+	for (let ext in cert.extensions())
+		if (ext.name == name)
+			return ext.value;
+
+	return null;
+}
+
+let ca = crypto.createCertificate({
+	type: 'ec',
+	subject: { CN: 'test-ca', O: 'Test Authority' },
+	isCA: true,
+	serial: 1000,
+	notBefore: 1700000000,
+	notAfter: 1700000008,
+});
+
+let leaf = crypto.createCertificate({
+	subject: 'leaf.example.com',
+	altNames: ['leaf.example.com'],
+	issuer: ca.certificate,
+	issuerKey: ca.privateKey,
+	serial: 1001,
+	notBefore: 1700000000,
+	notAfter: 1700000008,
+});
+
+print('ca subject: ', ca.certificate.subject(), '\n');
+print('ca issuer: ', ca.certificate.issuer(), '\n');
+print('ca serial: ', ca.certificate.serialNumber(), '\n');
+print('ca self signed: ', ca.certificate.verify(ca.publicKey), '\n');
+print('leaf subject: ', leaf.certificate.subject(), '\n');
+print('leaf issuer: ', leaf.certificate.issuer(), '\n');
+print('leaf serial: ', leaf.certificate.serialNumber(), '\n');
+print('leaf signed by ca: ', leaf.certificate.verify(ca.publicKey), '\n');
+print('leaf not by itself: ', leaf.certificate.verify(leaf.publicKey), '\n');
+print('leaf not by another ca: ', leaf.certificate.verify(crypto.generateKeyPair('ec').publicKey), '\n');
+print('authority key matches ca: ', ext_value(leaf.certificate, 'X509v3 Authority Key Identifier') ==
+	ext_value(ca.certificate, 'X509v3 Subject Key Identifier'), '\n');
+print('subject key differs: ', ext_value(leaf.certificate, 'X509v3 Subject Key Identifier') !=
+	ext_value(ca.certificate, 'X509v3 Subject Key Identifier'), '\n');
+
+print('ca key usage: ', ext_value(ca.certificate, 'X509v3 Key Usage'), '\n');
+print('ca basic constraints: ', ext_value(ca.certificate, 'X509v3 Basic Constraints'), '\n');
+print('leaf has no ca role: ', ext_value(leaf.certificate, 'X509v3 Basic Constraints') == null, '\n');
+print('leaf alternative names: ', ext_value(leaf.certificate, 'X509v3 Subject Alternative Name'), '\n');
+
+for (let ext in ca.certificate.extensions())
+	printf('ca ext critical=%s %s\n', ext.critical, ext.name);
+
+for (let ext in leaf.certificate.extensions())
+	printf('leaf ext critical=%s %s\n', ext.critical, ext.name);
+
+let pemca = crypto.parseCertificate(ca.certificate.toPEM());
+print('ca pem roundtrip: ', pemca.subject() == ca.certificate.subject(), '\n');
+print('issuer as pem: ', crypto.createCertificate({
+	subject: 'pem.example.com',
+	issuer: ca.certificate.toPEM(),
+	issuerKey: ca.privateKey,
+	serial: 1002,
+	notBefore: 1700000000,
+	notAfter: 1700000008,
+}).certificate.issuer() == ca.certificate.subject(), '\n');
+
+
+-- Args --
+-R
+-- End --
+
+-- Expect stdout --
+ca subject: O=Test Authority,CN=test-ca
+ca issuer: O=Test Authority,CN=test-ca
+ca serial: 03E8
+ca self signed: true
+leaf subject: CN=leaf.example.com
+leaf issuer: O=Test Authority,CN=test-ca
+leaf serial: 03E9
+leaf signed by ca: true
+leaf not by itself: false
+leaf not by another ca: false
+authority key matches ca: true
+subject key differs: true
+ca key usage: Certificate Sign, CRL Sign
+ca basic constraints: CA:TRUE
+leaf has no ca role: true
+leaf alternative names: DNS:leaf.example.com
+ca ext critical=true X509v3 Basic Constraints
+ca ext critical=true X509v3 Key Usage
+ca ext critical=false X509v3 Subject Key Identifier
+leaf ext critical=false X509v3 Subject Alternative Name
+leaf ext critical=false X509v3 Subject Key Identifier
+leaf ext critical=false X509v3 Authority Key Identifier
+ca pem roundtrip: true
+issuer as pem: true
+-- End --
+
+-- Testcase --
+import * as crypto from 'crypto';
+
+function ext_value(cert, name) {
+	for (let ext in cert.extensions())
+		if (ext.name == name)
+			return ext.value;
+
+	return null;
+}
+
+let ca = crypto.createCertificate({ subject: 'csr-ca', isCA: true, serial: 2000, notBefore: 1700000000, notAfter: 1700000008 });
+
+let csr = crypto.createCertificateRequest({
+	type: 'ec',
+	subject: { CN: 'req.example.com', OU: 'Engineering' },
+	altNames: ['req.example.com', '10.0.0.1'],
+	keyUsage: ['digitalSignature'],
+	extendedKeyUsage: ['serverAuth', 'clientAuth'],
+});
+
+print('request head: ', substr(csr, 0, 29), '\n');
+print('request tail: ', substr(rtrim(csr), -29), '\n');
+
+let signed = crypto.createCertificate({
+	request: csr,
+	issuer: ca.certificate,
+	issuerKey: ca.privateKey,
+	serial: 2001,
+	notBefore: 1700000000,
+	notAfter: 1700000008,
+});
+
+print('request cert subject: ', signed.certificate.subject(), '\n');
+print('request cert issuer: ', signed.certificate.issuer(), '\n');
+print('request cert serial: ', signed.certificate.serialNumber(), '\n');
+print('request cert host: ', signed.certificate.checkHost('req.example.com'), '\n');
+print('request cert ip: ', signed.certificate.checkIP('10.0.0.1'), '\n');
+print('request cert verify: ', signed.certificate.verify(ca.publicKey), '\n');
+print('request private key unknown: ', signed.privateKey == null, '\n');
+print('request public key type: ', signed.publicKey.type(), ' ', signed.publicKey.details().type, '\n');
+
+print('request alternative names: ', ext_value(signed.certificate, 'X509v3 Subject Alternative Name'), '\n');
+print('request key usage: ', ext_value(signed.certificate, 'X509v3 Key Usage'), '\n');
+print('request extended key usage: ', ext_value(signed.certificate, 'X509v3 Extended Key Usage'), '\n');
+
+for (let ext in signed.certificate.extensions())
+	printf('request ext critical=%s %s\n', ext.critical, ext.name);
+
+let selfreq = crypto.createCertificate({
+	request: csr,
+	issuerKey: ca.privateKey,
+	serial: 2002,
+	notBefore: 1700000000,
+	notAfter: 1700000008,
+});
+
+print('signed request issuer: ', selfreq.certificate.issuer(), '\n');
+print('signed request verify: ', selfreq.certificate.verify(ca.publicKey), '\n');
+
+let parsed = csr;
+print('request is readable: ', match(parsed, /^-----BEGIN CERTIFICATE REQUEST-----/) != null, '\n');
+
+
+-- Args --
+-R
+-- End --
+
+-- Expect stdout --
+request head: -----BEGIN CERTIFICATE REQUES
+request tail: -END CERTIFICATE REQUEST-----
+request cert subject: OU=Engineering,CN=req.example.com
+request cert issuer: CN=csr-ca
+request cert serial: 07D1
+request cert host: true
+request cert ip: true
+request cert verify: true
+request private key unknown: true
+request public key type: public ec
+request alternative names: DNS:req.example.com, IP Address:10.0.0.1
+request key usage: Digital Signature
+request extended key usage: TLS Web Server Authentication, TLS Web Client Authentication
+request ext critical=false X509v3 Subject Alternative Name
+request ext critical=false X509v3 Key Usage
+request ext critical=false X509v3 Extended Key Usage
+request ext critical=false X509v3 Subject Key Identifier
+request ext critical=false X509v3 Authority Key Identifier
+signed request issuer: OU=Engineering,CN=req.example.com
+signed request verify: true
+request is readable: true
+-- End --
+
+-- Testcase --
+import * as socket from 'socket';
+import * as crypto from 'crypto';
+
+function connect_pair(server, client, servername) {
+	let pair = socket.pair(socket.SOCK_STREAM | socket.SOCK_NONBLOCK);
+	let conn = client.connect({ socket: pair[0], servername: servername, handshake: false });
+	let peer = server.accept(pair[1], { handshake: false });
+	let rounds = 0;
+
+	while (rounds++ < 40) {
+		conn.handshake();
+		peer.handshake();
+
+		if (conn.protocol() != null && peer.protocol() != null)
+			break;
+	}
+
+	return [ conn, peer ];
+}
+
+let ca = crypto.createCertificate({ subject: 'tls-test-ca', isCA: true, days: 3650 });
+let leaf = crypto.createCertificate({
+	subject: 'api.example.com',
+	altNames: ['api.example.com', '127.0.0.1'],
+	issuer: ca.certificate,
+	issuerKey: ca.privateKey,
+	days: 30,
+});
+
+let server = crypto.createSecureContext({
+	cert: leaf.certificate.toPEM(),
+	key: leaf.privateKey.export(),
+});
+
+let client = crypto.createSecureContext({ ca: ca.certificate.toPEM() });
+let wrong = crypto.createSecureContext({ ca: leaf.certificate.toPEM(), rejectUnauthorized: false });
+
+let [ conn, peer ] = connect_pair(server, client, 'api.example.com');
+
+print('protocol: ', conn.protocol(), ' ', peer.protocol(), '\n');
+print('authorized: ', conn.authorized(), '\n');
+print('verify result: ', conn.verifyResult(), '\n');
+print('peer subject: ', conn.peerCertificate().subject(), '\n');
+print('peer issuer: ', conn.peerCertificate().issuer(), '\n');
+print('peer identity: ', conn.verify(), '\n');
+print('peer is the generated leaf: ', conn.peerCertificate().fingerprint() == leaf.certificate.fingerprint(), '\n');
+print('context certificate: ', server.certificate().subject(), '\n');
+
+conn.write('ping\n');
+print('server received: ', peer.read(64));
+peer.write('pong\n');
+print('client received: ', conn.read(64));
+
+conn.close();
+peer.close();
+
+let [ badconn, badpeer ] = connect_pair(server, wrong, 'api.example.com');
+
+print('untrusted ca: ', badconn.authorized(), '\n');
+print('untrusted ca result: ', badconn.verifyResult(), '\n');
+
+badconn.close();
+badpeer.close();
+
+let ed = crypto.createCertificate({ type: 'ed25519', subject: 'ed.example.com', altNames: ['ed.example.com'] });
+let edserver = crypto.createSecureContext({ cert: ed.certificate.toPEM(), key: ed.privateKey.export() });
+let edclient = crypto.createSecureContext({ rejectUnauthorized: false });
+let [ edconn, edpeer ] = connect_pair(edserver, edclient, 'ed.example.com');
+
+print('ed25519 protocol: ', edconn.protocol(), '\n');
+print('ed25519 peer subject: ', edconn.peerCertificate().subject(), '\n');
+print('ed25519 cipher: ', edconn.cipher().version, ' ', edconn.cipher().bits > 0, '\n');
+
+edconn.close();
+edpeer.close();
+
+
+-- Args --
+-R
+-- End --
+
+-- Expect stdout --
+protocol: TLSv1.3 TLSv1.3
+authorized: true
+verify result: 
+peer subject: CN=api.example.com
+peer issuer: CN=tls-test-ca
+peer identity: true
+peer is the generated leaf: true
+context certificate: CN=api.example.com
+server received: ping
+client received: pong
+untrusted ca: false
+untrusted ca result: unable to get local issuer certificate
+ed25519 protocol: TLSv1.3
+ed25519 peer subject: CN=ed.example.com
+ed25519 cipher: TLSv1.3 true
+-- End --
+
+-- Testcase --
+import * as crypto from 'crypto';
+
+function guard(label, fn) {
+	try {
+		fn();
+
+		printf('%s ok\n', label);
+	}
+	catch (e) {
+		printf('%s %s: %s\n', label, e.type, e.message);
+	}
+}
+
+let ca = crypto.createCertificate({ subject: 'error-ca', isCA: true, serial: 3000, notBefore: 1700000000, notAfter: 1700000008 });
+let csr = crypto.createCertificateRequest({ subject: 'error.example.com' });
+
+let implicit = crypto.createCertificate({ serial: 3001, notBefore: 1700000000, notAfter: 1700000008 });
+print('default subject: ', match(implicit.certificate.subject(), /^CN=[^.]+$/) != null, '\n');
+print('default key type: ', implicit.publicKey.details().type, '\n');
+print('default validity days: ', implicit.certificate.validTo() != implicit.certificate.validFrom(), '\n');
+print('random serial: ', match(implicit.certificate.serialNumber(), /^[0-9A-F]+$/) != null, '\n');
+print('empty subject: ', crypto.createCertificate({ subject: {} }).certificate.subject(), '\n');
+print('no options: ', crypto.createCertificate() != null, '\n');
+print('null options: ', crypto.createCertificate(null) != null, '\n');
+print('request no options: ', length(crypto.createCertificateRequest()) > 0, '\n');
+
+let short = crypto.createCertificate({ subject: 'short.example.com', days: 1, serial: 3002, notBefore: 1700000000 });
+print('days validity: ', short.certificate.validTo() != short.certificate.validFrom(), '\n');
+
+let alt = crypto.createCertificate({ subject: 'alt.example.com', altNames: 'only.example.com', serial: 3003, notBefore: 1700000000, notAfter: 1700000008 });
+print('single alternative name: ', alt.certificate.checkHost('only.example.com'), '\n');
+
+guard('issuer without key', () => crypto.createCertificate({ issuer: ca.certificate }));
+guard('request without key', () => crypto.createCertificate({ request: csr }));
+guard('public issuer key', () => crypto.createCertificate({ subject: 'x', issuerKey: ca.publicKey }));
+guard('issuer not a certificate', () => crypto.createCertificate({ issuer: 'garbage', issuerKey: ca.privateKey }));
+guard('unknown extension', () => crypto.createCertificate({ extensions: { bogusExtension: '1' } }));
+guard('unknown name field', () => crypto.createCertificate({ subject: { 'bogus field!': 'x' } }));
+guard('name field not string', () => crypto.createCertificate({ subject: { CN: 1234 } }));
+guard('subject not a name', () => crypto.createCertificate({ subject: 42 }));
+guard('serial zero', () => crypto.createCertificate({ serial: 0 }));
+guard('serial negative', () => crypto.createCertificate({ serial: -1 }));
+guard('serial text', () => crypto.createCertificate({ serial: 'x' }));
+guard('days zero', () => crypto.createCertificate({ days: 0 }));
+guard('days negative', () => crypto.createCertificate({ days: -5 }));
+guard('days text', () => crypto.createCertificate({ days: 'x' }));
+guard('notBefore text', () => crypto.createCertificate({ notBefore: 'x' }));
+guard('notAfter text', () => crypto.createCertificate({ notAfter: 'x' }));
+guard('digest for ed25519', () => crypto.createCertificate({ type: 'ed25519', digest: 'sha256' }));
+guard('unknown digest', () => crypto.createCertificate({ digest: 'not-a-digest' }));
+guard('key from x25519', () => crypto.createCertificate({ key: crypto.generateKeyPair('x25519').publicKey }));
+guard('key type dh', () => crypto.createCertificate({ type: 'dh' }));
+guard('request type dh', () => crypto.createCertificateRequest({ type: 'dh' }));
+guard('unknown key type', () => crypto.createCertificate({ type: 'nonsense' }));
+guard('options not an object', () => crypto.createCertificate(42));
+guard('request options not an object', () => crypto.createCertificateRequest('x'));
+guard('request is no request', () => crypto.createCertificate({ request: 'not a request', issuerKey: ca.privateKey }));
+guard('alternative names not strings', () => crypto.createCertificate({ altNames: 42 }));
+guard('alternative name item not string', () => crypto.createCertificate({ altNames: [42] }));
+guard('extension value not a string', () => crypto.createCertificate({ extensions: { keyUsage: 42 } }));
+guard('extensions not an object', () => crypto.createCertificate({ extensions: 42 }));
+let tampered = substr(csr, 0, 100) + 'AAAA' + substr(csr, 104);
+
+try {
+	crypto.createCertificate({ request: tampered, issuerKey: ca.privateKey });
+
+	print('tampered request: accepted\n');
+}
+catch (e) {
+	print('tampered request: ', e.type, '\n');
+}
+
+
+-- Args --
+-R
+-- End --
+
+-- Expect stdout --
+default subject: true
+default key type: ec
+default validity days: true
+random serial: true
+empty subject: 
+no options: true
+null options: true
+request no options: true
+days validity: true
+single alternative name: true
+issuer without key Runtime error: An issuer certificate requires the issuerKey signing with it
+request without key Runtime error: A certificate created from a request requires the key signing it
+public issuer key Runtime error: The issuer key must contain private key material
+issuer not a certificate Runtime error: Unable to parse the issuer certificate: error:0480006C:PEM routines::no start line
+unknown extension Runtime error: Invalid certificate extension 'bogusExtension': error:11000082:X509 V3 routines::unknown extension name
+unknown name field Type error: Invalid distinguished name field 'bogus field!'
+name field not string Type error: Distinguished name field 'CN' must be a string
+subject not a name Type error: Subject must be a common name or an object of name fields
+serial zero Runtime error: serial must be between 1 and 2^63-1
+serial negative Runtime error: serial must be between 1 and 2^63-1
+serial text Type error: serial must be a number
+days zero Runtime error: The certificate validity is empty
+days negative Runtime error: The certificate validity is empty
+days text Type error: days must be a number
+notBefore text Type error: notBefore must be a timestamp
+notAfter text Type error: notAfter must be a timestamp
+digest for ed25519 Runtime error: ed25519 keys sign with their own digest
+unknown digest Runtime error: Unknown digest algorithm 'not-a-digest'
+key from x25519 Runtime error: Keys of type x25519 cannot sign, use rsa, ec, dsa or ed25519
+key type dh Runtime error: Keys of type dh cannot sign, use rsa, ec, dsa or ed25519
+request type dh Runtime error: Keys of type dh cannot sign, use rsa, ec, dsa or ed25519
+unknown key type Runtime error: Unsupported key type 'nonsense'
+options not an object Type error: Certificate options must be an object
+request options not an object Type error: Request options must be an object
+request is no request Runtime error: Unable to parse certificate request: error:0480006C:PEM routines::no start line
+alternative names not strings Type error: Alternative names must be a string or an array of strings
+alternative name item not string Type error: Alternative names must be strings
+extension value not a string Type error: Extension values must be strings or arrays of strings
+extensions not an object Type error: Extensions must be an object
+tampered request: Runtime error
+-- End --

@@ -1,0 +1,306 @@
+The crypto module reports which digest algorithms, ciphers and elliptic curves
+the OpenSSL it runs against currently has available, which lets a script choose
+an algorithm by looking at what is offered instead of hardcoding a list.  The
+lists depend on the version of OpenSSL in use and on the providers it loaded,
+so they are checked for consistency with the rest of the module here rather
+than for their exact contents.
+
+-- Args --
+-R
+-- End --
+
+-- Testcase --
+import * as crypto from 'crypto';
+
+function sorted(list) {
+	let prev = null;
+
+	for (let cur in list) {
+		if (prev != null && prev > cur)
+			return false;
+
+		prev = cur;
+	}
+
+	return true;
+}
+
+function unique(list) {
+	for (let i = 0; i < length(list) - 1; i++)
+		if (list[i] == list[i + 1])
+			return false;
+
+	return true;
+}
+
+function usable_hash(name) {
+	let out = null;
+
+	try {
+		out = crypto.hash(name, 'data');
+	}
+	catch (e) {
+		return false;
+	}
+
+	return typeof(out) == 'string' && length(out) > 0;
+}
+
+function described_cipher(name) {
+	let info = crypto.getCipherInfo(name);
+
+	return info != null && info.name == name && typeof(info.standardName) == 'string' &&
+		typeof(info.keyLength) == 'int' && typeof(info.ivLength) == 'int' &&
+		typeof(info.blockLength) == 'int' && typeof(info.aead) == 'bool';
+}
+
+/* Every offered algorithm has to work with the cipher objects of the module,
+ * the ones which need more setup than update() and final() are left out of
+ * the list. */
+function sealed_cipher(name) {
+	let info = crypto.getCipherInfo(name);
+	let key = info.keyLength > 0 ? crypto.random(info.keyLength) : '';
+	let iv = info.ivLength > 0 ? crypto.random(info.ivLength) : null;
+	let part = '0123456789abcdefghijklmnop';
+	let plain = '';
+
+	/* the wrapping modes need a plaintext which fills their blocks */
+	let size = 32;
+
+	while (info.blockLength > 1 && size % info.blockLength)
+		size++;
+
+	while (length(plain) < size)
+		plain += part;
+
+	plain = substr(plain, 0, size);
+
+	let c = crypto.createCipheriv(name, key, iv);
+
+	if (info.aead)
+		c.setAAD('additional data');
+
+	let sealed = c.update(plain, 'binary', 'binary') + c.final('binary');
+	let tag = info.aead ? c.getAuthTag() : null;
+	let d = crypto.createDecipheriv(name, key, iv);
+
+	if (info.aead) {
+		d.setAAD('additional data');
+		d.setAuthTag(tag);
+	}
+
+	return d.update(sealed, 'binary', 'binary') + d.final('binary') == plain;
+}
+
+function roundtrips_cipher(name) {
+	try {
+		return sealed_cipher(name);
+	}
+	catch (e) {
+		print('unusable: ', name, ' ', substr(e.message ?? '', 0, 50), '\n');
+
+		return false;
+	}
+}
+
+let hashes = crypto.getHashes();
+let ciphers = crypto.getCiphers();
+
+print('hashes are names: ', length(filter(hashes, (n) => typeof(n) == 'string')) == length(hashes), '\n');
+print('ciphers are names: ', length(filter(ciphers, (n) => typeof(n) == 'string')) == length(ciphers), '\n');
+print('hashes sorted: ', sorted(hashes), '\n');
+print('ciphers sorted: ', sorted(ciphers), '\n');
+print('hashes unique: ', unique(hashes), '\n');
+print('ciphers unique: ', unique(ciphers), '\n');
+print('hashes usable: ', length(filter(hashes, usable_hash)) == length(hashes), '\n');
+print('ciphers described: ', length(filter(ciphers, described_cipher)) == length(ciphers), '\n');
+print('ciphers usable: ', length(filter(ciphers, roundtrips_cipher)) == length(ciphers), '\n');
+print('aead offered: ', length(filter(ciphers, (n) => crypto.getCipherInfo(n).aead)) > 0, '\n');
+print('known hashes: ', index(hashes, 'SHA2-256') >= 0 && index(hashes, 'SHA1') >= 0 &&
+	index(hashes, 'MD5') >= 0, '\n');
+print('known ciphers: ', index(ciphers, 'AES-128-CBC') >= 0 && index(ciphers, 'AES-256-GCM') >= 0 &&
+	index(ciphers, 'ChaCha20-Poly1305') >= 0, '\n');
+print('digest aliases: ', crypto.hash('sha256', 'data') == crypto.hash('SHA2-256', 'data'), '\n');
+print('cipher alias: ', crypto.getCipherInfo('aes128').standardName, '\n');
+print('cipher name: ', crypto.getCipherInfo('aes-256-gcm').name, ' ',
+	crypto.getCipherInfo('aes-256-gcm').standardName, '\n');
+print('unknown cipher: ', crypto.getCipherInfo('no-such-cipher') == null, '\n');
+print('lists not empty: ', length(hashes) > 0 && length(ciphers) > 0, '\n');
+-- End --
+
+-- Expect stdout --
+hashes are names: true
+ciphers are names: true
+hashes sorted: true
+ciphers sorted: true
+hashes unique: true
+ciphers unique: true
+hashes usable: true
+ciphers described: true
+ciphers usable: true
+aead offered: true
+known hashes: true
+known ciphers: true
+digest aliases: true
+cipher alias: AES-128-CBC
+cipher name: aes-256-gcm AES-256-GCM
+unknown cipher: true
+lists not empty: true
+-- End --
+
+-- Testcase --
+import * as crypto from 'crypto';
+
+function block(n) {
+	let part = '0123456789abcdefghijklmnop';
+	let out = '';
+
+	while (length(out) < n)
+		out += part;
+
+	return substr(out, 0, n);
+}
+
+function seal(name, input_len) {
+	let info = crypto.getCipherInfo(name);
+	let key = crypto.random(info.keyLength);
+	let iv = info.ivLength > 0 ? crypto.random(info.ivLength) : null;
+	let plain = block(input_len);
+	let c = crypto.createCipheriv(name, key, iv);
+
+	if (c == null) {
+		printf('%-22s no cipher\n', name);
+
+		return;
+	}
+
+	if (info.aead)
+		c.setAAD('additional data');
+
+	let sealed = c.update(plain, 'binary', 'binary') + c.final('binary');
+	let d = crypto.createDecipheriv(name, key, iv);
+
+	if (info.aead) {
+		d.setAAD('additional data');
+		d.setAuthTag(c.getAuthTag());
+	}
+
+	let opened = d.update(sealed, 'binary', 'binary') + d.final('binary');
+
+	printf('%-22s key=%-3d iv=%-3d sealed=%-3d opened=%s\n',
+		name, info.keyLength, info.ivLength, length(sealed), opened == plain);
+}
+
+for (let name in ['AES-128-CBC', 'AES-256-CBC', 'AES-128-CTR', 'AES-256-GCM', 'ChaCha20-Poly1305'])
+	seal(name, 12);
+
+print('short names: ', crypto.getCipherInfo('aes-128-cbc').name, ' ',
+	crypto.getCipherInfo('chacha20-poly1305').standardName, '\n');
+
+function guard(label, fn) {
+	try {
+		printf('%-22s no error (%s)\n', label, typeof(fn()));
+	}
+	catch (e) {
+		printf('%-22s %s: %s\n', label, e.type, substr(e.message ?? '', 0, 40));
+	}
+}
+
+guard('no name', () => crypto.getCipherInfo());
+guard('null name', () => crypto.getCipherInfo(null));
+guard('number name', () => crypto.getCipherInfo(42));
+guard('object name', () => crypto.getCipherInfo({}));
+guard('unknown cipher', () => crypto.createCipheriv('no-such-cipher', '', ''));
+guard('unknown digest', () => crypto.hash('no-such-digest', 'data'));
+-- End --
+
+-- Args --
+-R
+-- End --
+
+-- Expect stdout --
+AES-128-CBC            key=16  iv=16  sealed=16  opened=true
+AES-256-CBC            key=32  iv=16  sealed=16  opened=true
+AES-128-CTR            key=16  iv=16  sealed=12  opened=true
+AES-256-GCM            key=32  iv=12  sealed=12  opened=true
+ChaCha20-Poly1305      key=32  iv=12  sealed=12  opened=true
+short names: aes-128-cbc ChaCha20-Poly1305
+no name                Type error: Cipher algorithm must be a string
+null name              Type error: Cipher algorithm must be a string
+number name            Type error: Cipher algorithm must be a string
+object name            Type error: Cipher algorithm must be a string
+unknown cipher         Runtime error: Unknown cipher algorithm 'no-such-cipher
+unknown digest         Runtime error: Unknown digest algorithm 'no-such-digest
+-- End --
+
+-- Testcase --
+import * as crypto from 'crypto';
+
+let curves = crypto.getCurves();
+
+function sorted_names(list) {
+	let prev = null;
+
+	for (let c in list) {
+		if (prev != null && prev > c.name)
+			return false;
+
+		prev = c.name;
+	}
+
+	return true;
+}
+
+function shaped_curve(c) {
+	return typeof(c.name) == 'string' && typeof(c.bits) == 'int' &&
+		(c.alias == null || typeof(c.alias) == 'string');
+}
+
+function generates_curve(c) {
+	let pair = crypto.generateKeyPair('ec', { namedCurve: c.name });
+
+	return pair != null && pair.privateKey.details().curve == c.name;
+}
+
+print('curves not empty: ', length(curves) > 0, '\n');
+print('curves sorted: ', sorted_names(curves), '\n');
+print('curves shaped: ', length(filter(curves, shaped_curve)) == length(curves), '\n');
+print('curves generate: ', length(filter(curves, generates_curve)) == length(curves), '\n');
+print('curves aliased: ', length(filter(curves, (c) => c.alias != null)) > 0, '\n');
+print('prime256v1: ', length(filter(curves, (c) => c.name == 'prime256v1' &&
+	c.alias == 'P-256' && c.bits == 256)) == 1, '\n');
+print('alias generates: ', crypto.generateKeyPair('ec', { namedCurve: 'P-256' }) != null, '\n');
+print('curve of a generated key: ', crypto.generateKeyPair('ec').privateKey.details().curve, '\n');
+
+function guard(label, needle, fn) {
+	try {
+		fn();
+
+		printf('%-22s not rejected\n', label);
+	}
+	catch (e) {
+		printf('%-22s %s %s\n', label, e.type,
+			index(e.message, needle) >= 0 ? 'because ' + needle : e.message);
+	}
+}
+
+guard('unknown curve', 'curve', () => crypto.generateKeyPair('ec', { namedCurve: 'no-such-curve' }));
+guard('unknown type', 'key type', () => crypto.generateKeyPair('no-such-type'));
+-- End --
+
+-- Args --
+-R
+-- End --
+
+-- Expect stdout --
+curves not empty: true
+curves sorted: true
+curves shaped: true
+curves generate: true
+curves aliased: true
+prime256v1: true
+alias generates: true
+curve of a generated key: prime256v1
+unknown curve          Runtime error because curve
+unknown type           Runtime error because key type
+-- End --

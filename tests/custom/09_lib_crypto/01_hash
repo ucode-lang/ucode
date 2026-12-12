@@ -1,0 +1,33 @@
+The crypto module provides streaming hash and HMAC objects modeled after
+Node.js crypto.createHash() and crypto.createHmac(), plus one-shot helpers.
+Digest output defaults to hexadecimal; binary and base64 are also supported.
+
+-- Args --
+-R
+-- End --
+
+-- Testcase --
+import * as crypto from 'crypto';
+
+print("hash: ", crypto.hash('sha256', 'hello'), "\n");
+print("hash base64: ", crypto.hash('sha256', 'hello', 'base64'), "\n");
+
+let h = crypto.createHash('sha256');
+h.update('hello ');
+h.update('world');
+print("hash obj: ", h.digest('hex'), "\n");
+
+print("hmac: ", crypto.hmac('sha256', 'key', 'hello'), "\n");
+
+let m = crypto.createHmac('sha256', 'key');
+m.update('hello');
+print("hmac obj: ", m.digest('hex'), "\n");
+-- End --
+
+-- Expect stdout --
+hash: 2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824
+hash base64: LPJNul+wow4m6DsqxbninhsWHlwfp0JecwQzYpOLmCQ=
+hash obj: b94d27b9934d3e08a52e52d7da7dabfac484efe37a5380ee9088f7ace2efcde9
+hmac: 9307b3b915efb5171ff14d8cb55fbcc798c6c0ef1456d66ded1a6aa723a58b7b
+hmac obj: 9307b3b915efb5171ff14d8cb55fbcc798c6c0ef1456d66ded1a6aa723a58b7b
+-- End --

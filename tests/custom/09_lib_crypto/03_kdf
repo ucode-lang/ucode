@@ -1,0 +1,31 @@
+PBKDF2, HKDF and scrypt derive raw binary keys. Random byte generation and
+constant-time comparison are also provided. The tests hash the derived keys
+to compare deterministic output.
+
+-- Args --
+-R
+-- End --
+
+-- Testcase --
+import * as crypto from 'crypto';
+
+let p = crypto.pbkdf2('password', 'salt', 1000, 32, 'sha256');
+print("pbkdf2 len: ", length(p), " hash: ", crypto.hash('sha256', p), "\n");
+
+let h = crypto.hkdf('sha256', 'key', 'salt', 'info', 32);
+print("hkdf len: ", length(h), " hash: ", crypto.hash('sha256', h), "\n");
+
+let s = crypto.scrypt('password', 'salt', 32);
+print("scrypt len: ", length(s), " hash: ", crypto.hash('sha256', s), "\n");
+
+print("randomInt in range: ", crypto.randomInt(10) < 10, "\n");
+print("timing: ", crypto.timingSafeEqual('abc', 'abc'), " ", crypto.timingSafeEqual('abc', 'abd'), "\n");
+-- End --
+
+-- Expect stdout --
+pbkdf2 len: 32 hash: 2d6a528bb6636c14f2fa372f77d16d58d4c59a51eb17c0ca2964835824cfe59e
+hkdf len: 32 hash: b70e64815769adc28c0e34a9be198064bd7f3060d0c53bb6d6460d772349891d
+scrypt len: 32 hash: 58755933429fea45e2c3f55052bc4adc1346ab04a5625c45988a8289d394b6af
+randomInt in range: true
+timing: true false
+-- End --

@@ -1,0 +1,364 @@
+The crypto module signs data, seals data for a public key and lets two keys
+agree on a shared secret without the streaming objects, which covers sealing a
+value, signing something and deriving a session key.  All three take the same
+keys as the streaming ones: a Key resource, a PEM string or an object holding
+the key together with the options of the operation.
+
+-- Args --
+-R
+-- End --
+
+-- Testcase --
+import * as crypto from 'crypto';
+
+function fill(n) {
+	let part = '0123456789abcdef';
+	let out = '';
+
+	while (length(out) < n)
+		out += part;
+
+	return substr(out, 0, n);
+}
+
+function guard(label, fn, needle) {
+	try {
+		fn();
+
+		printf('%-20s not rejected\n', label);
+	}
+	catch (e) {
+		printf('%-20s %s %s\n', label, e.type,
+			index(e.message, needle) >= 0 ? 'because ' + needle : e.message);
+	}
+}
+
+/* A rejected operation whose exact reason depends on the generated keys. */
+function rejects(label, fn) {
+	try {
+		fn();
+
+		printf('%-20s not rejected\n', label);
+	}
+	catch (e) {
+		printf('%-20s %s rejected\n', label, e.type);
+	}
+}
+
+let pair = crypto.generateKeyPair('rsa', { modulusLength: 2048 });
+let other = crypto.generateKeyPair('rsa', { modulusLength: 2048 });
+
+let oaep = crypto.publicEncrypt(pair.publicKey, 'a secret message');
+
+print('oaep hex: ', match(oaep, /^[0-9a-f]+$/) != null, '\n');
+print('oaep size: ', length(oaep) / 2 == 256, '\n');
+print('oaep roundtrip: ', crypto.privateDecrypt(pair.privateKey, oaep) == 'a secret message', '\n');
+print('oaep varies: ', crypto.publicEncrypt(pair.publicKey, 'a secret message') != oaep, '\n');
+
+let pkcs1 = crypto.publicEncrypt({ key: pair.publicKey, padding: 'pkcs1' }, 'pkcs1 data');
+
+print('pkcs1 roundtrip: ', crypto.privateDecrypt({ key: pair.privateKey, padding: 'pkcs1' }, pkcs1) == 'pkcs1 data', '\n');
+
+let sha512 = crypto.publicEncrypt({ key: pair.publicKey, oaepHash: 'sha512' }, 'oaep sha512');
+
+print('oaep sha512 roundtrip: ', crypto.privateDecrypt({ key: pair.privateKey, oaepHash: 'sha512' }, sha512) == 'oaep sha512', '\n');
+
+let b64 = crypto.publicEncrypt(pair.publicKey, 'base sixty four', 'binary', 'base64');
+
+print('base64 ciphertext: ', match(b64, /^[A-Za-z0-9+/=]+$/) != null, '\n');
+print('base64 roundtrip: ', crypto.privateDecrypt(pair.privateKey, b64, 'base64') == 'base sixty four', '\n');
+print('pem roundtrip: ', crypto.privateDecrypt(pair.privateKey.export(), crypto.publicEncrypt(pair.publicKey.export(), 'through pem')) == 'through pem', '\n');
+print('binary roundtrip: ', crypto.privateDecrypt(pair.privateKey, crypto.publicEncrypt(pair.publicKey, fill(190))) == fill(190), '\n');
+print('empty roundtrip: ', length(crypto.privateDecrypt(pair.privateKey, crypto.publicEncrypt(pair.publicKey, ''))) == 0, '\n');
+
+let nopad = crypto.publicEncrypt({ key: pair.publicKey, padding: 'none' }, fill(256));
+
+print('no padding roundtrip: ', crypto.privateDecrypt({ key: pair.privateKey, padding: 'none' }, nopad) == fill(256), '\n');
+
+guard('ec key', () => crypto.publicEncrypt(crypto.generateKeyPair('ec').publicKey, 'x'), 'not supported');
+guard('ed25519 key', () => crypto.publicEncrypt(crypto.generateKeyPair('ed25519').publicKey, 'x'), 'not supported');
+guard('public key', () => crypto.privateDecrypt(pair.publicKey, oaep), 'missing private key');
+rejects('other key', () => crypto.privateDecrypt(other.privateKey, oaep));
+guard('other digest', () => crypto.privateDecrypt(pair.privateKey, sha512), 'decoding error');
+guard('other padding', () => crypto.privateDecrypt(pair.privateKey, pkcs1), 'decoding error');
+guard('unknown padding', () => crypto.publicEncrypt({ key: pair.publicKey, padding: 'pkcs8' }, 'x'), 'Unsupported padding');
+guard('unknown digest', () => crypto.publicEncrypt({ key: pair.publicKey, oaepHash: 'no-such-digest' }, 'x'), 'Unknown digest');
+guard('too long', () => crypto.publicEncrypt(pair.publicKey, fill(191)), 'too large');
+guard('not a key', () => crypto.publicEncrypt(42, 'x'), 'Key must be');
+guard('not hexadecimal', () => crypto.privateDecrypt(pair.privateKey, 'zz'), 'hexadecimal');
+guard('no data', () => crypto.publicEncrypt(pair.publicKey, null), 'must be a string');
+-- End --
+
+-- Args --
+-R
+-- End --
+
+-- Expect stdout --
+oaep hex: true
+oaep size: true
+oaep roundtrip: true
+oaep varies: true
+pkcs1 roundtrip: true
+oaep sha512 roundtrip: true
+base64 ciphertext: true
+base64 roundtrip: true
+pem roundtrip: true
+binary roundtrip: true
+empty roundtrip: true
+no padding roundtrip: true
+ec key               Runtime error because not supported
+ed25519 key          Runtime error because not supported
+public key           Runtime error because missing private key
+other key            Runtime error rejected
+other digest         Runtime error because decoding error
+other padding        Runtime error because decoding error
+unknown padding      Runtime error because Unsupported padding
+unknown digest       Runtime error because Unknown digest
+too long             Runtime error because too large
+not a key            Type error because Key must be
+not hexadecimal      Runtime error because hexadecimal
+no data              Type error because must be a string
+-- End --
+
+-- Testcase --
+import * as crypto from 'crypto';
+
+function guard(label, fn, needle) {
+	try {
+		fn();
+
+		printf('%-20s not rejected\n', label);
+	}
+	catch (e) {
+		printf('%-20s %s %s\n', label, e.type,
+			index(e.message, needle) >= 0 ? 'because ' + needle : e.message);
+	}
+}
+
+let rsa = crypto.generateKeyPair('rsa', { modulusLength: 2048 });
+let ec = crypto.generateKeyPair('ec');
+let ed = crypto.generateKeyPair('ed25519');
+
+let rsasig = crypto.sign('sha256', 'a message', rsa.privateKey);
+let ecsig = crypto.sign('sha256', 'a message', ec.privateKey);
+let edsig = crypto.sign(null, 'a message', ed.privateKey);
+
+print('rsa hex: ', match(rsasig, /^[0-9a-f]+$/) != null, '\n');
+print('rsa size: ', length(rsasig) / 2 == 256, '\n');
+print('rsa stable: ', crypto.sign('sha256', 'a message', rsa.privateKey) == rsasig, '\n');
+print('rsa verified: ', crypto.verify('sha256', 'a message', rsa.publicKey, rsasig), '\n');
+print('rsa by name: ', crypto.verify('RSA-SHA256', 'a message', rsa.publicKey, rsasig), '\n');
+print('rsa with private key: ', crypto.verify('sha256', 'a message', rsa.privateKey, rsasig), '\n');
+print('rsa from pem: ', crypto.verify('sha256', 'a message', rsa.publicKey.export(), rsasig), '\n');
+print('rsa other data: ', crypto.verify('sha256', 'another message', rsa.publicKey, rsasig), '\n');
+print('rsa other key: ', crypto.verify('sha256', 'a message', ec.publicKey, rsasig), '\n');
+print('rsa broken: ', crypto.verify('sha256', 'a message', rsa.publicKey, substr(rsasig, 0, -2) + '00'), '\n');
+print('rsa other digest: ', crypto.verify('sha512', 'a message', rsa.publicKey, rsasig), '\n');
+print('rsa sha512: ', crypto.verify('sha512', 'a message', rsa.publicKey, crypto.sign('sha512', 'a message', rsa.privateKey)), '\n');
+
+print('ec verified: ', crypto.verify('sha256', 'a message', ec.publicKey, ecsig), '\n');
+print('ec varies: ', crypto.sign('sha256', 'a message', ec.privateKey) != ecsig, '\n');
+print('ec size: ', length(ecsig) >= 140 && length(ecsig) <= 144, '\n');
+
+print('ed25519 verified: ', crypto.verify(null, 'a message', ed.publicKey, edsig), '\n');
+print('ed25519 size: ', length(edsig) / 2 == 64, '\n');
+print('ed25519 other data: ', crypto.verify(null, 'another message', ed.publicKey, edsig), '\n');
+print('ed25519 derived key: ', crypto.verify(null, 'a message', crypto.createPublicKey(ed.privateKey), edsig), '\n');
+
+let b64sig = crypto.sign('sha256', 'a message', rsa.privateKey, 'binary', 'base64');
+
+print('base64 signature: ', match(b64sig, /^[A-Za-z0-9+/=]+$/) != null, '\n');
+print('base64 verified: ', crypto.verify('sha256', 'a message', rsa.publicKey, b64sig, 'binary', 'base64'), '\n');
+
+let blob = '0123456789abcdef0123456789abcdef';
+
+print('binary data: ', crypto.verify('sha256', blob, rsa.publicKey, crypto.sign('sha256', blob, rsa.privateKey)), '\n');
+
+let signer = crypto.createSign('sha256');
+
+signer.update('a ');
+signer.update('message');
+
+print('streaming signer agrees: ', signer.sign(rsa.privateKey) == rsasig, '\n');
+
+guard('ed25519 digest', () => crypto.sign('sha256', 'x', ed.privateKey), 'own digest');
+guard('ed25519 verify digest', () => crypto.verify('sha256', 'x', ed.publicKey, edsig), 'own digest');
+guard('streaming ed25519', () => {
+	let s = crypto.createSign('sha256');
+
+	s.update('x');
+	s.sign(ed.privateKey);
+}, 'own digest');
+guard('unknown digest', () => crypto.sign('no-such-digest', 'x', rsa.privateKey), 'Unknown digest');
+guard('digest not a string', () => crypto.sign(42, 'x', rsa.privateKey), 'must be a string');
+guard('sign public key', () => crypto.sign('sha256', 'x', rsa.publicKey), 'missing private key');
+guard('sign no key', () => crypto.sign('sha256', 'x', null), 'Key must be');
+guard('signature not hex', () => crypto.verify('sha256', 'x', rsa.publicKey, 'zz'), 'hexadecimal');
+guard('verify no data', () => crypto.verify('sha256', null, rsa.publicKey, rsasig), 'must be a string');
+-- End --
+
+-- Args --
+-R
+-- End --
+
+-- Expect stdout --
+rsa hex: true
+rsa size: true
+rsa stable: true
+rsa verified: true
+rsa by name: true
+rsa with private key: true
+rsa from pem: true
+rsa other data: false
+rsa other key: false
+rsa broken: false
+rsa other digest: false
+rsa sha512: true
+ec verified: true
+ec varies: true
+ec size: true
+ed25519 verified: true
+ed25519 size: true
+ed25519 other data: false
+ed25519 derived key: true
+base64 signature: true
+base64 verified: true
+binary data: true
+streaming signer agrees: true
+ed25519 digest       Runtime error because own digest
+ed25519 verify digest Runtime error because own digest
+streaming ed25519    Runtime error because own digest
+unknown digest       Runtime error because Unknown digest
+digest not a string  Type error because must be a string
+sign public key      Runtime error because missing private key
+sign no key          Type error because Key must be
+signature not hex    Runtime error because hexadecimal
+verify no data       Type error because must be a string
+-- End --
+
+-- Testcase --
+import * as crypto from 'crypto';
+
+function guard(label, fn, needle) {
+	try {
+		fn();
+
+		printf('%-20s not rejected\n', label);
+	}
+	catch (e) {
+		printf('%-20s %s %s\n', label, e.type,
+			index(e.message, needle) >= 0 ? 'because ' + needle : e.message);
+	}
+}
+
+let alice = crypto.diffieHellman({ namedGroup: 'ffdhe2048' });
+let bob = crypto.diffieHellman({ namedGroup: 'ffdhe2048' });
+
+let ad = alice.details();
+
+print('dh details: ', ad.type, ' ', ad.bits, ' ', ad.group ?? '', '\n');
+print('dh hex: ', match(alice.computeSecret(bob.publicKey()), /^[0-9a-f]+$/) != null, '\n');
+print('dh size: ', length(alice.computeSecret(bob.publicKey())) / 2 == 256, '\n');
+print('dh agrees: ', alice.computeSecret(bob.publicKey()) == bob.computeSecret(alice.publicKey()), '\n');
+
+alice.setPublicKey(bob.publicKey());
+bob.setPublicKey(alice.publicKey());
+
+print('dh remembered peer: ', alice.computeSecret() == bob.computeSecret(), '\n');
+print('dh returns itself: ', alice.setPublicKey(bob.publicKey()) === alice, '\n');
+print('dh base64: ', match(alice.computeSecret(null, 'base64'), /^[A-Za-z0-9+/=]+$/) != null, '\n');
+print('dh keys: ', alice.publicKey().type(), ' ', alice.privateKey().type(), '\n');
+print('dh public pem: ', match(alice.publicKey().export(), /^-----BEGIN PUBLIC KEY-----/) != null, '\n');
+
+let old = alice.computeSecret();
+
+alice.generateKeys();
+alice.setPublicKey(bob.publicKey());
+
+print('dh new secret: ', alice.computeSecret() != old, '\n');
+print('dh keeps parameters: ', alice.details().bits == 2048 && alice.details().group == 'ffdhe2048', '\n');
+print('dh agrees again: ', alice.computeSecret() == bob.computeSecret(alice.publicKey()), '\n');
+
+print('dh no options: ', crypto.diffieHellman().details().type, '\n');
+print('dh through hkdf: ', length(crypto.hkdf('sha256', alice.computeSecret(), '', 'session', 16)) == 16, '\n');
+
+let ec_a = crypto.diffieHellman({ curve: 'prime256v1' });
+let ec_b = crypto.diffieHellman({ curve: 'prime256v1' });
+let ec_c = crypto.diffieHellman({ type: 'ec', namedCurve: 'secp384r1' });
+
+let cd = ec_a.details();
+
+print('ecdh details: ', cd.type, ' ', cd.bits, ' ', cd.curve ?? '', '\n');
+print('ecdh size: ', length(ec_a.computeSecret(ec_b.publicKey())) / 2 == 32, '\n');
+print('ecdh agrees: ', ec_a.computeSecret(ec_b.publicKey()) == ec_b.computeSecret(ec_a.publicKey()), '\n');
+print('ecdh other key: ', ec_a.computeSecret(ec_b.publicKey()) != ec_a.computeSecret(crypto.diffieHellman({ curve: 'prime256v1' }).publicKey()), '\n');
+print('ecdh 384 size: ', length(ec_c.computeSecret(crypto.diffieHellman({ namedCurve: 'secp384r1' }).publicKey())) / 2 == 48, '\n');
+
+let x_a = crypto.diffieHellman({ type: 'x25519' });
+let x_b = crypto.diffieHellman({ type: 'x25519' });
+let x_c = crypto.diffieHellman({ privateKey: x_b.privateKey(), publicKey: x_a.publicKey() });
+
+let xd = x_a.details();
+
+print('x25519 details: ', xd.type, ' ', xd.bits, '\n');
+print('x25519 size: ', length(x_a.computeSecret(x_b.publicKey())) / 2 == 32, '\n');
+print('x25519 agrees: ', x_a.computeSecret(x_b.publicKey()) == x_b.computeSecret(x_a.publicKey()), '\n');
+print('x25519 given keys: ', x_c.computeSecret() == x_a.computeSecret(x_b.publicKey()), '\n');
+print('x448 size: ', length(crypto.diffieHellman({ type: 'x448' }).computeSecret(crypto.diffieHellman({ type: 'x448' }).publicKey())) / 2 == 56, '\n');
+
+guard('no peer', () => crypto.diffieHellman({ namedGroup: 'ffdhe2048' }).computeSecret(), 'setPublicKey');
+guard('rsa key', () => crypto.diffieHellman({ privateKey: crypto.generateKeyPair('rsa', { modulusLength: 512 }).privateKey }), 'cannot agree');
+guard('ed25519 key', () => crypto.diffieHellman({ privateKey: crypto.generateKeyPair('ed25519').privateKey }), 'cannot agree');
+guard('dsa key', () => crypto.diffieHellman({ privateKey: crypto.generateKey('dsa', { bits: 1024 }) }), 'cannot agree');
+guard('public key', () => crypto.diffieHellman({ privateKey: x_a.publicKey() }), 'must be private keys');
+guard('unknown type', () => crypto.diffieHellman({ type: 'no-such-type' }), 'Unsupported key type');
+guard('unknown group', () => crypto.diffieHellman({ namedGroup: 'no-such-group' }), 'invalid');
+guard('options not an object', () => crypto.diffieHellman('ffdhe2048'), 'must be an object');
+guard('other curve', () => ec_a.computeSecret(ec_c.publicKey()), 'domain parameters');
+guard('other kind', () => x_a.computeSecret(ec_a.publicKey()), 'cannot agree');
+guard('peer is no key', () => x_a.computeSecret('not a key'), 'Unable to parse');
+guard('given keys', () => x_c.generateKeys(), 'which was given');
+-- End --
+
+-- Args --
+-R
+-- End --
+
+-- Expect stdout --
+dh details: dh 2048 ffdhe2048
+dh hex: true
+dh size: true
+dh agrees: true
+dh remembered peer: true
+dh returns itself: true
+dh base64: true
+dh keys: public private
+dh public pem: true
+dh new secret: true
+dh keeps parameters: true
+dh agrees again: true
+dh no options: dh
+dh through hkdf: true
+ecdh details: ec 256 prime256v1
+ecdh size: true
+ecdh agrees: true
+ecdh other key: true
+ecdh 384 size: true
+x25519 details: x25519 253
+x25519 size: true
+x25519 agrees: true
+x25519 given keys: true
+x448 size: true
+no peer              Runtime error because setPublicKey
+rsa key              Runtime error because cannot agree
+ed25519 key          Runtime error because cannot agree
+dsa key              Runtime error because cannot agree
+public key           Runtime error because must be private keys
+unknown type         Runtime error because Unsupported key type
+unknown group        Runtime error because invalid
+options not an object Type error because must be an object
+other curve          Runtime error because domain parameters
+other kind           Runtime error because cannot agree
+peer is no key       Runtime error because Unable to parse
+given keys           Runtime error because which was given
+-- End --
