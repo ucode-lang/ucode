@@ -82,7 +82,7 @@ limitations under the License.
 
 #define DIV_ROUND_UP(n, d)      (((n) + (d) - 1) / (d))
 
-#define err_return(code, ...) do { set_error(code, __VA_ARGS__); return NULL; } while(0)
+#define err_return(code, ...) do { set_error(vm, code, __VA_ARGS__); return NULL; } while(0)
 
 /* Modified downstream nl80211.h headers may disable certain unsupported
  * attributes by setting the corresponding defines to 0x10000 without having
@@ -102,33 +102,37 @@ enum {
 	LISTENER_SLOTS
 };
 
-static struct {
-	int code;
-	char *msg;
-} last_error;
-
-__attribute__((format(printf, 2, 3))) static void
-set_error(int errcode, const char *fmt, ...) {
+__attribute__((format(printf, 3, 4))) static void
+set_error(uc_vm_t *vm, int errcode, const char *fmt, ...)
+{
+	uc_value_t *last_error;
 	va_list ap;
+	char *s;
 
 	if (errcode == -(NLE_MAX + 1))
 		return;
 
-	free(last_error.msg);
+	last_error = uc_vm_registry_get(vm, "nl80211.error");
 
-	last_error.code = errcode;
-	last_error.msg = NULL;
+	if (!last_error) {
+		last_error = ucv_array_new_length(vm, 2);
+		uc_vm_registry_set(vm, "nl80211.error", last_error);
+	}
+
+	ucv_array_set(last_error, 0, ucv_int64_new(errcode));
 
 	if (fmt) {
 		va_start(ap, fmt);
-		xvasprintf(&last_error.msg, fmt, ap);
+		xvasprintf(&s, fmt, ap);
 		va_end(ap);
+
+		ucv_array_set(last_error, 1, ucv_string_new(s));
+		free(s);
+	}
+	else {
+		ucv_array_set(last_error, 1, NULL);
 	}
 }
-
-static uc_resource_type_t *listener_type;
-static uc_value_t *listener_registry;
-static uc_vm_t *listener_vm;
 
 typedef struct {
 	uint32_t cmds[NL80211_CMDS_BITMAP_SIZE];
@@ -1180,7 +1184,7 @@ nla_parse_error(const uc_nl_attr_spec_t *spec, uc_vm_t *vm, uc_value_t *v, const
 
 	s = ucv_to_string(vm, v);
 
-	set_error(NLE_INVAL, "%s `%s` has invalid value `%s`: %s",
+	set_error(vm, NLE_INVAL, "%s `%s` has invalid value `%s`: %s",
 		spec->attr ? "attribute" : "field",
 		spec->key,
 		s,
@@ -2132,7 +2136,13 @@ uc_nl_convert_attr(const uc_nl_attr_spec_t *spec, struct nl_msg *msg, char *base
 
 uc_declare_vector(uc_nl_msgs_t, struct nl_msg *);
 
-static struct {
+struct evsock_msg_ctx {
+	struct nl80211_conn_t *conn;
+	uint32_t seq;
+};
+
+typedef struct nl80211_conn_t {
+	uc_vm_t *vm;
 	struct nl_sock *sock;
 	struct nl_sock *evsock;
 	struct nl_cache *cache;
@@ -2141,8 +2151,73 @@ static struct {
 	struct uloop_timeout overrun_timer;
 	struct uloop_timeout pending_timer;
 	uc_nl_msgs_t pending;
+	struct evsock_msg_ctx evsock_ctx;
 	int rcvbuf;
-} nl80211_conn;
+} nl80211_conn_t;
+
+static nl80211_conn_t *
+uc_nl_conn_ctx(uc_vm_t *vm)
+{
+	uc_value_t *res = uc_vm_registry_get(vm, "nl80211.connection");
+	nl80211_conn_t *conn;
+
+	if (ucv_type(res) == UC_RESOURCE)
+		return ucv_resource_data(res, "nl80211.connection");
+
+	res = ucv_resource_create_ex(vm, "nl80211.connection",
+	                             (void **)&conn, 0, sizeof(*conn));
+
+	if (!res)
+		return NULL;
+
+	conn->vm = vm;
+	conn->evsock_ctx.conn = conn;
+	conn->evsock_ctx.seq = 0;
+
+	uc_vm_registry_set(vm, "nl80211.connection", res);
+
+	return conn;
+}
+
+static void
+uc_nl_conn_free(void *arg)
+{
+	nl80211_conn_t *conn = arg;
+
+	if (!conn)
+		return;
+
+	uloop_timeout_cancel(&conn->overrun_timer);
+	uloop_timeout_cancel(&conn->pending_timer);
+
+	if (conn->evsock_fd.registered)
+		uloop_fd_delete(&conn->evsock_fd);
+
+	if (conn->evsock_cb) {
+		nl_cb_put(conn->evsock_cb);
+		conn->evsock_cb = NULL;
+	}
+
+	if (conn->evsock) {
+		nl_socket_free(conn->evsock);
+		conn->evsock = NULL;
+	}
+
+	if (conn->sock) {
+		nl_socket_free(conn->sock);
+		conn->sock = NULL;
+	}
+
+	if (conn->cache) {
+		nl_cache_free(conn->cache);
+		conn->cache = NULL;
+	}
+
+	for (size_t i = 0; i < conn->pending.count; i++)
+		nlmsg_free(conn->pending.entries[i]);
+
+	uc_vector_clear(&conn->pending);
+}
 
 typedef enum {
 	STATE_UNREPLIED,
@@ -2180,27 +2255,36 @@ typedef struct {
 static uc_value_t *
 uc_nl_error(uc_vm_t *vm, size_t nargs)
 {
+	uc_value_t *last_error, *msg;
 	uc_stringbuf_t *buf;
 	const char *s;
+	int code;
 
-	if (last_error.code == 0)
+	last_error = uc_vm_registry_get(vm, "nl80211.error");
+	code = last_error ? ucv_int64_get(ucv_array_get(last_error, 0)) : 0;
+	msg = ucv_array_get(last_error, 1);
+
+	if (code == 0)
 		return NULL;
 
 	buf = ucv_stringbuf_new();
 
-	if (last_error.code == NLE_FAILURE && last_error.msg) {
-		ucv_stringbuf_addstr(buf, last_error.msg, strlen(last_error.msg));
+	if (code == NLE_FAILURE && msg) {
+		ucv_stringbuf_addstr(buf, ucv_string_get(msg), ucv_string_length(msg));
 	}
 	else {
-		s = nl_geterror(last_error.code);
+		s = nl_geterror(code);
 
 		ucv_stringbuf_addstr(buf, s, strlen(s));
 
-		if (last_error.msg)
-			ucv_stringbuf_printf(buf, ": %s", last_error.msg);
+		if (msg) {
+			ucv_stringbuf_append(buf, ": ");
+			ucv_stringbuf_addstr(buf,
+				ucv_string_get(msg), ucv_string_length(msg));
+		}
 	}
 
-	set_error(0, NULL);
+	set_error(vm, 0, NULL);
 
 	return ucv_stringbuf_finish(buf);
 }
@@ -2342,7 +2426,7 @@ cb_reply(struct nl_msg *msg, void *arg)
 }
 
 static bool
-uc_nl_connect_sock(struct nl_sock **sk, bool nonblocking)
+uc_nl_connect_sock(uc_vm_t *vm, struct nl_sock **sk, bool nonblocking)
 {
 	int err, fd;
 
@@ -2352,21 +2436,21 @@ uc_nl_connect_sock(struct nl_sock **sk, bool nonblocking)
 	*sk = nl_socket_alloc();
 
 	if (!*sk) {
-		set_error(NLE_NOMEM, NULL);
+		set_error(vm, NLE_NOMEM, NULL);
 		goto err;
 	}
 
 	err = genl_connect(*sk);
 
 	if (err != 0) {
-		set_error(err, NULL);
+		set_error(vm, err, NULL);
 		goto err;
 	}
 
 	fd = nl_socket_get_fd(*sk);
 
 	if (fcntl(fd, F_SETFD, fcntl(fd, F_GETFD) | FD_CLOEXEC) < 0) {
-		set_error(NLE_FAILURE, "unable to set FD_CLOEXEC flag on socket: %s", strerror(errno));
+		set_error(vm, NLE_FAILURE, "unable to set FD_CLOEXEC flag on socket: %s", strerror(errno));
 		goto err;
 	}
 
@@ -2374,7 +2458,7 @@ uc_nl_connect_sock(struct nl_sock **sk, bool nonblocking)
 		err = nl_socket_set_nonblocking(*sk);
 
 		if (err != 0) {
-			set_error(err, NULL);
+			set_error(vm, err, NULL);
 			goto err;
 		}
 	}
@@ -2391,14 +2475,14 @@ err:
 }
 
 static int
-uc_nl_find_family_id(const char *name)
+uc_nl_find_family_id(nl80211_conn_t *conn, const char *name)
 {
 	struct genl_family *fam;
 
-	if (!nl80211_conn.cache && genl_ctrl_alloc_cache(nl80211_conn.sock, &nl80211_conn.cache))
+	if (!conn->cache && genl_ctrl_alloc_cache(conn->sock, &conn->cache))
 		return -NLE_NOMEM;
 
-	fam = genl_ctrl_search_by_name(nl80211_conn.cache, name);
+	fam = genl_ctrl_search_by_name(conn->cache, name);
 
 	if (!fam)
 		return -NLE_OBJ_NOTFOUND;
@@ -2411,15 +2495,7 @@ cb_errno(struct sockaddr_nl *nla, struct nlmsgerr *err, void *arg)
 {
 	int *ret = arg;
 
-	if (err->error > 0) {
-		set_error(NLE_RANGE,
-			"Illegal error code %d in netlink reply", err->error);
-
-		*ret = -(NLE_MAX + 1);
-	}
-	else {
-		*ret = -nl_syserr2nlerr(err->error);
-	}
+	*ret = err->error;
 
 	return NL_STOP;
 }
@@ -2466,14 +2542,15 @@ cb_subscribe(struct nl_msg *msg, void *arg)
 }
 
 static bool
-uc_nl_subscribe(struct nl_sock *sk, const char *family, const char *group)
+uc_nl_subscribe(uc_vm_t *vm, nl80211_conn_t *conn, struct nl_sock *sk,
+                const char *family, const char *group)
 {
 	struct { int id; const char *group; } grp = { -NLE_OBJ_NOTFOUND, group };
 	struct nl_msg *msg;
 	struct nl_cb *cb;
-	int id, ret;
+	int id, ret, err;
 
-	if (!uc_nl_connect_sock(&nl80211_conn.sock, false))
+	if (!uc_nl_connect_sock(vm, &conn->sock, false))
 		return NULL;
 
 	msg = nlmsg_alloc();
@@ -2481,7 +2558,7 @@ uc_nl_subscribe(struct nl_sock *sk, const char *family, const char *group)
 	if (!msg)
 		err_return(NLE_NOMEM, NULL);
 
-	id = uc_nl_find_family_id("nlctrl");
+	id = uc_nl_find_family_id(conn, "nlctrl");
 
 	if (id < 0)
 		err_return(-id, NULL);
@@ -2496,22 +2573,26 @@ uc_nl_subscribe(struct nl_sock *sk, const char *family, const char *group)
 		err_return(NLE_NOMEM, NULL);
 	}
 
-	nl_send_auto_complete(nl80211_conn.sock, msg);
+	nl_send_auto_complete(conn->sock, msg);
 
 	ret = 1;
+	err = 0;
 
 	nl_cb_set(cb, NL_CB_ACK, NL_CB_CUSTOM, cb_ack, &ret);
-	nl_cb_err(cb, NL_CB_CUSTOM, cb_errno, &ret);
+	nl_cb_err(cb, NL_CB_CUSTOM, cb_errno, &err);
 	nl_cb_set(cb, NL_CB_VALID, NL_CB_CUSTOM, cb_subscribe, &grp);
 
-	while (ret > 0)
-		nl_recvmsgs(nl80211_conn.sock, cb);
+	while (ret > 0 && err == 0)
+		nl_recvmsgs(conn->sock, cb);
 
 	nlmsg_free(msg);
 	nl_cb_put(cb);
 
-	if (ret < 0)
-		err_return(ret, NULL);
+	if (err > 0)
+		err_return(NLE_RANGE, "Illegal error code %d in netlink reply", err);
+
+	if (err < 0)
+		err_return(-nl_syserr2nlerr(err), NULL);
 
 	if (grp.id < 0)
 		err_return(grp.id, NULL);
@@ -2528,12 +2609,13 @@ uc_nl_subscribe(struct nl_sock *sk, const char *family, const char *group)
 struct waitfor_ctx {
 	uint8_t cmd;
 	uc_vm_t *vm;
+	nl80211_conn_t *conn;
 	uc_value_t *res;
 	uint32_t cmds[NL80211_CMDS_BITMAP_SIZE];
 };
 
 static uc_value_t *
-uc_nl_prepare_event(uc_vm_t *vm, struct nl_msg *msg)
+uc_nl_prepare_event(nl80211_conn_t *conn, uc_vm_t *vm, struct nl_msg *msg)
 {
 	struct nlmsghdr *hdr = nlmsg_hdr(msg);
 	struct genlmsghdr *gnlh = nlmsg_data(hdr);
@@ -2541,7 +2623,7 @@ uc_nl_prepare_event(uc_vm_t *vm, struct nl_msg *msg)
 	const uc_nl_attr_spec_t *attrs;
 	size_t nattrs;
 
-	if (hdr->nlmsg_type == uc_nl_find_family_id("MAC80211_HWSIM")) {
+	if (hdr->nlmsg_type == uc_nl_find_family_id(conn, "MAC80211_HWSIM")) {
 		attrs = hwsim_msg.attrs;
 		nattrs = hwsim_msg.nattrs;
 	}
@@ -2562,16 +2644,18 @@ uc_nl_prepare_event(uc_vm_t *vm, struct nl_msg *msg)
 static int
 cb_listener_event(struct nl_msg *msg, void *arg)
 {
+	nl80211_conn_t *conn = arg;
+	uc_vm_t *vm = conn->vm;
+	uc_value_t *registry = uc_vm_registry_get(vm, "nl80211.registry");
 	struct nlmsghdr *hdr = nlmsg_hdr(msg);
 	struct genlmsghdr *gnlh = nlmsg_data(hdr);
-	uc_vm_t *vm = listener_vm;
 
-	if (!nl80211_conn.evsock_fd.registered || !vm)
+	if (!conn->evsock_fd.registered || !vm)
 		return NL_SKIP;
 
-	for (size_t i = 0; i < ucv_array_length(listener_registry); i += LISTENER_SLOTS) {
-		uc_value_t *this = ucv_array_get(listener_registry, i + LISTENER_SLOT_RES);
-		uc_value_t *func = ucv_array_get(listener_registry, i + LISTENER_SLOT_CB);
+	for (size_t i = 0; i < ucv_array_length(registry); i += LISTENER_SLOTS) {
+		uc_value_t *this = ucv_array_get(registry, i + LISTENER_SLOT_RES);
+		uc_value_t *func = ucv_array_get(registry, i + LISTENER_SLOT_CB);
 		uc_nl_listener_t *l;
 		uc_value_t *o, *data;
 
@@ -2586,7 +2670,7 @@ cb_listener_event(struct nl_msg *msg, void *arg)
 		if (!ucv_is_callable(func))
 			continue;
 
-		data = uc_nl_prepare_event(vm, msg);
+		data = uc_nl_prepare_event(conn, vm, msg);
 		if (!data)
 			return NL_SKIP;
 
@@ -2612,12 +2696,13 @@ cb_listener_event(struct nl_msg *msg, void *arg)
 static void
 uc_nl_pending_deliver(struct uloop_timeout *t)
 {
-	uc_nl_msgs_t *pending = &nl80211_conn.pending;
+	nl80211_conn_t *conn = container_of(t, nl80211_conn_t, pending_timer);
+	uc_nl_msgs_t *pending = &conn->pending;
 	int rv = NL_SKIP;
 	size_t i = 0;
 
 	while (i < pending->count && rv != NL_STOP)
-		rv = cb_listener_event(pending->entries[i++], NULL);
+		rv = cb_listener_event(pending->entries[i++], conn);
 
 	for (size_t j = 0; j < i; j++)
 		nlmsg_free(pending->entries[j]);
@@ -2635,11 +2720,11 @@ uc_nl_pending_deliver(struct uloop_timeout *t)
 }
 
 static void
-uc_nl_listener_defer(struct nl_msg *msg)
+uc_nl_listener_defer(nl80211_conn_t *conn, struct nl_msg *msg)
 {
 	struct nl_msg *copy;
 
-	if (!nl80211_conn.evsock_fd.registered || !listener_vm)
+	if (!conn->evsock_fd.registered || !conn->vm)
 		return;
 
 	copy = nlmsg_convert(nlmsg_hdr(msg));
@@ -2647,20 +2732,22 @@ uc_nl_listener_defer(struct nl_msg *msg)
 	if (!copy)
 		return;
 
-	uc_vector_push(&nl80211_conn.pending, copy);
+	uc_vector_push(&conn->pending, copy);
 
-	nl80211_conn.pending_timer.cb = uc_nl_pending_deliver;
-	uloop_timeout_set(&nl80211_conn.pending_timer, 0);
+	conn->pending_timer.cb = uc_nl_pending_deliver;
+	uloop_timeout_set(&conn->pending_timer, 0);
 }
 
 /* events deferred by a request must reach the listeners first */
 static int
 cb_listener_dispatch(struct nl_msg *msg, void *arg)
 {
-	if (!nl80211_conn.pending.count)
-		return cb_listener_event(msg, arg);
+	nl80211_conn_t *conn = arg;
 
-	uc_nl_listener_defer(msg);
+	if (!conn->pending.count)
+		return cb_listener_event(msg, conn);
+
+	uc_nl_listener_defer(conn, msg);
 
 	return NL_SKIP;
 }
@@ -2672,14 +2759,15 @@ cb_listener_dispatch(struct nl_msg *msg, void *arg)
 static int
 cb_evsock_msg(struct nl_msg *msg, void *arg)
 {
+	struct evsock_msg_ctx *ctx = arg;
 	struct nlmsghdr *hdr = nlmsg_hdr(msg);
-	uint32_t req_seq = arg ? *(uint32_t *)arg : 0;
+	uint32_t req_seq = ctx ? ctx->seq : 0;
 
 	if (hdr->nlmsg_seq == req_seq)
 		return NL_OK;
 
-	if (hdr->nlmsg_seq == 0)
-		uc_nl_listener_defer(msg);
+	if (hdr->nlmsg_seq == 0 && ctx)
+		uc_nl_listener_defer(ctx->conn, msg);
 
 	return NL_SKIP;
 }
@@ -2692,13 +2780,13 @@ cb_event(struct nl_msg *msg, void *arg)
 	struct waitfor_ctx *s = arg;
 	uc_value_t *o;
 
-	cb_listener_dispatch(msg, arg);
+	cb_listener_dispatch(msg, s->conn);
 
 	if (gnlh->cmd > NL80211_CMD_MAX ||
 	    !(s->cmds[gnlh->cmd / 32] & (1 << (gnlh->cmd % 32))))
 		return NL_SKIP;
 
-	o = uc_nl_prepare_event(s->vm, msg);
+	o = uc_nl_prepare_event(s->conn, s->vm, msg);
 	if (o) {
 		ucv_put(s->res);
 		s->res = o;
@@ -2752,11 +2840,13 @@ uc_nl_fill_cmds(uint32_t *cmd_bits, uc_value_t *cmds)
 static void
 uc_nl_listener_overrun_notify(struct uloop_timeout *t)
 {
-	uc_vm_t *vm = listener_vm;
+	nl80211_conn_t *conn = container_of(t, nl80211_conn_t, overrun_timer);
+	uc_vm_t *vm = conn->vm;
+	uc_value_t *registry = uc_vm_registry_get(vm, "nl80211.registry");
 
-	for (size_t i = 0; i < ucv_array_length(listener_registry); i += LISTENER_SLOTS) {
-		uc_value_t *this = ucv_array_get(listener_registry, i + LISTENER_SLOT_RES);
-		uc_value_t *func = ucv_array_get(listener_registry, i + LISTENER_SLOT_OVERRUN_CB);
+	for (size_t i = 0; i < ucv_array_length(registry); i += LISTENER_SLOTS) {
+		uc_value_t *this = ucv_array_get(registry, i + LISTENER_SLOT_RES);
+		uc_value_t *func = ucv_array_get(registry, i + LISTENER_SLOT_OVERRUN_CB);
 
 		if (!ucv_resource_data(this, "nl80211.listener") || !ucv_is_callable(func))
 			continue;
@@ -2774,15 +2864,15 @@ uc_nl_listener_overrun_notify(struct uloop_timeout *t)
 }
 
 static void
-uc_nl_evsock_rcvbuf_set(int size)
+uc_nl_evsock_rcvbuf_set(nl80211_conn_t *conn, int size)
 {
-	int fd = nl_socket_get_fd(nl80211_conn.evsock);
+	int fd = nl_socket_get_fd(conn->evsock);
 
 	/* SO_RCVBUFFORCE exceeds net.core.rmem_max but needs CAP_NET_ADMIN */
 	if (setsockopt(fd, SOL_SOCKET, SO_RCVBUFFORCE, &size, sizeof(size)) < 0)
 		setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &size, sizeof(size));
 
-	nl80211_conn.rcvbuf = size;
+	conn->rcvbuf = size;
 }
 
 /*
@@ -2790,16 +2880,16 @@ uc_nl_evsock_rcvbuf_set(int size)
  * handlers run from a timer, outside of those calls.
  */
 static void
-uc_nl_evsock_overrun(void)
+uc_nl_evsock_overrun(nl80211_conn_t *conn)
 {
-	if (nl80211_conn.rcvbuf < NL80211_EVSOCK_RCVBUF_MAX)
-		uc_nl_evsock_rcvbuf_set(nl80211_conn.rcvbuf * 2);
+	if (conn->rcvbuf < NL80211_EVSOCK_RCVBUF_MAX)
+		uc_nl_evsock_rcvbuf_set(conn, conn->rcvbuf * 2);
 
-	if (!nl80211_conn.evsock_fd.registered || !listener_vm)
+	if (!conn->evsock_fd.registered || !conn->vm)
 		return;
 
-	nl80211_conn.overrun_timer.cb = uc_nl_listener_overrun_notify;
-	uloop_timeout_set(&nl80211_conn.overrun_timer, 0);
+	conn->overrun_timer.cb = uc_nl_listener_overrun_notify;
+	uloop_timeout_set(&conn->overrun_timer, 0);
 }
 
 static bool
@@ -2826,26 +2916,26 @@ uc_nl_recv_overrun(int err)
 }
 
 static bool
-uc_nl_evsock_init(void)
+uc_nl_evsock_init(uc_vm_t *vm, nl80211_conn_t *conn)
 {
-	if (nl80211_conn.evsock)
+	if (conn->evsock)
 		return true;
 
-	if (!uc_nl_connect_sock(&nl80211_conn.evsock, true))
+	if (!uc_nl_connect_sock(vm, &conn->evsock, true))
 		return false;
 
-	if (!uc_nl_subscribe(nl80211_conn.evsock, "nl80211", "config") ||
-	    !uc_nl_subscribe(nl80211_conn.evsock, "nl80211", "scan") ||
-	    !uc_nl_subscribe(nl80211_conn.evsock, "nl80211", "regulatory") ||
-	    !uc_nl_subscribe(nl80211_conn.evsock, "nl80211", "mlme") ||
-	    !uc_nl_subscribe(nl80211_conn.evsock, "nl80211", "vendor") ||
-	    !uc_nl_subscribe(nl80211_conn.evsock, "nl80211", "nan")) {
-		nl_socket_free(nl80211_conn.evsock);
-		nl80211_conn.evsock = NULL;
+	if (!uc_nl_subscribe(vm, conn, conn->evsock, "nl80211", "config") ||
+	    !uc_nl_subscribe(vm, conn, conn->evsock, "nl80211", "scan") ||
+	    !uc_nl_subscribe(vm, conn, conn->evsock, "nl80211", "regulatory") ||
+	    !uc_nl_subscribe(vm, conn, conn->evsock, "nl80211", "mlme") ||
+	    !uc_nl_subscribe(vm, conn, conn->evsock, "nl80211", "vendor") ||
+	    !uc_nl_subscribe(vm, conn, conn->evsock, "nl80211", "nan")) {
+		nl_socket_free(conn->evsock);
+		conn->evsock = NULL;
 		return false;
 	}
 
-	uc_nl_evsock_rcvbuf_set(NL80211_EVSOCK_RCVBUF_INIT);
+	uc_nl_evsock_rcvbuf_set(conn, NL80211_EVSOCK_RCVBUF_INIT);
 
 	return true;
 }
@@ -2869,11 +2959,12 @@ uc_nl_evsock_init(void)
 static uc_value_t *
 uc_nl_waitfor(uc_vm_t *vm, size_t nargs)
 {
+	nl80211_conn_t *conn = uc_nl_conn_ctx(vm);
 	struct pollfd pfd = { .events = POLLIN };
 	uc_value_t *cmds = uc_fn_arg(0);
 	uc_value_t *timeout = uc_fn_arg(1);
 	uc_value_t *rv = NULL;
-	struct waitfor_ctx ctx = { .vm = vm };
+	struct waitfor_ctx ctx = { .vm = vm, .conn = conn };
 	struct nl_cb *cb;
 	int ms = -1, err;
 
@@ -2889,7 +2980,7 @@ uc_nl_waitfor(uc_vm_t *vm, size_t nargs)
 	if (!uc_nl_fill_cmds(ctx.cmds, cmds))
 		err_return(NLE_INVAL, "Invalid command ID specified");
 
-	if (!uc_nl_evsock_init())
+	if (!conn || !uc_nl_evsock_init(vm, conn))
 		return NULL;
 
 	cb = nl_cb_alloc(NL_CB_DEFAULT);
@@ -2900,11 +2991,11 @@ uc_nl_waitfor(uc_vm_t *vm, size_t nargs)
 	err = 0;
 
 	nl_cb_set(cb, NL_CB_SEQ_CHECK, NL_CB_CUSTOM, cb_seq, NULL);
-	nl_cb_set(cb, NL_CB_MSG_IN, NL_CB_CUSTOM, cb_evsock_msg, NULL);
+	nl_cb_set(cb, NL_CB_MSG_IN, NL_CB_CUSTOM, cb_evsock_msg, &conn->evsock_ctx);
 	nl_cb_set(cb, NL_CB_VALID, NL_CB_CUSTOM, cb_event, &ctx);
 	nl_cb_err(cb, NL_CB_CUSTOM, cb_errno, &err);
 
-	pfd.fd = nl_socket_get_fd(nl80211_conn.evsock);
+	pfd.fd = nl_socket_get_fd(conn->evsock);
 
 	while (err == 0 && ctx.cmd == 0) {
 		struct timespec start, end;
@@ -2915,8 +3006,8 @@ uc_nl_waitfor(uc_vm_t *vm, size_t nargs)
 		if (poll(&pfd, 1, ms) != 1)
 			break;
 
-		if (uc_nl_recv_overrun(nl_recvmsgs(nl80211_conn.evsock, cb)))
-			uc_nl_evsock_overrun();
+		if (uc_nl_recv_overrun(nl_recvmsgs(conn->evsock, cb)))
+			uc_nl_evsock_overrun(conn);
 
 		if (ms > 0) {
 			clock_gettime(CLOCK_MONOTONIC, &end);
@@ -2937,8 +3028,11 @@ uc_nl_waitfor(uc_vm_t *vm, size_t nargs)
 
 		return rv;
 	}
-	else if (err) {
-		err_return(err, NULL);
+	else if (err > 0) {
+		err_return(NLE_RANGE, "Illegal error code %d in netlink reply", err);
+	}
+	else if (err < 0) {
+		err_return(-nl_syserr2nlerr(err), NULL);
 	}
 	else {
 		err_return(NLE_FAILURE, "No event received");
@@ -2946,10 +3040,10 @@ uc_nl_waitfor(uc_vm_t *vm, size_t nargs)
 }
 
 static bool
-uc_nl_evsock_readable(void)
+uc_nl_evsock_readable(nl80211_conn_t *conn)
 {
 	struct pollfd pfd = {
-		.fd = nl_socket_get_fd(nl80211_conn.evsock),
+		.fd = nl_socket_get_fd(conn->evsock),
 		.events = POLLIN,
 	};
 	int n;
@@ -2962,11 +3056,13 @@ uc_nl_evsock_readable(void)
 }
 
 static uc_value_t *
-uc_nl_request_common(struct nl_sock *sock, uc_vm_t *vm, size_t nargs)
+uc_nl_request_common(nl80211_conn_t *conn, struct nl_sock *sock,
+                     uc_vm_t *vm, size_t nargs)
 {
-	bool evsock = (sock == nl80211_conn.evsock);
+	bool evsock = (sock == conn->evsock);
 	bool overrun = false;
 	uint32_t seq = 0;
+	struct evsock_msg_ctx msgctx = { .conn = conn, .seq = 0 };
 	request_state_t st = { .vm = vm };
 	uc_value_t *cmd = uc_fn_arg(0);
 	uc_value_t *flags = uc_fn_arg(1);
@@ -2974,7 +3070,7 @@ uc_nl_request_common(struct nl_sock *sock, uc_vm_t *vm, size_t nargs)
 	uint16_t flagval = 0;
 	struct nl_msg *msg;
 	struct nl_cb *cb;
-	int ret, id, cid;
+	int id, cid, err;
 
 	if (ucv_type(cmd) != UC_INTEGER || ucv_int64_get(cmd) < 0 ||
 	    (flags != NULL && ucv_type(flags) != UC_INTEGER) ||
@@ -2996,12 +3092,12 @@ uc_nl_request_common(struct nl_sock *sock, uc_vm_t *vm, size_t nargs)
 	cid = ucv_int64_get(cmd);
 
 	if (cid >= HWSIM_CMD_OFFSET) {
-		id = uc_nl_find_family_id("MAC80211_HWSIM");
+		id = uc_nl_find_family_id(conn, "MAC80211_HWSIM");
 		cid -= HWSIM_CMD_OFFSET;
 		st.spec = &hwsim_msg;
 	}
 	else if (cid == NL80211_CMD_GET_WIPHY) {
-		id = uc_nl_find_family_id("nl80211");
+		id = uc_nl_find_family_id(conn, "nl80211");
 		st.spec = &nl80211_msg;
 		st.merge_phy_info = true;
 
@@ -3012,7 +3108,7 @@ uc_nl_request_common(struct nl_sock *sock, uc_vm_t *vm, size_t nargs)
 			flagval |= NLM_F_DUMP;
 	}
 	else {
-		id = uc_nl_find_family_id("nl80211");
+		id = uc_nl_find_family_id(conn, "nl80211");
 		st.spec = &nl80211_msg;
 	}
 
@@ -3036,25 +3132,26 @@ uc_nl_request_common(struct nl_sock *sock, uc_vm_t *vm, size_t nargs)
 		err_return(NLE_NOMEM, NULL);
 	}
 
-	ret = 1;
+	err = 0;
 
 	nl_cb_set(cb, NL_CB_VALID, NL_CB_CUSTOM, cb_reply, &st);
 	nl_cb_set(cb, NL_CB_FINISH, NL_CB_CUSTOM, cb_done, &st);
 	nl_cb_set(cb, NL_CB_ACK, NL_CB_CUSTOM, cb_done_ack, &st);
-	nl_cb_err(cb, NL_CB_CUSTOM, cb_errno, &ret);
+	nl_cb_err(cb, NL_CB_CUSTOM, cb_errno, &err);
 
 	if (evsock) {
 		nl_cb_set(cb, NL_CB_SEQ_CHECK, NL_CB_CUSTOM, cb_seq, NULL);
-		nl_cb_set(cb, NL_CB_MSG_IN, NL_CB_CUSTOM, cb_evsock_msg, &seq);
+		nl_cb_set(cb, NL_CB_MSG_IN, NL_CB_CUSTOM, cb_evsock_msg, &msgctx);
 	}
 
 	nl_send_auto_complete(sock, msg);
 	seq = nlmsg_hdr(msg)->nlmsg_seq;
+	msgctx.seq = seq;
 
-	while (ret > 0 && st.state < STATE_REPLIED) {
+	while (err == 0 && st.state < STATE_REPLIED) {
 		/* the kernel queues a reply before send() returns, and the
 		 * next part of a dump while recvmsg() empties the queue */
-		if (evsock && !uc_nl_evsock_readable()) {
+		if (evsock && !uc_nl_evsock_readable(conn)) {
 			nlmsg_free(msg);
 			nl_cb_put(cb);
 			ucv_put(st.res);
@@ -3066,7 +3163,7 @@ uc_nl_request_common(struct nl_sock *sock, uc_vm_t *vm, size_t nargs)
 		}
 
 		if (uc_nl_recv_overrun(nl_recvmsgs(sock, cb)) && evsock) {
-			uc_nl_evsock_overrun();
+			uc_nl_evsock_overrun(conn);
 			overrun = true;
 		}
 	}
@@ -3074,9 +3171,12 @@ uc_nl_request_common(struct nl_sock *sock, uc_vm_t *vm, size_t nargs)
 	nlmsg_free(msg);
 	nl_cb_put(cb);
 
-	if (ret < 0) {
+	if (err > 0)
+		err_return(NLE_RANGE, "Illegal error code %d in netlink reply", err);
+
+	if (err < 0) {
 		ucv_put(st.res);
-		err_return(ret, NULL);
+		err_return(-nl_syserr2nlerr(err), NULL);
 	}
 
 	switch (st.state) {
@@ -3088,7 +3188,7 @@ uc_nl_request_common(struct nl_sock *sock, uc_vm_t *vm, size_t nargs)
 
 	default:
 		ucv_put(st.res);
-		set_error(NLE_FAILURE, "Interrupted reply");
+		set_error(vm, NLE_FAILURE, "Interrupted reply");
 
 		return ucv_boolean_new(false);
 	}
@@ -3124,10 +3224,12 @@ uc_nl_request_common(struct nl_sock *sock, uc_vm_t *vm, size_t nargs)
 static uc_value_t *
 uc_nl_request(uc_vm_t *vm, size_t nargs)
 {
-	if (!uc_nl_connect_sock(&nl80211_conn.sock, false))
+	nl80211_conn_t *conn = uc_nl_conn_ctx(vm);
+
+	if (!conn || !uc_nl_connect_sock(vm, &conn->sock, false))
 		return NULL;
 
-	return uc_nl_request_common(nl80211_conn.sock, vm, nargs);
+	return uc_nl_request_common(conn, conn->sock, vm, nargs);
 }
 
 
@@ -3156,13 +3258,14 @@ uc_nl_request(uc_vm_t *vm, size_t nargs)
 static void
 uc_nl_listener_cb(struct uloop_fd *fd, unsigned int events)
 {
+	nl80211_conn_t *conn = container_of(fd, nl80211_conn_t, evsock_fd);
 	bool overrun = uc_nl_evsock_error_take(fd);
 	int err;
 
 	while (true) {
 		errno = 0;
 
-		err = nl_recvmsgs(nl80211_conn.evsock, nl80211_conn.evsock_cb);
+		err = nl_recvmsgs(conn->evsock, conn->evsock_cb);
 
 		if (uc_nl_recv_overrun(err)) {
 			overrun = true;
@@ -3174,7 +3277,7 @@ uc_nl_listener_cb(struct uloop_fd *fd, unsigned int events)
 	}
 
 	if (overrun)
-		uc_nl_evsock_overrun();
+		uc_nl_evsock_overrun(conn);
 }
 
 /**
@@ -3201,8 +3304,11 @@ uc_nl_listener_cb(struct uloop_fd *fd, unsigned int events)
 static uc_value_t *
 uc_nl_listener(uc_vm_t *vm, size_t nargs)
 {
-	struct uloop_fd *fd = &nl80211_conn.evsock_fd;
+	nl80211_conn_t *conn = uc_nl_conn_ctx(vm);
+	struct uloop_fd *fd;
 	uc_nl_listener_t *l;
+	uc_resource_type_t *type;
+	uc_value_t *registry;
 	uc_value_t *cb_func = uc_fn_arg(0);
 	uc_value_t *cmds = uc_fn_arg(1);
 	uc_value_t *rv;
@@ -3213,34 +3319,39 @@ uc_nl_listener(uc_vm_t *vm, size_t nargs)
 		return NULL;
 	}
 
-	if (!uc_nl_evsock_init())
+	if (!conn || !uc_nl_evsock_init(vm, conn))
 		return NULL;
 
+	fd = &conn->evsock_fd;
+
 	if (!fd->registered) {
-		fd->fd = nl_socket_get_fd(nl80211_conn.evsock);
+		fd->fd = nl_socket_get_fd(conn->evsock);
 		fd->cb = uc_nl_listener_cb;
 		uloop_fd_add(fd, ULOOP_READ | ULOOP_ERROR_CB);
 	}
 
-	if (!nl80211_conn.evsock_cb) {
+	if (!conn->evsock_cb) {
 		struct nl_cb *cb = nl_cb_alloc(NL_CB_DEFAULT);
 
 		if (!cb)
 			err_return(NLE_NOMEM, NULL);
 
 		nl_cb_set(cb, NL_CB_SEQ_CHECK, NL_CB_CUSTOM, cb_seq, NULL);
-		nl_cb_set(cb, NL_CB_MSG_IN, NL_CB_CUSTOM, cb_evsock_msg, NULL);
-		nl_cb_set(cb, NL_CB_VALID, NL_CB_CUSTOM, cb_listener_dispatch, NULL);
-		nl80211_conn.evsock_cb = cb;
+		nl_cb_set(cb, NL_CB_MSG_IN, NL_CB_CUSTOM, cb_evsock_msg,
+		          &conn->evsock_ctx);
+		nl_cb_set(cb, NL_CB_VALID, NL_CB_CUSTOM, cb_listener_dispatch, conn);
+		conn->evsock_cb = cb;
 	}
 
-	for (i = 0; i < ucv_array_length(listener_registry); i += LISTENER_SLOTS) {
-		if (!ucv_array_get(listener_registry, i + LISTENER_SLOT_RES))
+	registry = uc_vm_registry_get(vm, "nl80211.registry");
+
+	for (i = 0; i < ucv_array_length(registry); i += LISTENER_SLOTS) {
+		if (!ucv_array_get(registry, i + LISTENER_SLOT_RES))
 			break;
 	}
 
-	ucv_array_set(listener_registry, i + LISTENER_SLOT_CB, ucv_get(cb_func));
-	ucv_array_set(listener_registry, i + LISTENER_SLOT_OVERRUN_CB, NULL);
+	ucv_array_set(registry, i + LISTENER_SLOT_CB, ucv_get(cb_func));
+	ucv_array_set(registry, i + LISTENER_SLOT_OVERRUN_CB, NULL);
 	l = xalloc(sizeof(*l));
 	l->index = i;
 	if (!uc_nl_fill_cmds(l->cmds, cmds)) {
@@ -3249,9 +3360,15 @@ uc_nl_listener(uc_vm_t *vm, size_t nargs)
 		return NULL;
 	}
 
-	rv = uc_resource_new(listener_type, l);
-	ucv_array_set(listener_registry, i + LISTENER_SLOT_RES, ucv_get(rv));
-	listener_vm = vm;
+	type = ucv_resource_type_lookup(vm, "nl80211.listener");
+
+	if (!type) {
+		free(l);
+		return NULL;
+	}
+
+	rv = uc_resource_new(type, l);
+	ucv_array_set(registry, i + LISTENER_SLOT_RES, ucv_get(rv));
 
 	return rv;
 }
@@ -3261,13 +3378,8 @@ uc_nl_listener_free(void *arg)
 {
 	uc_nl_listener_t *l = arg;
 
-	if (!l)
-		return;
-
-	ucv_array_set(listener_registry, l->index + LISTENER_SLOT_RES, NULL);
-	ucv_array_set(listener_registry, l->index + LISTENER_SLOT_CB, NULL);
-	ucv_array_set(listener_registry, l->index + LISTENER_SLOT_OVERRUN_CB, NULL);
-	free(l);
+	if (l)
+		free(l);
 }
 
 /**
@@ -3352,7 +3464,8 @@ uc_nl_listener_set_overrun_handler(uc_vm_t *vm, size_t nargs)
 		return NULL;
 	}
 
-	ucv_array_set(listener_registry, l->index + LISTENER_SLOT_OVERRUN_CB, ucv_get(handler));
+	ucv_array_set(uc_vm_registry_get(vm, "nl80211.registry"),
+	              l->index + LISTENER_SLOT_OVERRUN_CB, ucv_get(handler));
 
 	return ucv_boolean_new(true);
 }
@@ -3383,7 +3496,12 @@ uc_nl_listener_set_overrun_handler(uc_vm_t *vm, size_t nargs)
 static uc_value_t *
 uc_nl_listener_request(uc_vm_t *vm, size_t nargs)
 {
-	return uc_nl_request_common(nl80211_conn.evsock, vm, nargs);
+	nl80211_conn_t *conn = uc_nl_conn_ctx(vm);
+
+	if (!conn)
+		return NULL;
+
+	return uc_nl_request_common(conn, conn->evsock, vm, nargs);
 }
 
 /**
@@ -3406,6 +3524,7 @@ uc_nl_listener_close(uc_vm_t *vm, size_t nargs)
 {
 	uc_nl_listener_t **lptr = uc_fn_this("nl80211.listener");
 	uc_nl_listener_t *l;
+	uc_value_t *registry;
 
 	if (!lptr)
 		return NULL;
@@ -3413,6 +3532,18 @@ uc_nl_listener_close(uc_vm_t *vm, size_t nargs)
 	l = *lptr;
 	if (!l)
 		return NULL;
+
+	registry = uc_vm_registry_get(vm, "nl80211.registry");
+
+	for (size_t i = 0; i < ucv_array_length(registry); i += LISTENER_SLOTS) {
+		if (ucv_resource_data(ucv_array_get(registry, i + LISTENER_SLOT_RES),
+		                      "nl80211.listener") == l) {
+			ucv_array_set(registry, i + LISTENER_SLOT_RES, NULL);
+			ucv_array_set(registry, i + LISTENER_SLOT_CB, NULL);
+			ucv_array_set(registry, i + LISTENER_SLOT_OVERRUN_CB, NULL);
+			break;
+		}
+	}
 
 	*lptr = NULL;
 	uc_nl_listener_free(l);
@@ -3873,10 +4004,9 @@ void uc_module_init(uc_vm_t *vm, uc_value_t *scope)
 {
 	uc_function_list_register(scope, global_fns);
 
-	listener_type = uc_type_declare(vm, "nl80211.listener", listener_fns, uc_nl_listener_free);
-	listener_registry = ucv_array_new(vm);
-
-	uc_vm_registry_set(vm, "nl80211.registry", listener_registry);
+	ucv_resource_type_add(vm, "nl80211.connection", NULL, uc_nl_conn_free);
+	uc_type_declare(vm, "nl80211.listener", listener_fns, uc_nl_listener_free);
+	uc_vm_registry_set(vm, "nl80211.registry", ucv_array_new(vm));
 
 	register_constants(vm, scope);
 }
