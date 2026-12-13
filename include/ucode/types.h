@@ -351,6 +351,14 @@ void ucv_object_sort_r(uc_value_t *, int (*)(const char *, uc_value_t *, const c
 bool ucv_object_delete(uc_value_t *, const char *);
 size_t ucv_object_length(uc_value_t *);
 
+/*
+ * Mutable object iteration.
+ *
+ * The body may add or delete entries, but it must not invoke VM code or
+ * otherwise cause a rehash while the saved entry_next pointer is used.  For
+ * loops that can run tostring() or other script callbacks, use
+ * ucv_object_foreach_readonly() below.
+ */
 #define ucv_object_foreach(obj, key, val)														\
 	char *key = NULL;																			\
 	uc_value_t *val = NULL;																		\
@@ -667,6 +675,90 @@ ucv_clear_mark(uc_value_t *uv)
 	if (((uintptr_t)uv & 3) == 0 && uv != NULL)
 		uv->mark = false;
 }
+
+/*
+ * Read-only guards and object iteration.
+ *
+ * A guard holds a reference to a container and makes it constant until the
+ * guard leaves scope, so callbacks invoked by the protected code cannot
+ * delete or add entries.  The cleanup attribute restores the constant flag
+ * and releases the reference on every exit path, including return, break
+ * and goto.
+ *
+ * ucv_object_foreach_readonly() uses the same guard around a loop body.
+ */
+typedef struct {
+	uc_value_t *target;
+	bool frozen;
+} uc_readonly_guard_t;
+
+static inline uc_readonly_guard_t
+uc_readonly_guard_init(uc_value_t *obj)
+{
+	uc_value_t *target = ucv_get(obj);
+	bool frozen = ucv_set_constant(target, true);
+
+	return (uc_readonly_guard_t){ target, frozen };
+}
+
+static inline void
+uc_readonly_guard_release(uc_readonly_guard_t *guard)
+{
+	if (guard->frozen)
+		ucv_set_constant(guard->target, false);
+
+	ucv_put(guard->target);
+}
+
+#define ucv_object_freeze(obj) \
+	__attribute__((cleanup(uc_readonly_guard_release))) \
+	uc_readonly_guard_t guard_##__COUNTER__ = uc_readonly_guard_init(obj)
+
+typedef struct {
+	uc_readonly_guard_t guard;
+	struct lh_entry *pos;
+} uc_readonly_iterator_t;
+
+static inline uc_readonly_iterator_t
+uc_readonly_iterator_init(uc_value_t *obj)
+{
+	uc_readonly_iterator_t iter = {
+		.guard = uc_readonly_guard_init(obj),
+		.pos = NULL
+	};
+
+	if (iter.guard.target && ucv_type(iter.guard.target) == UC_OBJECT)
+		iter.pos = ((uc_object_t *)iter.guard.target)->table->head;
+
+	return iter;
+}
+
+static inline bool
+uc_readonly_iterator_next(uc_readonly_iterator_t *iter,
+                          char **key, uc_value_t **val)
+{
+	if (!iter->pos)
+		return false;
+
+	*key = (char *)lh_entry_k(iter->pos);
+	*val = (uc_value_t *)lh_entry_v(iter->pos);
+	iter->pos = iter->pos->next;
+
+	return true;
+}
+
+static inline void
+uc_readonly_iterator_release(uc_readonly_iterator_t *iter)
+{
+	uc_readonly_guard_release(&iter->guard);
+}
+
+#define ucv_object_foreach_readonly(obj, key, val) \
+	char *key = NULL; \
+	uc_value_t *val = NULL; \
+	for (__attribute__((cleanup(uc_readonly_iterator_release))) \
+	     uc_readonly_iterator_t iter##key = uc_readonly_iterator_init(obj); \
+	     uc_readonly_iterator_next(&iter##key, &key, &val); )
 
 void ucv_gc(uc_vm_t *);
 

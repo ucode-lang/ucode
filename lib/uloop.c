@@ -1219,6 +1219,18 @@ uc_uloop_process_cb(struct uloop_process *proc, int exitcode)
 	ucv_put(obj);
 }
 
+static void
+uc_uloop_free_vec(char **vec)
+{
+	if (!vec)
+		return;
+
+	for (size_t i = 0; vec[i]; i++)
+		free(vec[i]);
+
+	free(vec);
+}
+
 static char **
 uc_uloop_process_argv(uc_vm_t *vm, uc_value_t *arg0, uc_value_t *list,
                       size_t first)
@@ -1228,56 +1240,72 @@ uc_uloop_process_argv(uc_vm_t *vm, uc_value_t *arg0, uc_value_t *list,
 	char **argp = calloc(count + 2, sizeof(char *));
 	size_t i;
 
+	ucv_object_freeze(list);
+
 	if (!argp)
 		return NULL;
 
 	argp[0] = ucv_to_string(vm, arg0);
 
-	for (i = 0; i < count; i++)
+	if (!argp[0])
+		goto fail;
+
+	for (i = 0; i < count; i++) {
 		argp[i + 1] = ucv_to_string(vm, ucv_array_get(list, first + i));
 
+		if (!argp[i + 1])
+			goto fail;
+	}
+
 	return argp;
+
+fail:
+	for (i = 0; i <= count; i++)
+		free(argp[i]);
+
+	free(argp);
+
+	return NULL;
 }
 
 static char **
 uc_uloop_process_envp(uc_vm_t *vm, uc_value_t *env_arg)
 {
-	uc_value_t *entries, *key;
 	uc_stringbuf_t *buf;
 	char **envp;
-	size_t i, n;
+	size_t i = 0, n;
 
 	if (!env_arg)
 		return environ;
 
-	/* a tostring method of a value can change the object, so convert a
-	 * copy of its entries, which the stack keeps reachable */
-	entries = ucv_array_new(vm);
-	uc_vm_stack_push(vm, entries);
-
-	ucv_object_foreach(env_arg, envk, envv) {
-		ucv_array_push(entries, ucv_string_new(envk));
-		ucv_array_push(entries, ucv_get(envv));
-	}
-
-	n = ucv_array_length(entries) / 2;
+	n = ucv_object_length(env_arg);
 	envp = xcalloc(n + 1, sizeof(char *));
 
-	for (i = 0; i < n; i++) {
-		key = ucv_array_get(entries, i * 2);
+	ucv_object_freeze(env_arg);
+
+	ucv_object_foreach_readonly(env_arg, envk, envv) {
 		buf = xprintbuf_new();
 
-		ucv_stringbuf_printf(buf, "%s=", ucv_string_get(key));
-		ucv_to_stringbuf(vm, buf, ucv_array_get(entries, i * 2 + 1), false);
+		ucv_stringbuf_printf(buf, "%s=", envk);
+		ucv_to_stringbuf(vm, buf, envv, false);
 
 		envp[i] = buf->buf;
-
 		free(buf);
+		i++;
+
+		if (vm->exception.type != EXCEPTION_NONE)
+			goto fail;
 	}
 
-	ucv_put(uc_vm_stack_pop(vm));
-
 	return envp;
+
+fail:
+	for (size_t j = 0; j < i; j++)
+		free(envp[j]);
+
+	free(envp);
+
+	return NULL;
 }
 
 static void
@@ -1390,6 +1418,7 @@ uc_uloop_process(uc_vm_t *vm, size_t nargs)
 	uc_value_t *env_arg = uc_fn_arg(2);
 	uc_value_t *callback = uc_fn_arg(3);
 	uc_uloop_process_t *process;
+	char **argp = NULL, **envp = NULL;
 	pid_t pid;
 
 	if ((ucv_type(executable) != UC_STRING && !ucv_is_callable(executable)) ||
@@ -1402,13 +1431,54 @@ uc_uloop_process(uc_vm_t *vm, size_t nargs)
 	/* the child may flush the inherited buffer again */
 	fflush(vm->output);
 
-	pid = fork();
+	/* Convert a string executable's arguments and environment in the parent,
+	 * so a conversion exception propagates to the caller instead of only
+	 * causing the child to exit. */
+	if (ucv_type(executable) == UC_STRING) {
+		argp = uc_uloop_process_argv(vm, executable, arguments, 0);
 
-	if (pid == -1)
-		err_return(errno);
+		if (!argp)
+			return NULL;
 
-	if (pid == 0)
-		uc_uloop_process_exec(vm, executable, arguments, env_arg);
+		envp = uc_uloop_process_envp(vm, env_arg);
+
+		if (!envp) {
+			uc_uloop_free_vec(argp);
+
+			return NULL;
+		}
+
+		pid = fork();
+
+		if (pid == -1) {
+			uc_uloop_free_vec(argp);
+
+			if (env_arg)
+				uc_uloop_free_vec(envp);
+
+			err_return(errno);
+		}
+
+		if (pid == 0) {
+			uloop_done();
+			execvpe(argp[0], (char * const *)argp, (char * const *)envp);
+			_exit(-1);
+		}
+
+		uc_uloop_free_vec(argp);
+
+		if (env_arg)
+			uc_uloop_free_vec(envp);
+	}
+	else {
+		pid = fork();
+
+		if (pid == -1)
+			err_return(errno);
+
+		if (pid == 0)
+			uc_uloop_process_exec(vm, executable, arguments, env_arg);
+	}
 
 	process = uc_uloop_alloc(vm, "uloop.process", sizeof(*process), callback);
 	process->process.pid = pid;

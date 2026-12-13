@@ -1382,7 +1382,7 @@ uc_keys(uc_vm_t *vm, size_t nargs)
 
 	arr = ucv_array_new(vm);
 
-	ucv_object_foreach(obj, key, val) {
+	ucv_object_foreach_readonly(obj, key, val) {
 		(void)val;
 		ucv_array_push(arr, ucv_string_new(key));
 	}
@@ -2408,7 +2408,7 @@ uc_values(uc_vm_t *vm, size_t nargs)
 
 	arr = ucv_array_new(vm);
 
-	ucv_object_foreach(obj, key, val) {
+	ucv_object_foreach_readonly(obj, key, val) {
 		(void)key;
 		ucv_array_push(arr, ucv_key_resolve_upval(vm, val));
 	}
@@ -4094,7 +4094,7 @@ uc_include_common(uc_vm_t *vm, size_t nargs, bool raw_mode)
 	else if (scope) {
 		sc = ucv_object_new(vm);
 
-		ucv_object_foreach(scope, key, val)
+		ucv_object_foreach_readonly(scope, key, val)
 			ucv_object_add(sc, key, ucv_get(val));
 
 		ucv_prototype_set(sc, ucv_get(uc_vm_scope_get(vm)));
@@ -6491,7 +6491,7 @@ uc_callfunc(uc_vm_t *vm, size_t nargs)
 	else if (scope) {
 		fn_scope = ucv_object_new(vm);
 
-		ucv_object_foreach(scope, k, v)
+		ucv_object_foreach_readonly(scope, k, v)
 			ucv_object_add(fn_scope, k, ucv_get(v));
 
 		ucv_prototype_set(fn_scope, ucv_get(uc_vm_scope_get(vm)));

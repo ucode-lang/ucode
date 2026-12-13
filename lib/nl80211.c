@@ -2262,7 +2262,7 @@ deep_merge_object(uc_value_t *dest, uc_value_t *src)
 	bool exists;
 
 	if (ucv_type(dest) == UC_OBJECT && ucv_type(src) == UC_OBJECT) {
-		ucv_object_foreach(src, k, v) {
+		ucv_object_foreach_readonly(src, k, v) {
 			e = ucv_object_get(dest, k, &exists);
 
 			if (!exists)

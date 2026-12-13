@@ -240,7 +240,7 @@ object_shallow_copy_no_proto(uc_vm_t *vm, uc_value_t *obj)
 {
 	uc_value_t *copy = ucv_object_new(vm);
 
-	ucv_object_foreach(obj, k, v)
+	ucv_object_foreach_readonly(obj, k, v)
 		ucv_object_add(copy, k, ucv_get(v));
 
 	return copy;

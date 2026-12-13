@@ -521,7 +521,7 @@ print_memdump(uc_vm_t *vm, FILE *out)
 	fprintf(ctx.out, "GLOBALS\n");
 	uc_debug_discover_ucv(vm->globals, ctx.seen);
 	i = 0;
-	ucv_object_foreach(vm->globals, gk, gv) {
+	ucv_object_foreach_readonly(vm->globals, gk, gv) {
 		s = ucv_to_string(NULL, gv);
 		fprintf(ctx.out, "[%zu] %s\n", i++, gk);
 		fprintf(ctx.out, "  #value = %s\n", s);
@@ -532,7 +532,7 @@ print_memdump(uc_vm_t *vm, FILE *out)
 	fprintf(ctx.out, "REGISTRY\n");
 	uc_debug_discover_ucv(vm->registry, ctx.seen);
 	i = 0;
-	ucv_object_foreach(vm->registry, rk, rv) {
+	ucv_object_foreach_readonly(vm->registry, rk, rv) {
 		s = ucv_to_string(NULL, rv);
 		fprintf(ctx.out, "[%zu] %s\n", i++, rk);
 		fprintf(ctx.out, "  #value = %s\n", s);
@@ -2164,7 +2164,7 @@ printbuf_append_funcname(uc_stringbuf_t *sb, uc_vm_t *vm, uc_value_t *val,
 	for (size_t i = 0; i < vm->restypes.count; i++) {
 		uc_resource_type_t *rt = vm->restypes.entries[i];
 
-		ucv_object_foreach(rt->proto, k, v) {
+		ucv_object_foreach_readonly(rt->proto, k, v) {
 			(void)k;
 
 			if (v == val) {
@@ -2177,8 +2177,8 @@ printbuf_append_funcname(uc_stringbuf_t *sb, uc_vm_t *vm, uc_value_t *val,
 
 	uc_value_t *modtable = ucv_object_get(uc_vm_scope_get(vm), "modules", NULL);
 
-	ucv_object_foreach(modtable, modname, modscope) {
-		ucv_object_foreach(modscope, symname, symval) {
+	ucv_object_foreach_readonly(modtable, modname, modscope) {
+		ucv_object_foreach_readonly(modscope, symname, symval) {
 			(void)symname;
 
 			if (symval == val) {
@@ -2225,7 +2225,7 @@ name:
 		if (obj->header.type != UC_OBJECT)
 			continue;
 
-		ucv_object_foreach(&obj->header, k, v) {
+		ucv_object_foreach_readonly(&obj->header, k, v) {
 			if (v == val) {
 				printbuf_strcat(sb, k);
 				printbuf_strappend(sb, ":");

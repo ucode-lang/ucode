@@ -226,7 +226,7 @@ uc_uci_cursor(uc_vm_t *vm, size_t nargs)
 			{ "print_errors", UCI_FLAG_PERROR },
 		};
 
-		ucv_object_foreach(flags, key, value) {
+		ucv_object_foreach_readonly(flags, key, value) {
 			for (i = 0; i < ARRAY_SIZE(flag_spec); i++)
 				if (!strcmp(flag_spec[i].name, key))
 					break;

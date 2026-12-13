@@ -932,7 +932,7 @@ ucv_array_to_blob(uc_value_t *val, struct blob_buf *blob)
 static void
 ucv_object_to_blob(uc_value_t *val, struct blob_buf *blob)
 {
-	ucv_object_foreach(val, k, v)
+	ucv_object_foreach_readonly(val, k, v)
 		ucv_to_blob(k, v, blob);
 }
 
@@ -2721,7 +2721,7 @@ uc_ubus_object_methods_validate(uc_value_t *methods)
 {
 	uc_value_t *func, *args;
 
-	ucv_object_foreach(methods, ubus_method_name, ubus_method_definition) {
+	ucv_object_foreach_readonly(methods, ubus_method_name, ubus_method_definition) {
 		(void)ubus_method_name;
 
 		func = ucv_object_get(ubus_method_definition, "call", NULL);
@@ -2738,7 +2738,7 @@ uc_ubus_object_methods_validate(uc_value_t *methods)
 				           "Method '%s' field 'args' is not an object value",
 				           ubus_method_name);
 
-			ucv_object_foreach(args, ubus_argument_name, ubus_argument_typehint) {
+			ucv_object_foreach_readonly(args, ubus_argument_name, ubus_argument_typehint) {
 				(void)ubus_argument_name;
 
 				switch (ucv_type(ubus_argument_typehint)) {
@@ -2777,7 +2777,7 @@ uc_ubus_object_method_register(struct ubus_method *method, const char *ubus_meth
 	if (!method->name || !method->policy)
 		return false;
 
-	ucv_object_foreach(ubus_method_arguments, ubus_argument_name, ubus_argument_typehint) {
+	ucv_object_foreach_readonly(ubus_method_arguments, ubus_argument_name, ubus_argument_typehint) {
 		switch (ucv_type(ubus_argument_typehint)) {
 		case UC_BOOLEAN:
 			type = BLOBMSG_TYPE_INT8;
@@ -2862,7 +2862,7 @@ uc_ubus_object_register(uc_vm_t *vm, uc_ubus_connection_t *c, const char *ubus_o
 	obj->methods = method;
 
 	if (ubus_object_methods) {
-		ucv_object_foreach(ubus_object_methods, ubus_method_name, ubus_method_definition) {
+		ucv_object_foreach_readonly(ubus_object_methods, ubus_method_name, ubus_method_definition) {
 			args = ucv_object_get(ubus_method_definition, "args", NULL);
 
 			if (!uc_ubus_object_method_register(&method[obj->n_methods++], ubus_method_name, args))

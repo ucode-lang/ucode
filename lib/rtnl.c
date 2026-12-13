@@ -1738,6 +1738,8 @@ uc_nl_parse_rta_multipath(const uc_nl_attr_spec_t *spec, struct nl_msg *msg, cha
 	struct nlattr *rta_multipath = nla_nest_start(msg, spec->attr);
 	size_t i;
 
+	ucv_object_freeze(val);
+
 	if (!rta_multipath)
 		return nla_parse_error(spec, vm, val, "netlink message is full");
 
@@ -2420,7 +2422,9 @@ uc_nl_parse_rta_ipopts(const uc_nl_attr_spec_t *spec, struct nl_msg *msg, char *
 	uint16_t ntype = 0;
 	uc_value_t *item;
 
-	ucv_object_foreach(val, type, v) {
+	ucv_object_freeze(val);
+
+	ucv_object_foreach_readonly(val, type, v) {
 		for (i = 0; i < ARRAY_SIZE(lwtipopt_types); i++) {
 			if (!strcmp(lwtipopt_types[i].name, type)) {
 				val = v;
@@ -2537,7 +2541,7 @@ uc_nl_parse_rta_afspec(const uc_nl_attr_spec_t *spec, struct nl_msg *msg, char *
 	if (!nla)
 		return nla_parse_error(spec, vm, val, "netlink message is full");
 
-	ucv_object_foreach(val, type, v) {
+	ucv_object_foreach_readonly(val, type, v) {
 		if (!strcmp(type, "bridge")) {
 			if (rtg->rtgen_family == AF_UNSPEC)
 				rtg->rtgen_family = AF_BRIDGE;

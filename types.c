@@ -2888,7 +2888,7 @@ ucv_to_json(uc_value_t *uv)
 	case UC_OBJECT:
 		jso = json_object_new_object();
 
-		ucv_object_foreach(uv, key, val)
+		ucv_object_foreach_readonly(uv, key, val)
 			json_object_object_add(jso, key, ucv_to_json(val));
 
 		return jso;
@@ -3293,7 +3293,7 @@ ucv_to_stringbuf_formatted(uc_vm_t *vm, uc_stringbuf_t *pb, uc_value_t *uv, size
 		ucv_stringbuf_append_checked(vm, pb, "{");
 
 		i = 0;
-		ucv_object_foreach(uv, key, val) {
+		ucv_object_foreach_readonly(uv, key, val) {
 			if (i++)
 				ucv_stringbuf_append_checked(vm, pb, ",");
 
@@ -3553,12 +3553,12 @@ ucv_is_equal(uc_value_t *uv1, uc_value_t *uv2)
 		if (u1 != u2)
 			return false;
 
-		ucv_object_foreach(uv1, key, val) {
+		ucv_object_foreach_readonly(uv1, key, val) {
 			if (!ucv_is_equal(val, ucv_object_get(uv2, key, NULL)))
 				return false;
 		}
 
-		ucv_object_foreach(uv2, key2, val2) {
+		ucv_object_foreach_readonly(uv2, key2, val2) {
 			(void)val2;
 			ucv_object_get(uv1, key2, &b1);
 

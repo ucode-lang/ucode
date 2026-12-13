@@ -2714,7 +2714,7 @@ uc_vm_insn_mobj(uc_vm_t *vm, uc_vm_insn_t insn)
 	switch (ucv_type(src)) {
 	case UC_OBJECT:
 		; /* a label can only be part of a statement and a declaration is not a statement */
-		ucv_object_foreach(src, k, v)
+		ucv_object_foreach_readonly(src, k, v)
 			ucv_object_add(dst, k, ucv_key_resolve_upval(vm, v));
 
 		ucv_put(src);
@@ -3424,7 +3424,7 @@ uc_vm_insn_dynload(uc_vm_t *vm, uc_vm_insn_t insn)
 	if (count == 0) {
 		modobj = ucv_object_new(vm);
 
-		ucv_object_foreach(modscope, k, v)
+		ucv_object_foreach_readonly(modscope, k, v)
 			ucv_object_add(modobj, k, ucv_get(v));
 
 		ucv_set_constant(modobj, true);
