@@ -105,6 +105,7 @@ typedef struct {
 	uc_token_t prev, curr;
 	uc_stringbuf_t *error;
 	bool synchronizing;
+	size_t exprdepth;
 	struct {
 		size_t from, to, count;
 		uc_bracket_t *entries;

@@ -23,6 +23,13 @@
 #include "ucode/internal/program.h"
 #include "ucode/internal/lib.h" /* uc_error_context_format() */
 
+/* Bound expression nesting so that an untrusted, deeply nested source
+ * document cannot drive the recursive descent parser past the C stack.
+ * The parser recurses through uc_compiler_parse_precedence(), so one check
+ * there covers every nesting construct (parentheses, array/object literals,
+ * unary and ternary chains, ...). */
+#define UC_COMPILER_MAX_EXPR_NESTING 1000
+
 #ifndef NO_COMPILE
 
 static void uc_compiler_compile_unary(uc_compiler_t *compiler);
@@ -475,6 +482,15 @@ uc_compiler_parse_precedence(uc_compiler_t *compiler, uc_precedence_t precedence
 	uc_token_t token = compiler->parser->curr;
 	uc_parse_rule_t *rule = uc_compiler_parse_rule(token.type);
 
+	if (compiler->parser->exprdepth >= UC_COMPILER_MAX_EXPR_NESTING) {
+		uc_compiler_syntax_error(compiler, compiler->parser->curr.pos,
+			"Expression nesting too deep (exceeds %u levels)",
+			(unsigned)UC_COMPILER_MAX_EXPR_NESTING);
+		return;
+	}
+
+	compiler->parser->exprdepth++;
+
 	/* allow reserved words as property names in object literals */
 	if (rule->prefix == uc_compiler_compile_object)
 		compiler->parser->lex.no_keyword = true;
@@ -488,6 +504,8 @@ uc_compiler_parse_precedence(uc_compiler_t *compiler, uc_precedence_t precedence
 
 	uc_compiler_parse_advance(compiler);
 	uc_compiler_parse_precedence_for_token(compiler, precedence, &token);
+
+	compiler->parser->exprdepth--;
 }
 
 static size_t
