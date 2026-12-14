@@ -111,6 +111,56 @@ uc_vm_insn_to_argtype(uc_vm_insn_t insn)
 	return uc_vm_insn_format[insn];
 }
 
+#define UC_VM_CAPACITY_UNIT 8
+
+static __attribute__((noinline)) void *
+uc_vm_vector_grow(char **base, uc_vm_capacity_t *capacity, size_t itemsize, size_t count)
+{
+	uc_vm_capacity_t capacity_max = (uc_vm_capacity_t)-1;
+	size_t units = *capacity;
+	size_t alloc;
+
+	if (units == capacity_max)
+		return uc_vector_extend_(base, itemsize, count, 1);
+
+	while (units * UC_VM_CAPACITY_UNIT <= count + 1)
+		units += units > 1 ? units / 2 : 1;
+
+	alloc = units * UC_VM_CAPACITY_UNIT;
+
+	if (units > capacity_max) {
+		units = capacity_max;
+		alloc = uc_vector_capacity(UC_VECTOR_INIT_SIZE, count + 1);
+
+		if (alloc < units * UC_VM_CAPACITY_UNIT)
+			alloc = units * UC_VM_CAPACITY_UNIT;
+	}
+
+	*base = xrealloc(*base, itemsize * alloc);
+	memset(*base + itemsize * count, 0, itemsize * (alloc - count));
+	*capacity = units;
+
+	return *base + itemsize * count;
+}
+
+static inline void *
+uc_vm_vector_extend(char **base, uc_vm_capacity_t *capacity, size_t itemsize, size_t count)
+{
+	if (count + 1 < (size_t)*capacity * UC_VM_CAPACITY_UNIT)
+		return *base + itemsize * count;
+
+	return uc_vm_vector_grow(base, capacity, itemsize, count);
+}
+
+#define uc_vm_vector_push(vm, field, ...) ({ \
+	__typeof__((vm)->field.entries + 0) slot_ = uc_vm_vector_extend( \
+		(char **)&(vm)->field.entries, &(vm)->field##_capacity, \
+		sizeof((vm)->field.entries[0]), (vm)->field.count); \
+	*slot_ = ((__typeof__((vm)->field.entries[0]))__VA_ARGS__); \
+	(vm)->field.count++; \
+	slot_; \
+})
+
 static void
 uc_vm_reset_stack(uc_vm_t *vm)
 {
@@ -278,6 +328,9 @@ void uc_vm_init(uc_vm_t *vm, uc_parse_config_t *config)
 
 	vm->output = stdout;
 
+	vm->stack_capacity = 0;
+	vm->callframes_capacity = 0;
+
 	uc_vm_reset_stack(vm);
 
 	uc_vm_alloc_global_scope(vm);
@@ -322,6 +375,9 @@ void uc_vm_free(uc_vm_t *vm)
 	uc_vm_reset_stack(vm);
 	uc_vector_clear(&vm->stack);
 	uc_vector_clear(&vm->callframes);
+
+	vm->stack_capacity = 0;
+	vm->callframes_capacity = 0;
 
 	printbuf_free(vm->strbuf);
 
@@ -552,7 +608,7 @@ uc_vm_resolve_upval(uc_vm_t *vm, uc_value_t *value)
 void
 uc_vm_stack_push(uc_vm_t *vm, uc_value_t *value)
 {
-	uc_vector_push(&vm->stack, uc_vm_resolve_upval(vm, value));
+	uc_vm_vector_push(vm, stack, uc_vm_resolve_upval(vm, value));
 
 	if (vm->trace) {
 		fprintf(stderr, "  [+%zd] %s\n",
@@ -619,7 +675,7 @@ uc_vm_call_native(uc_vm_t *vm, uc_value_t *ctx, uc_cfunction_t *fptr, bool mcall
 	uc_callframe_t *frame;
 
 	/* add new callframe */
-	frame = uc_vector_push(&vm->callframes, {
+	frame = uc_vm_vector_push(vm, callframes, {
 		.stackframe = vm->stack.count - nargs - 1,
 		.cfunction = fptr,
 		.closure = NULL,
@@ -1024,7 +1080,7 @@ uc_vm_call_function(uc_vm_t *vm, uc_value_t *ctx, uc_value_t *fno, bool mcall,
 		return true;
 	}
 
-	frame = uc_vector_push(&vm->callframes, {
+	frame = uc_vm_vector_push(vm, callframes, {
 		.stackframe = stackoff,
 		.cfunction = NULL,
 		.closure = closure,
@@ -4049,7 +4105,7 @@ uc_vm_execute(uc_vm_t *vm, uc_program_t *program, uc_value_t **retval)
 
 	uc_vm_clear_exception(vm);
 
-	frame = uc_vector_push(&vm->callframes, {
+	frame = uc_vm_vector_push(vm, callframes, {
 		.closure = closure,
 		.stackframe = 0,
 		.ip = fn->chunk.entries,

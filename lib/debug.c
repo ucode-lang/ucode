@@ -3630,8 +3630,9 @@ eval_expr(uc_vm_t *vm, uc_callframe_t *frame, char *expr, uc_value_t **res,
 
 	uc_vm_scope_set(vm, scope);
 
-	/* Save VM callframes and stack. These are plain struct copies (a vector
-	 * is just {count, entries-pointer}) taken into THIS call's C frame, so
+	/* Save VM callframes and stack with their capacities. These are plain
+	 * struct copies (a vector is just {count, entries-pointer}, its capacity
+	 * a separate field of the VM) taken into THIS call's C frame, so
 	 * nested evals are safe without any explicit save/restore stack: a
 	 * nested eval_expr() captures the same paused state its parent saved
 	 * into its own local, and C's LIFO call-stack order guarantees each
@@ -3644,14 +3645,18 @@ eval_expr(uc_vm_t *vm, uc_callframe_t *frame, char *expr, uc_value_t **res,
 	uc_upvalref_t *upvals = vm->open_upvals;
 	uc_callframes_t frames = vm->callframes;
 	uc_stack_t stack = vm->stack;
+	uc_vm_capacity_t frames_capacity = vm->callframes_capacity;
+	uc_vm_capacity_t stack_capacity = vm->stack_capacity;
 
 	vm->open_upvals = NULL;
 
 	vm->callframes.count = 0;
 	vm->callframes.entries = NULL;
+	vm->callframes_capacity = 0;
 
 	vm->stack.count = 0;
 	vm->stack.entries = NULL;
+	vm->stack_capacity = 0;
 
 	uc_vm_stack_push(vm, ucv_get(frame->ctx));
 	uc_vm_stack_push(vm, ucv_get(exprfn));
@@ -3679,7 +3684,9 @@ eval_expr(uc_vm_t *vm, uc_callframe_t *frame, char *expr, uc_value_t **res,
 	/* Restore VM callframes and stack */
 	vm->open_upvals = upvals;
 	vm->callframes = frames;
+	vm->callframes_capacity = frames_capacity;
 	vm->stack = stack;
+	vm->stack_capacity = stack_capacity;
 
 	/* `scope` only ever held independent *copies* of the locals/upvalues
 	 * collected above (global references need no such handling: their

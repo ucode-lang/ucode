@@ -254,6 +254,12 @@ typedef void (uc_exception_handler_t)(uc_vm_t *, uc_exception_t *);
 
 uc_declare_vector(uc_modexports_t, uc_upvalref_t *);
 
+#if UINTPTR_MAX > 0xffffffff
+typedef uint32_t uc_vm_capacity_t;
+#else
+typedef uint16_t uc_vm_capacity_t;
+#endif
+
 struct uc_vm {
 	uc_stack_t stack;
 	uc_exception_t exception;
@@ -262,7 +268,8 @@ struct uc_vm {
 	uc_parse_config_t *config;
 	uc_value_t *globals;
 	uc_value_t *registry;
-	void *reserved;
+	uc_vm_capacity_t stack_capacity;
+	uc_vm_capacity_t callframes_capacity;
 	uc_weakref_t values;
 	uc_resource_types_t restypes;
 	uc_breakpoints_t breakpoints;
