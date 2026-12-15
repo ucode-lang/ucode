@@ -136,18 +136,6 @@ struct uc_program {
 };
 
 
-/* TLS data (internal) */
-
-typedef struct {
-	/* Reference counter of this thread context for deallocation purposes */
-	size_t refcount;
-} uc_thread_context_t;
-
-__hidden uc_thread_context_t *uc_thread_context_get(void);
-
-__hidden void uc_thread_context_free(void);
-
-
 /* Internal value entry points */
 
 __hidden bool ucv_compare(int, uc_value_t *, uc_value_t *, int *);

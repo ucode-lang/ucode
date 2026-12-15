@@ -5052,22 +5052,3 @@ uc_search_path_init(uc_search_path_t *search_path)
 	for (i = 0; i < ARRAY_SIZE(uc_default_search_path); i++)
 		uc_vector_push(search_path, xstrdup(uc_default_search_path[i]));
 }
-
-
-static __thread uc_thread_context_t *tls_ctx;
-
-uc_thread_context_t *
-uc_thread_context_get(void)
-{
-	if (tls_ctx == NULL)
-		tls_ctx = xalloc(sizeof(*tls_ctx));
-
-	return tls_ctx;
-}
-
-void
-uc_thread_context_free(void)
-{
-	free(tls_ctx);
-	tls_ctx = NULL;
-}
