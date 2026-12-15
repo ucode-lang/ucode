@@ -2721,8 +2721,7 @@ static void
 uc_vm_insn_nobj(uc_vm_t *vm, uc_vm_insn_t insn)
 {
 	size_t nkeys = vm->arg.u32 / 2;
-	uc_value_t *obj = nkeys ? ucv_object_new_size(vm, nkeys / LH_LOAD_FACTOR + 1)
-	                        : ucv_object_new(vm);
+	uc_value_t *obj = ucv_object_new_size(vm, nkeys);
 
 	uc_vm_stack_push(vm, obj);
 }
@@ -2798,8 +2797,8 @@ uc_vm_insn_mobj(uc_vm_t *vm, uc_vm_insn_t insn)
 	switch (ucv_type(src)) {
 	case UC_OBJECT:
 		; /* a label can only be part of a statement and a declaration is not a statement */
-		ucv_object_foreach(src, k, v)
-			ucv_object_add(dst, k, ucv_get(v));
+		ucv_object_foreach_uv(src, key, val)
+			ucv_object_insert_string(dst, key, ucv_get(val));
 
 		ucv_put(src);
 		break;
@@ -2980,7 +2979,7 @@ uc_vm_key_exists(uc_value_t *scope, uc_value_t *key)
 		return false;
 
 	for (o = scope; o != NULL && !found; o = ucv_prototype_get(o))
-		ucv_object_get(o, ucv_string_get(key), &found);
+		ucv_object_lookup_bytes(o, ucv_string_get(key), ucv_string_length(key), &found);
 
 	return found;
 }
@@ -3140,9 +3139,7 @@ uc_vm_insn_jmpnt(uc_vm_t *vm, uc_vm_insn_t insn)
 static void
 uc_vm_object_iterator_free(void *ud)
 {
-	uc_object_iterator_t *iter = ud;
-
-	uc_list_remove(&iter->list);
+	uc_object_iterator_finish(ud);
 }
 
 static uc_resource_type_t uc_vm_object_iterator_type = {
@@ -3157,10 +3154,11 @@ uc_vm_object_iterator_next(uc_vm_t *vm, uc_vm_insn_t insn,
 	uc_resource_t *res = ucv_as_resource(k);
 	uc_object_t *obj = ucv_as_object(v);
 	uc_object_iterator_t *iter;
+	uc_value_t *key, *val;
 
 	if (!res) {
 		/* object is empty */
-		if (!obj->table->head)
+		if (!obj->count)
 			return false;
 
 		res = xalloc(sizeof(*res) + sizeof(uc_object_iterator_t));
@@ -3168,11 +3166,8 @@ uc_vm_object_iterator_next(uc_vm_t *vm, uc_vm_insn_t insn,
 		res->header.refcount = 1;
 		res->type = &uc_vm_object_iterator_type;
 
-		iter = res->data = (char *)res + sizeof(*res);
-		iter->table = obj->table;
-		iter->u.pos = obj->table->head;
-
-		uc_list_insert(&uc_thread_context_get()->object_iterators, &iter->list);
+		res->data = (char *)res + sizeof(*res);
+		iter = uc_object_iterator_init(res->data, v);
 	}
 	else if (ucv_type(k) == UC_RESOURCE &&
 	         res->type == &uc_vm_object_iterator_type && res->data != NULL) {
@@ -3186,21 +3181,16 @@ uc_vm_object_iterator_next(uc_vm_t *vm, uc_vm_insn_t insn,
 	}
 
 	/* no next key */
-	if (!iter->u.pos) {
-		uc_list_remove(&iter->list);
-
+	if (!uc_object_iterator_next(iter, &key, &val))
 		return false;
-	}
 
-	uc_vm_stack_push(vm, ucv_string_new(iter->u.pos->k));
+	uc_vm_stack_push(vm, ucv_get(key));
 
 	if (insn == I_NEXTKV)
-		uc_vm_stack_push(vm, ucv_get((uc_value_t *)iter->u.pos->v));
+		uc_vm_stack_push(vm, ucv_get(val));
 
 	uc_vm_stack_push(vm, &res->header);
 	ucv_put(v);
-
-	iter->u.pos = iter->u.pos->next;
 
 	return true;
 }
@@ -3524,8 +3514,8 @@ uc_vm_insn_dynload(uc_vm_t *vm, uc_vm_insn_t insn)
 	if (count == 0) {
 		modobj = ucv_object_new(vm);
 
-		ucv_object_foreach(modscope, k, v)
-			ucv_object_add(modobj, k, ucv_get(v));
+		ucv_object_foreach_uv(modscope, key, val)
+			ucv_object_insert_string(modobj, key, ucv_get(val));
 
 		ucv_set_constant(modobj, true);
 

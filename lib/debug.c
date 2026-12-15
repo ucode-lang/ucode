@@ -139,7 +139,6 @@ uc_debug_discover_ucv(uc_value_t *uv, struct lh_table *seen)
 	uc_array_t *array;
 	uc_resource_type_t *restype;
 	uc_program_t *program;
-	struct lh_entry *entry;
 	unsigned long hash;
 	size_t i;
 
@@ -169,8 +168,8 @@ uc_debug_discover_ucv(uc_value_t *uv, struct lh_table *seen)
 
 		uc_debug_discover_ucv(object->proto, seen);
 
-		lh_foreach(object->table, entry)
-			uc_debug_discover_ucv((uc_value_t *)lh_entry_v(entry), seen);
+		for (i = 0; i < object->used; i++)
+			uc_debug_discover_ucv(object->entries[i].value, seen);
 
 		break;
 
@@ -1428,10 +1427,9 @@ uc_getinfo(uc_vm_t *vm, size_t nargs)
 		uvobj = ucv_as_object(uv);
 
 		ucv_object_add(rv, "address",
-			ucv_uint64_new((uintptr_t)uvobj->table));
+			ucv_uint64_new((uintptr_t)uvobj->entries));
 
-		ucv_object_add(rv, "count",
-			ucv_uint64_new(lh_table_length(uvobj->table)));
+		ucv_object_add(rv, "count", ucv_uint64_new(uvobj->count));
 
 		ucv_object_add(rv, "constant", ucv_boolean_new(uv->ext_flag));
 		ucv_object_add(rv, "prototype", ucv_get(uvobj->proto));

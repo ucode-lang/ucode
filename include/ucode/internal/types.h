@@ -104,21 +104,6 @@ struct uc_function {
 };
 
 
-/* Object iterator state (internal) */
-
-typedef struct {
-	uc_list_t list;
-	struct lh_table *table;
-	union {
-		struct lh_entry *pos;
-		struct {
-			const void *k;
-			unsigned long hash;
-		} kh;
-	} u;
-} uc_object_iterator_t;
-
-
 /* Program structure */
 
 uc_declare_vector(uc_sources_t, uc_source_t *);
@@ -159,9 +144,6 @@ typedef struct {
 
 	/* Reference counter of this thread context for deallocation purposes */
 	size_t refcount;
-
-	/* Object iteration */
-	uc_list_t object_iterators;
 } uc_thread_context_t;
 
 __hidden uc_thread_context_t *uc_thread_context_get(void);
@@ -196,6 +178,19 @@ ucv_small_integer_get(uc_value_t *uv)
 
 	return -(int64_t)(pv >> 3);
 }
+
+/* ucv_object_get() and ucv_object_delete() for keys of a given length,
+ * which may contain NUL bytes */
+__hidden uc_value_t *ucv_object_lookup_bytes(uc_value_t *, const char *, size_t, bool *);
+__hidden bool ucv_object_remove(uc_value_t *, const char *, size_t);
+
+/* ucv_object_get() and ucv_object_add() with the key as a string value,
+ * which the object shares */
+__hidden uc_value_t *ucv_object_lookup_string(uc_value_t *, uc_value_t *, bool *);
+__hidden bool ucv_object_insert_string(uc_value_t *, uc_value_t *, uc_value_t *);
+
+__hidden void ucv_object_sort_entries(uc_value_t *,
+	int (*)(const uc_object_entry_t *, const uc_object_entry_t *, void *), void *);
 
 /* Type-cast helpers */
 #define ucv_as_integer(v)   ((uc_integer_t *)   (v))

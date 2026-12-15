@@ -992,7 +992,7 @@ uc_exists(uc_vm_t *vm, size_t nargs)
 
 	k = uc_cast_string(vm, &key, &freeable);
 
-	ucv_object_get(obj, k, &found);
+	ucv_object_lookup_bytes(obj, k, freeable ? strlen(k) : ucv_string_length(key), &found);
 
 	if (freeable)
 		free(k);
@@ -1376,10 +1376,8 @@ uc_keys(uc_vm_t *vm, size_t nargs)
 
 	arr = ucv_array_new(vm);
 
-	ucv_object_foreach(obj, key, val) {
-		(void)val;
-		ucv_array_push(arr, ucv_string_new(key));
-	}
+	ucv_object_foreach_uv(obj, key, val)
+		ucv_array_push(arr, ucv_get(key));
 
 	return arr;
 }
@@ -1754,9 +1752,10 @@ array_sort_fn(uc_value_t *v1, uc_value_t *v2, void *ud)
 }
 
 static int
-object_sort_fn(const char *k1, uc_value_t *v1, const char *k2, uc_value_t *v2,
-               void *ud)
+object_sort_fn(const uc_object_entry_t *e1, const uc_object_entry_t *e2, void *ud)
 {
+	size_t l1 = ucv_string_length(e1->key), l2 = ucv_string_length(e2->key);
+	uc_value_t *k1 = e1->key, *k2 = e2->key;
 	uc_value_t *rv, *null = ucv_int64_new(0);
 	sort_ctx_t *ctx = ud;
 	int res;
@@ -1764,15 +1763,18 @@ object_sort_fn(const char *k1, uc_value_t *v1, const char *k2, uc_value_t *v2,
 	if (ctx->ex)
 		return 0;
 
-	if (!ctx->fn)
-		return strcmp(k1, k2);
+	if (!ctx->fn) {
+		res = memcmp(ucv_string_get(k1), ucv_string_get(k2), l1 < l2 ? l1 : l2);
+
+		return res ? res : (l1 > l2) - (l1 < l2);
+	}
 
 	uc_vm_ctx_push(ctx->vm);
 	uc_vm_stack_push(ctx->vm, ucv_get(ctx->fn));
-	uc_vm_stack_push(ctx->vm, ucv_string_new(k1));
-	uc_vm_stack_push(ctx->vm, ucv_string_new(k2));
-	uc_vm_stack_push(ctx->vm, ucv_get(v1));
-	uc_vm_stack_push(ctx->vm, ucv_get(v2));
+	uc_vm_stack_push(ctx->vm, ucv_get(k1));
+	uc_vm_stack_push(ctx->vm, ucv_get(k2));
+	uc_vm_stack_push(ctx->vm, ucv_get(e1->value));
+	uc_vm_stack_push(ctx->vm, ucv_get(e2->value));
 
 	if (uc_vm_call(ctx->vm, true, 4)) {
 		ctx->ex = true;
@@ -1841,7 +1843,7 @@ uc_sort(uc_vm_t *vm, size_t nargs)
 		break;
 
 	case UC_OBJECT:
-		ucv_object_sort_r(val, object_sort_fn, &ctx);
+		ucv_object_sort_entries(val, object_sort_fn, &ctx);
 		break;
 
 	default:
@@ -4062,8 +4064,8 @@ uc_include_common(uc_vm_t *vm, size_t nargs, bool raw_mode)
 	else if (scope) {
 		sc = ucv_object_new(vm);
 
-		ucv_object_foreach(scope, key, val)
-			ucv_object_add(sc, key, ucv_get(val));
+		ucv_object_foreach_uv(scope, key, val)
+			ucv_object_insert_string(sc, key, ucv_get(val));
 
 		ucv_prototype_set(sc, ucv_get(uc_vm_scope_get(vm)));
 	}
@@ -6433,8 +6435,8 @@ uc_callfunc(uc_vm_t *vm, size_t nargs)
 	else if (scope) {
 		fn_scope = ucv_object_new(vm);
 
-		ucv_object_foreach(scope, k, v)
-			ucv_object_add(fn_scope, k, ucv_get(v));
+		ucv_object_foreach_uv(scope, key, val)
+			ucv_object_insert_string(fn_scope, key, ucv_get(val));
 
 		ucv_prototype_set(fn_scope, ucv_get(uc_vm_scope_get(vm)));
 	}

@@ -1,0 +1,66 @@
+sort() moves the entries of an object. A comparison function that reads
+the object must find each key, also in objects with more than eight keys,
+which have a hash index.
+
+-- Testcase --
+{%
+	let o = {};
+
+	for (let i = 0; i < 20; i++)
+		o[`key${i}`] = { prio: 20 - i };
+
+	delete o.key3;
+
+	let miss = 0;
+
+	sort(o, (k1, k2) => {
+		if (!(k1 in o) || !exists(o, k2) || o[k1] == null || o[k2] == null) {
+			miss++;
+
+			return 0;
+		}
+
+		return o[k1].prio - o[k2].prio;
+	});
+
+	print(miss, " ", length(o), "\n", join(",", keys(o)), "\n");
+
+	for (let i = 0; i < 20; i++)
+		if (i != 3 && o[`key${i}`]?.prio != 20 - i)
+			print("key", i, " is lost\n");
+%}
+-- End --
+
+-- Expect stdout --
+0 19
+key19,key18,key17,key16,key15,key14,key13,key12,key11,key10,key9,key8,key7,key6,key5,key4,key2,key1,key0
+-- End --
+
+
+A comparison function sees the order from before the sort until sort()
+returns.
+
+-- Testcase --
+{%
+	let o = {};
+
+	for (let i = 0; i < 12; i++)
+		o[`k${i}`] = i;
+
+	let before = join(",", keys(o)), changed = 0;
+
+	sort(o, (k1, k2, v1, v2) => {
+		if (join(",", keys(o)) != before)
+			changed++;
+
+		return v2 - v1;
+	});
+
+	print(changed, "\n", join(",", keys(o)), "\n");
+%}
+-- End --
+
+-- Expect stdout --
+0
+k11,k10,k9,k8,k7,k6,k5,k4,k3,k2,k1,k0
+-- End --
