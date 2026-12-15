@@ -38,6 +38,14 @@
 #define ARRAY_SIZE(x) (sizeof(x) / sizeof(x[0]))
 #endif
 
+#ifndef autoclean
+# if defined(__GNUC__) || defined(__clang__)
+#  define autoclean(fn) __attribute__((cleanup(fn)))
+# else
+#  error "Support for __attribute__((cleanup)) is required"
+# endif
+#endif
+
 
 /* "failsafe" utility functions */
 

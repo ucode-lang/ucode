@@ -1,0 +1,117 @@
+A for-in loop over an object selects its next key when it fetches the
+current key. A key that the body adds at the last key is not visited, and
+a loop whose body adds a key in each round ends. A key that the body adds
+at an earlier key is visited, a deleted key is not, and a sort continues
+with the key that was next.
+
+-- Testcase --
+{%
+	function run(name, o, fn) {
+		let seen = [], n = 0;
+		for (let k in o) {
+			push(seen, k);
+			if (++n > 20) { push(seen, "..."); break; }
+			fn(o, k);
+		}
+		printf("%s: %s | %s\n", name, join(" ", seen), join(" ", keys(o)));
+	}
+
+	run("insert at last key", { a: 1, b: 2 }, (o, k) => { if (k == 'b') o.c = 3; });
+	run("insert at first key", { a: 1, b: 2 }, (o, k) => { if (k == 'a') o.c = 3; });
+	run("insert at middle key", { a: 1, b: 2, c: 3 }, (o, k) => { if (k == 'b') o.d = 4; });
+	run("insert in each round", { a: 1 }, (o, k) => { o[k + "x"] = 1; });
+	run("insert in each round, two keys", { a: 1, b: 2 }, (o, k) => { if (length(o) < 6) o[k + "x"] = 1; });
+	run("delete current, first", { a: 1, b: 2, c: 3 }, (o, k) => { if (k == 'a') delete o.a; });
+	run("delete current, middle", { a: 1, b: 2, c: 3 }, (o, k) => { if (k == 'b') delete o.b; });
+	run("delete current, last", { a: 1, b: 2, c: 3 }, (o, k) => { if (k == 'c') delete o.c; });
+	run("delete each current", { a: 1, b: 2, c: 3 }, (o, k) => { delete o[k]; });
+	run("delete next", { a: 1, b: 2, c: 3 }, (o, k) => { if (k == 'a') delete o.b; });
+	run("delete next, which is last", { a: 1, b: 2, c: 3 }, (o, k) => { if (k == 'b') delete o.c; });
+	run("delete next and the one after", { a: 1, b: 2, c: 3, d: 4 }, (o, k) => { if (k == 'a') { delete o.b; delete o.c; } });
+	run("delete a later key", { a: 1, b: 2, c: 3, d: 4 }, (o, k) => { if (k == 'a') delete o.c; });
+	run("delete an earlier key", { a: 1, b: 2, c: 3 }, (o, k) => { if (k == 'b') delete o.a; });
+	run("delete earlier, at last key", { a: 1, b: 2, c: 3 }, (o, k) => { if (k == 'c') delete o.a; });
+	run("delete and insert current, first", { a: 1, b: 2, c: 3 }, (o, k) => { if (k == 'a') { delete o.a; o.a = 9; } });
+	run("delete and insert current, middle", { a: 1, b: 2, c: 3 }, (o, k) => { if (k == 'b') { delete o.b; o.b = 9; } });
+	run("delete and insert current, last", { a: 1, b: 2, c: 3 }, (o, k) => { if (k == 'c') { delete o.c; o.c = 9; } });
+	run("delete and insert each current", { a: 1, b: 2, c: 3 }, (o, k) => { delete o[k]; o[k] = 9; });
+	run("delete and insert next", { a: 1, b: 2, c: 3 }, (o, k) => { if (k == 'a') { delete o.b; o.b = 9; } });
+	run("delete and insert next, which is last", { a: 1, b: 2, c: 3 }, (o, k) => { if (k == 'b') { delete o.c; o.c = 9; } });
+	run("delete last at last, insert other", { a: 1, b: 2, c: 3 }, (o, k) => { if (k == 'c') { delete o.c; o.d = 9; } });
+	run("delete next which is last, insert other", { a: 1, b: 2, c: 3 }, (o, k) => { if (k == 'b') { delete o.c; o.d = 9; } });
+	run("insert other, delete next which was last", { a: 1, b: 2, c: 3 }, (o, k) => { if (k == 'b') { o.d = 9; delete o.c; } });
+	run("delete all, insert other", { a: 1, b: 2, c: 3 }, (o, k) => { if (k == 'a') { delete o.a; delete o.b; delete o.c; o.x = 1; } });
+	run("insert an alias of a single key", { Key: 1 }, (o, k) => { o[lc(k) + "_alias"] = 1; });
+	run("replace value of a later key", { a: 1, b: 2, c: 3 }, (o, k) => { if (k == 'a') o.c = 9; });
+	run("sort at first key", { c: 1, b: 2, a: 3 }, (o, k) => { if (k == 'c') sort(o); });
+	run("sort at middle key", { c: 1, a: 2, b: 3 }, (o, k) => { if (k == 'a') sort(o); });
+	run("sort at last key", { c: 1, b: 2, a: 3 }, (o, k) => { if (k == 'a') sort(o); });
+	run("delete, then sort", { d: 1, c: 2, b: 3, a: 4 }, (o, k) => { if (k == 'd') { delete o.c; sort(o); } });
+	run("many inserts at first key", { a: 1, b: 2 }, (o, k) => { if (k == 'a') for (let i = 0; i < 40; i++) o["k" + i] = i; });
+	run("many inserts at last key", { a: 1, b: 2 }, (o, k) => { if (k == 'b') for (let i = 0; i < 40; i++) o["k" + i] = i; });
+	run("deletes and many inserts at first key", { a: 1, b: 2, c: 3, d: 4 }, (o, k) => { if (k == 'a') { delete o.a; delete o.b; for (let i = 0; i < 17; i++) o["k" + i] = i; } });
+
+	let big = {};
+	for (let i = 0; i < 40; i++) big["n" + i] = i;
+	run("large: delete every second, insert at n10", big, (o, k) => {
+		if (k == 'n10') { for (let i = 11; i < 40; i += 2) delete o["n" + i]; for (let i = 0; i < 30; i++) o["m" + i] = i; }
+	});
+
+	let o = { a: 1, b: 2, c: 3 }, out = [];
+	for (let k in o) {
+		for (let k2 in o) {
+			if (k == 'a' && k2 == 'a') delete o.b;
+			if (k == 'c' && k2 == 'c') o.d = 4;
+			push(out, k + k2);
+		}
+	}
+	printf("nested: %s\n", join(" ", out));
+
+	o = { a: 1, b: 2, c: 3 }; out = [];
+	for (let k, v in o) {
+		if (k == 'a') { delete o.b; o.b = 20; delete o.c; }
+		push(out, k + "=" + v);
+	}
+	printf("key and value: %s\n", join(" ", out));
+%}
+-- End --
+
+-- Expect stdout --
+insert at last key: a b | a b c
+insert at first key: a b c | a b c
+insert at middle key: a b c d | a b c d
+insert in each round: a | a ax
+insert in each round, two keys: a b ax bx axx bxx | a b ax bx axx bxx
+delete current, first: a b c | b c
+delete current, middle: a b c | a c
+delete current, last: a b c | a b
+delete each current: a b c | 
+delete next: a c | a c
+delete next, which is last: a b | a b
+delete next and the one after: a d | a d
+delete a later key: a b d | a b d
+delete an earlier key: a b c | b c
+delete earlier, at last key: a b c | b c
+delete and insert current, first: a b c a | b c a
+delete and insert current, middle: a b c b | a c b
+delete and insert current, last: a b c | a b c
+delete and insert each current: a b c a b c a b c a b c a b c a b c a b c ... | c a b
+delete and insert next: a c b | a c b
+delete and insert next, which is last: a b | a b c
+delete last at last, insert other: a b c | a b d
+delete next which is last, insert other: a b | a b d
+insert other, delete next which was last: a b d | a b d
+delete all, insert other: a | x
+insert an alias of a single key: Key | Key key_alias
+replace value of a later key: a b c | a b c
+sort at first key: c b c | a b c
+sort at middle key: c a b c | a b c
+sort at last key: c b a | a b c
+delete, then sort: d b d | a b d
+many inserts at first key: a b k0 k1 k2 k3 k4 k5 k6 k7 k8 k9 k10 k11 k12 k13 k14 k15 k16 k17 k18 ... | a b k0 k1 k2 k3 k4 k5 k6 k7 k8 k9 k10 k11 k12 k13 k14 k15 k16 k17 k18 k19 k20 k21 k22 k23 k24 k25 k26 k27 k28 k29 k30 k31 k32 k33 k34 k35 k36 k37 k38 k39
+many inserts at last key: a b | a b k0 k1 k2 k3 k4 k5 k6 k7 k8 k9 k10 k11 k12 k13 k14 k15 k16 k17 k18 k19 k20 k21 k22 k23 k24 k25 k26 k27 k28 k29 k30 k31 k32 k33 k34 k35 k36 k37 k38 k39
+deletes and many inserts at first key: a c d k0 k1 k2 k3 k4 k5 k6 k7 k8 k9 k10 k11 k12 k13 k14 k15 k16 | c d k0 k1 k2 k3 k4 k5 k6 k7 k8 k9 k10 k11 k12 k13 k14 k15 k16
+large: delete every second, insert at n10: n0 n1 n2 n3 n4 n5 n6 n7 n8 n9 n10 n12 n14 n16 n18 n20 n22 n24 n26 n28 n30 ... | n0 n1 n2 n3 n4 n5 n6 n7 n8 n9 n10 n12 n14 n16 n18 n20 n22 n24 n26 n28 n30 n32 n34 n36 n38 m0 m1 m2 m3 m4 m5 m6 m7 m8 m9 m10 m11 m12 m13 m14 m15 m16 m17 m18 m19 m20 m21 m22 m23 m24 m25 m26 m27 m28 m29
+nested: aa ac ca cc
+key and value: a=1 b=20
+-- End --

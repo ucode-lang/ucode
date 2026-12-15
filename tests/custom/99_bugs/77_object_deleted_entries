@@ -1,0 +1,92 @@
+A deleted key leaves a gap in the entries of an object. A loop which takes
+the first key of an object and deletes it must not need quadratic time,
+and all ways to walk an object must agree with a model of the remaining
+keys, for each order of the deletes.
+
+-- Testcase --
+{%
+	let seed = 1;
+
+	function rnd(n) {
+		seed = (seed * 1103515245 + 12345) & 0x7fffffff;
+
+		return (seed >> 8) % n;
+	}
+
+	const orders = {
+		"from the front": (i, n) => i,
+		"from the back": (i, n) => n - 1 - i,
+		"each second, then the rest": (i, n) => (i < n / 2) ? 2 * i : 2 * (i - n / 2) + 1,
+		"from the middle": (i, n) => (i % 2) ? n / 2 + (i + 1) / 2 - 1 : n / 2 - 1 - i / 2,
+		"at random": (i, n) => rnd(n)
+	};
+
+	function check(o, model) {
+		let want = join(",", filter(model, k => k != null));
+		let via_for = [], via_json = [];
+
+		for (let k, v in o)
+			push(via_for, k);
+
+		for (let k in json(sprintf("%J", o)))
+			push(via_json, k);
+
+		return join(",", keys(o)) == want && join(",", via_for) == want &&
+		       join(",", via_json) == want && length(values(o)) == length(o) &&
+		       join(",", map(values(o), v => "k" + v)) == want;
+	}
+
+	for (let name, order in orders) {
+		let n = 64, o = {}, model = [], ok = true;
+
+		for (let i = 0; i < n; i++) {
+			o["k" + i] = i;
+			model[i] = "k" + i;
+		}
+
+		for (let i = 0; i < n; i++) {
+			let pos = order(i, n);
+
+			delete o["k" + pos];
+			model[pos] = null;
+			ok &&= check(o, model);
+
+			/* a new key at the end, behind gaps that walks passed before */
+			if (i % 16 == 15) {
+				o["k" + (n + i)] = n + i;
+				model[n + i] = "k" + (n + i);
+				ok &&= check(o, model);
+			}
+		}
+
+		printf("%s: %s, %d keys left\n", name, ok ? "ok" : "FAILED", length(o));
+	}
+
+	let o = { keep: true }, taken = 0;
+
+	for (let i = 0; i < 1000; i++)
+		o["job" + i] = i;
+
+	while (length(o) > 1) {
+		for (let k, v in o) {
+			if (k == "keep")
+				continue;
+
+			taken += v;
+			delete o[k];
+			break;
+		}
+	}
+
+	printf("queue: %d %J\n", taken, o);
+%}
+-- End --
+
+-- Expect stdout --
+from the front: ok, 4 keys left
+from the back: ok, 4 keys left
+each second, then the rest: ok, 4 keys left
+from the middle: ok, 4 keys left
+at random: ok, 31 keys left
+queue: 499500 { "keep": true }
+-- End --
