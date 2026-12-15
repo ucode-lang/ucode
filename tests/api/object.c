@@ -217,6 +217,35 @@ short_keys_match_on_heap(uc_vm_t *vm, size_t padding)
 	ucv_put(obj);
 }
 
+static void
+iterator_survives_gc(uc_vm_t *vm)
+{
+	uc_value_t *obj = ucv_object_new(vm), *key, *val;
+	uc_value_t *it;
+
+	ucv_object_add(obj, "heap-key-a", heap_string_new("heap-value-a"));
+	ucv_object_add(obj, "heap-key-b", heap_string_new("heap-value-b"));
+	it = ucv_object_iterator_new(vm, obj);
+
+	ucv_put(obj);
+
+	check(ucv_object_iterator_next(it, &key, &val));
+	ucv_object_delete(obj, "heap-key-a");
+	ucv_gc(vm);
+	check(!strcmp(ucv_string_get(key), "heap-key-a"));
+	check(!strcmp(ucv_string_get(val), "heap-value-a"));
+
+	check(ucv_object_iterator_next(it, &key, &val));
+	check(!strcmp(ucv_string_get(key), "heap-key-b"));
+	check(!strcmp(ucv_string_get(val), "heap-value-b"));
+	check(!ucv_object_iterator_next(it, &key, &val));
+	check(!ucv_object_iterator_next(it, &key, &val));
+	ucv_put(it);
+
+	check(!ucv_object_iterator_new(vm, NULL));
+	check(!ucv_object_iterator_next(NULL, &key, &val));
+}
+
 int
 main(void)
 {
@@ -235,6 +264,7 @@ main(void)
 	foreach_no_object(&vm);
 	short_keys_match_on_heap(&vm, 0);
 	short_keys_match_on_heap(&vm, 100);
+	iterator_survives_gc(&vm);
 
 	uc_vm_free(&vm);
 

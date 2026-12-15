@@ -1639,6 +1639,62 @@ uc_object_iterator_next_string(uc_object_iterator_t *iter, uc_value_t **keyval,
 	return true;
 }
 
+static void
+ucv_object_iterator_free(void *ud)
+{
+	uc_object_iterator_finish(ud);
+}
+
+static uc_resource_type_t uc_object_iterator_type = {
+	.name = "object iterator",
+	.free = ucv_object_iterator_free
+};
+
+enum {
+	ITERATOR_SLOT_OBJECT,
+	ITERATOR_SLOT_KEY,
+	ITERATOR_SLOT_VALUE,
+	__ITERATOR_SLOT_MAX
+};
+
+uc_value_t *
+ucv_object_iterator_new(uc_vm_t *vm, uc_value_t *obj)
+{
+	uc_object_iterator_t *iter;
+	uc_value_t *uv;
+
+	if (ucv_type(obj) != UC_OBJECT)
+		return NULL;
+
+	uv = ucv_resource_new_ex(vm, &uc_object_iterator_type, (void **)&iter,
+	                         __ITERATOR_SLOT_MAX, sizeof(*iter));
+
+	ucv_resource_persistent_set(uv, true);
+	ucv_resource_value_set(uv, ITERATOR_SLOT_OBJECT, ucv_get(obj));
+	uc_object_iterator_init(iter, obj);
+
+	return uv;
+}
+
+bool
+ucv_object_iterator_next(uc_value_t *uv, uc_value_t **key, uc_value_t **val)
+{
+	if (ucv_type(uv) != UC_RESOURCE || ucv_resource_type(uv) != &uc_object_iterator_type)
+		return false;
+
+	if (!uc_object_iterator_next(ucv_resource_data(uv, NULL), key, val)) {
+		for (size_t i = 0; i < __ITERATOR_SLOT_MAX; i++)
+			ucv_resource_value_set(uv, i, NULL);
+
+		return false;
+	}
+
+	ucv_resource_value_set(uv, ITERATOR_SLOT_KEY, ucv_get(*key));
+	ucv_resource_value_set(uv, ITERATOR_SLOT_VALUE, ucv_get(*val));
+
+	return true;
+}
+
 size_t
 ucv_object_length(uc_value_t *uv)
 {

@@ -384,6 +384,9 @@ bool uc_object_iterator_next(uc_object_iterator_t *, uc_value_t **, uc_value_t *
 bool uc_object_iterator_next_string(uc_object_iterator_t *, uc_value_t **, char **, uc_value_t **);
 void uc_object_iterator_finish(uc_object_iterator_t *);
 
+uc_value_t *ucv_object_iterator_new(uc_vm_t *, uc_value_t *);
+bool ucv_object_iterator_next(uc_value_t *, uc_value_t **, uc_value_t **);
+
 #define ucv_object_foreach(obj, key, val)							\
 	char *key = NULL;												\
 	uc_value_t *val = NULL;											\
