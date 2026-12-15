@@ -168,8 +168,10 @@ uc_debug_discover_ucv(uc_value_t *uv, struct lh_table *seen)
 
 		uc_debug_discover_ucv(object->proto, seen);
 
-		for (i = 0; i < object->used; i++)
+		for (i = 0; i < object->used; i++) {
+			uc_debug_discover_ucv(object->entries[i].key, seen);
 			uc_debug_discover_ucv(object->entries[i].value, seen);
+		}
 
 		break;
 

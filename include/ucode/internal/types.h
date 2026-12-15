@@ -184,13 +184,7 @@ ucv_small_integer_get(uc_value_t *uv)
 __hidden uc_value_t *ucv_object_lookup_bytes(uc_value_t *, const char *, size_t, bool *);
 __hidden bool ucv_object_remove(uc_value_t *, const char *, size_t);
 
-/* ucv_object_get() and ucv_object_add() with the key as a string value,
- * which the object shares */
-__hidden uc_value_t *ucv_object_lookup_string(uc_value_t *, uc_value_t *, bool *);
-__hidden bool ucv_object_insert_string(uc_value_t *, uc_value_t *, uc_value_t *);
-
-__hidden void ucv_object_sort_entries(uc_value_t *,
-	int (*)(const uc_object_entry_t *, const uc_object_entry_t *, void *), void *);
+__hidden size_t ucv_object_string_keys_count(uc_value_t *);
 
 /* Type-cast helpers */
 #define ucv_as_integer(v)   ((uc_integer_t *)   (v))

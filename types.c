@@ -222,8 +222,12 @@ ucv_gc_mark(uc_value_t *uv)
 
 		ucv_gc_mark(object->proto);
 
-		for (i = 0; i < object->used; i++)
+		for (i = 0; i < object->used; i++) {
+			if (object->nonstring)
+				ucv_gc_mark(object->entries[i].key);
+
 			ucv_gc_mark(object->entries[i].value);
+		}
 
 		break;
 
@@ -1028,15 +1032,17 @@ ucv_array_length(uc_value_t *uv)
 }
 
 
-/* Objects keep their entries in insertion order, with the key as a string
- * value, so that keys may contain NUL bytes and keys from constants or
- * other strings are shared. Small objects are searched entry by entry;
- * above UC_OBJECT_INDEX_MIN entries a hash index of open addressing finds
- * them. A deleted entry stays as a gap until the array grows or the object
- * is sorted, so that a delete moves no entry under a caller that walks the
+/* Objects keep their entries in insertion order, with the key as a value,
+ * so that string keys may contain NUL bytes and are shared with constants
+ * and other strings. Small objects are searched entry by entry; above
+ * UC_OBJECT_INDEX_MIN entries a hash index of open addressing finds them.
+ * A deleted entry stays as a gap until the array grows or the object is
+ * sorted, so that a delete moves no entry under a caller that walks the
  * entries by position. */
 
 #define UC_OBJECT_INDEX_MIN 8
+
+#define UC_OBJECT_GAP ((uc_value_t *)(uintptr_t)(UC_BOOLEAN | (2 << 2)))
 
 /* The index of an entry array of this size has 2^31 slots, the most that
  * the 32 bit `mask` describes. */
@@ -1125,12 +1131,82 @@ ucv_object_hash_bytes(const char *p, size_t len)
 	return v[0] ^ v[1] ^ v[2] ^ v[3];
 }
 
-static const char *
-ucv_object_key_get(uc_object_entry_t *e, size_t *len)
+static uint64_t
+ucv_object_hash_key(uc_value_t *key)
 {
-	*len = ucv_string_length(e->key);
+	uint8_t type = ucv_type(key);
+	char buf[1 + sizeof(uint64_t)];
+	uint64_t n;
+	double d;
 
-	return _ucv_string_get(&e->key);
+	switch (type) {
+	case UC_STRING:
+		return ucv_object_hash_bytes(_ucv_string_get(&key), ucv_string_length(key));
+
+	case UC_INTEGER:
+		n = ucv_int64_get(key);
+
+		if (errno == ERANGE) {
+			n = ucv_uint64_get(key);
+			type |= 0x80;
+		}
+
+		break;
+
+	case UC_DOUBLE:
+		d = ucv_double_get(key);
+		n = 0;
+
+		if (isnan(d))
+			type |= 0x80;
+		else if (d != 0)
+			memcpy(&n, &d, sizeof(n));
+
+		break;
+
+	default:
+		n = (uintptr_t)key;
+		break;
+	}
+
+	buf[0] = type;
+	memcpy(buf + 1, &n, sizeof(n));
+
+	return ucv_object_hash_bytes(buf, sizeof(buf));
+}
+
+static bool
+ucv_object_key_equal(uc_value_t *k1, uc_value_t *k2)
+{
+	double d1, d2;
+
+	if (k1 == k2)
+		return true;
+
+	if (ucv_type(k1) != ucv_type(k2))
+		return false;
+
+	switch (ucv_type(k1)) {
+	case UC_INTEGER:
+		return ucv_is_equal(k1, k2);
+
+	case UC_DOUBLE:
+		d1 = ucv_double_get(k1);
+		d2 = ucv_double_get(k2);
+
+		return d1 == d2 || (isnan(d1) && isnan(d2));
+
+	default:
+		return false;
+	}
+}
+
+static inline __attribute__((always_inline)) bool
+ucv_object_key_is_string(uc_value_t *key)
+{
+	uintptr_t tag = (uintptr_t)key & 3;
+
+	return tag == UC_STRING || (tag == 0 && key && key->type == UC_STRING);
 }
 
 /* Whether entry `e` has the key `s` of `len` bytes; `kv` is the string value
@@ -1138,21 +1214,16 @@ ucv_object_key_get(uc_object_entry_t *e, size_t *len)
 static inline __attribute__((always_inline)) bool
 ucv_object_key_match(uc_object_entry_t *e, const char *s, size_t len, uc_value_t *kv)
 {
-	const char *k;
-	size_t klen;
-
-	if (!e->key)
-		return false;
-
-	if (e->key == kv)
+	if (kv && e->key == kv)
 		return true;
 
 	if (((uintptr_t)kv & 3) && ((uintptr_t)e->key & 3))
 		return false;
 
-	k = ucv_object_key_get(e, &klen);
+	if (!ucv_object_key_is_string(e->key) || ucv_string_length(e->key) != len)
+		return false;
 
-	return klen == len && !memcmp(k, s, len);
+	return !memcmp(_ucv_string_get(&e->key), s, len);
 }
 
 static uc_object_entry_t *
@@ -1177,12 +1248,38 @@ ucv_object_find(uc_object_t *object, const char *s, size_t len, uc_value_t *kv)
 	return NULL;
 }
 
+static uc_object_entry_t *
+ucv_object_find_key(uc_object_t *object, uc_value_t *key)
+{
+	uint32_t i, n;
+
+	if (ucv_object_key_is_string(key))
+		return ucv_object_find(object, _ucv_string_get(&key), ucv_string_length(key), key);
+
+	if (!object->nonstring)
+		return NULL;
+
+	if (!object->index) {
+		for (n = 0; n < object->used; n++)
+			if (ucv_object_key_equal(object->entries[n].key, key))
+				return &object->entries[n];
+
+		return NULL;
+	}
+
+	for (i = ucv_object_hash_key(key) & object->mask;
+	     (n = object->index[i]) != 0;
+	     i = (i + 1) & object->mask)
+		if (ucv_object_key_equal(object->entries[n - 1].key, key))
+			return &object->entries[n - 1];
+
+	return NULL;
+}
+
 static void
 ucv_object_index_add(uc_object_t *object, uint32_t n)
 {
-	size_t len;
-	const char *k = ucv_object_key_get(&object->entries[n], &len);
-	uint32_t i = ucv_object_hash_bytes(k, len) & object->mask;
+	uint32_t i = ucv_object_hash_key(object->entries[n].key) & object->mask;
 
 	while (object->index[i])
 		i = (i + 1) & object->mask;
@@ -1205,7 +1302,7 @@ ucv_object_index_build(uc_object_t *object)
 	object->mask = slots - 1;
 
 	for (uint32_t n = 0; n < object->used; n++)
-		if (object->entries[n].key)
+		if (object->entries[n].key != UC_OBJECT_GAP)
 			ucv_object_index_add(object, n);
 }
 
@@ -1218,7 +1315,7 @@ ucv_object_gap_skip(uc_object_t *object, size_t pos)
 	uc_object_entry_t *entries = object->entries;
 	size_t end = pos, next;
 
-	while (end < object->used && !entries[end].key)
+	while (end < object->used && entries[end].key == UC_OBJECT_GAP)
 		end = ucv_uint64_get(entries[end].value);
 
 	while (pos < end) {
@@ -1235,7 +1332,7 @@ ucv_object_iterator_seek(uc_object_iterator_t *iter, size_t pos)
 {
 	uc_object_t *object = iter->object;
 
-	if (pos < object->used && !object->entries[pos].key)
+	if (pos < object->used && object->entries[pos].key == UC_OBJECT_GAP)
 		pos = ucv_object_gap_skip(object, pos);
 
 	iter->pos = pos;
@@ -1286,13 +1383,13 @@ ucv_object_compact(uc_object_t *object)
 			continue;
 
 		for (live = 0, from = 0; from < iter->pos; from++)
-			live += (object->entries[from].key != NULL);
+			live += (object->entries[from].key != UC_OBJECT_GAP);
 
 		iter->pos = live;
 	}
 
 	for (from = 0; from < object->used; from++)
-		if (object->entries[from].key)
+		if (object->entries[from].key != UC_OBJECT_GAP)
 			object->entries[to++] = object->entries[from];
 
 	object->used = to;
@@ -1332,6 +1429,36 @@ ucv_object_grow(uc_object_t *object)
 		ucv_object_index_build(object);
 }
 
+static void
+ucv_object_append(uc_object_t *object, uc_value_t *key, uc_value_t *val)
+{
+	uc_object_entry_t *e;
+
+	ucv_object_grow(object);
+
+	e = &object->entries[object->used];
+	e->key = key;
+	e->value = val;
+
+	if (object->index)
+		ucv_object_index_add(object, object->used);
+
+	object->used++;
+	object->count++;
+
+	if (!object->index && object->count > UC_OBJECT_INDEX_MIN)
+		ucv_object_index_build(object);
+}
+
+static void
+ucv_object_entry_update(uc_object_entry_t *e, uc_value_t *val)
+{
+	uc_value_t *old = e->value;
+
+	e->value = val;
+	ucv_put(old);
+}
+
 /* Consumes `val` only on success */
 static bool
 ucv_object_store(uc_value_t *uv, const char *s, size_t len, uc_value_t *kv, uc_value_t *val)
@@ -1344,27 +1471,10 @@ ucv_object_store(uc_value_t *uv, const char *s, size_t len, uc_value_t *kv, uc_v
 
 	e = ucv_object_find(object, s, len, kv);
 
-	if (e) {
-		ucv_put(e->value);
-		e->value = val;
-
-		return true;
-	}
-
-	ucv_object_grow(object);
-
-	e = &object->entries[object->used];
-	e->key = kv ? ucv_get(kv) : ucv_string_new_length(s, len);
-	e->value = val;
-
-	if (object->index)
-		ucv_object_index_add(object, object->used);
-
-	object->used++;
-	object->count++;
-
-	if (!object->index && object->count > UC_OBJECT_INDEX_MIN)
-		ucv_object_index_build(object);
+	if (e)
+		ucv_object_entry_update(e, val);
+	else
+		ucv_object_append(object, kv ? ucv_get(kv) : ucv_string_new_length(s, len), val);
 
 	return true;
 }
@@ -1397,9 +1507,29 @@ ucv_object_new_size(uc_vm_t *vm, size_t size)
 }
 
 bool
-ucv_object_insert_string(uc_value_t *uv, uc_value_t *key, uc_value_t *val)
+ucv_object_set(uc_value_t *uv, uc_value_t *key, uc_value_t *val)
 {
-	return ucv_object_store(uv, ucv_string_get(key), ucv_string_length(key), key, val);
+	uc_object_t *object = ucv_as_object(uv);
+	uc_object_entry_t *e;
+
+	if (ucv_type(uv) != UC_OBJECT || uv->ext_flag)
+		return false;
+
+	e = ucv_object_find_key(object, key);
+
+	if (e) {
+		ucv_object_entry_update(e, val);
+		ucv_put(key);
+
+		return true;
+	}
+
+	if (!ucv_object_key_is_string(key))
+		object->nonstring = true;
+
+	ucv_object_append(object, key, val);
+
+	return true;
 }
 
 bool
@@ -1411,18 +1541,19 @@ ucv_object_add(uc_value_t *uv, const char *key, uc_value_t *val)
 typedef struct {
 	int (*cmp)(const void *, const void *);
 	int (*cmpr)(const char *, uc_value_t *, const char *, uc_value_t *, void *);
-	int (*cmpe)(const uc_object_entry_t *, const uc_object_entry_t *, void *);
+	int (*cmpv)(uc_value_t *, uc_value_t *, uc_value_t *, uc_value_t *, void *);
 	void *ud;
 } object_sort_ctx_t;
 
 static uc_vector_sort_cb(ucv_object_sort_cb, uc_object_entry_t, object_sort_ctx_t *, {
 	uc_object_entry_t *e1 = (uc_object_entry_t *)k1, *e2 = (uc_object_entry_t *)k2;
+	bool s1 = ucv_object_key_is_string(v1.key), s2 = ucv_object_key_is_string(v2.key);
 
-	(void)v1;
-	(void)v2;
+	if (ctx->cmpv)
+		return ctx->cmpv(v1.key, v1.value, v2.key, v2.value, ctx->ud);
 
-	if (ctx->cmpe)
-		return ctx->cmpe(e1, e2, ctx->ud);
+	if (ctx->cmpr && (!s1 || !s2))
+		return s2 - s1;
 
 	if (ctx->cmpr)
 		return ctx->cmpr(_ucv_string_get(&e1->key), e1->value,
@@ -1470,11 +1601,12 @@ ucv_object_sort_common(uc_value_t *uv, object_sort_ctx_t *ctx)
 }
 
 void
-ucv_object_sort_entries(uc_value_t *uv,
-                        int (*cmp)(const uc_object_entry_t *, const uc_object_entry_t *, void *),
-                        void *ud)
+ucv_object_sort_ex(uc_value_t *uv,
+                   int (*cmp)(uc_value_t *, uc_value_t *,
+                              uc_value_t *, uc_value_t *, void *),
+                   void *ud)
 {
-	object_sort_ctx_t ctx = { .cmpe = cmp, .ud = ud };
+	object_sort_ctx_t ctx = { .cmpv = cmp, .ud = ud };
 
 	ucv_object_sort_common(uv, &ctx);
 }
@@ -1499,24 +1631,18 @@ ucv_object_sort(uc_value_t *uv, int (*cmp)(const void *, const void *))
 	ucv_object_sort_common(uv, &ctx);
 }
 
-bool
-ucv_object_remove(uc_value_t *uv, const char *key, size_t len)
+static bool
+ucv_object_entry_remove(uc_object_t *object, uc_object_entry_t *e)
 {
-	uc_object_t *object = ucv_as_object(uv);
-	uc_object_entry_t *e, removed;
+	uc_object_entry_t removed;
 	size_t pos;
-
-	if (ucv_type(uv) != UC_OBJECT || uv->ext_flag)
-		return false;
-
-	e = ucv_object_find(object, key, len, NULL);
 
 	if (!e)
 		return false;
 
 	removed = *e;
 	pos = e - object->entries;
-	e->key = NULL;
+	e->key = UC_OBJECT_GAP;
 	e->value = ucv_uint64_new(pos + 1);
 	object->count--;
 	ucv_object_iterators_skip(object, pos);
@@ -1525,6 +1651,28 @@ ucv_object_remove(uc_value_t *uv, const char *key, size_t len)
 	ucv_put(removed.value);
 
 	return true;
+}
+
+bool
+ucv_object_remove(uc_value_t *uv, const char *key, size_t len)
+{
+	uc_object_t *object = ucv_as_object(uv);
+
+	if (ucv_type(uv) != UC_OBJECT || uv->ext_flag)
+		return false;
+
+	return ucv_object_entry_remove(object, ucv_object_find(object, key, len, NULL));
+}
+
+bool
+ucv_object_unset(uc_value_t *uv, uc_value_t *key)
+{
+	uc_object_t *object = ucv_as_object(uv);
+
+	if (ucv_type(uv) != UC_OBJECT || uv->ext_flag)
+		return false;
+
+	return ucv_object_entry_remove(object, ucv_object_find_key(object, key));
 }
 
 bool
@@ -1554,9 +1702,17 @@ ucv_object_lookup_bytes(uc_value_t *uv, const char *key, size_t len, bool *found
 }
 
 uc_value_t *
-ucv_object_lookup_string(uc_value_t *uv, uc_value_t *key, bool *found)
+ucv_object_lookup(uc_value_t *uv, uc_value_t *key, bool *found)
 {
-	return ucv_object_lookup_key(uv, ucv_string_get(key), ucv_string_length(key), key, found);
+	uc_object_entry_t *e = NULL;
+
+	if (ucv_type(uv) == UC_OBJECT)
+		e = ucv_object_find_key(ucv_as_object(uv), key);
+
+	if (found != NULL)
+		*found = (e != NULL);
+
+	return e ? e->value : NULL;
 }
 
 uc_value_t *
@@ -1629,8 +1785,10 @@ uc_object_iterator_next_string(uc_object_iterator_t *iter, uc_value_t **keyval,
 {
 	uc_value_t *k, *v;
 
-	if (!uc_object_iterator_next(iter, &k, &v))
-		return false;
+	do {
+		if (!uc_object_iterator_next(iter, &k, &v))
+			return false;
+	} while (!ucv_object_key_is_string(k));
 
 	*keyval = k;
 	*key = _ucv_string_get(keyval);
@@ -1704,6 +1862,20 @@ ucv_object_length(uc_value_t *uv)
 		return 0;
 
 	return object->count;
+}
+
+size_t
+ucv_object_string_keys_count(uc_value_t *uv)
+{
+	size_t n = 0;
+
+	if (ucv_type(uv) != UC_OBJECT || !ucv_as_object(uv)->nonstring)
+		return ucv_object_length(uv);
+
+	ucv_object_foreach_uv(uv, key, val)
+		n += ucv_object_key_is_string(key);
+
+	return n;
 }
 
 
@@ -3719,6 +3891,9 @@ ucv_to_stringbuf_formatted(uc_vm_t *vm, uc_stringbuf_t *pb, uc_value_t *uv, size
 		i = 0;
 
 		ucv_object_foreach_uv(uv, key, val) {
+			if (!ucv_object_key_is_string(key))
+				continue;
+
 			if (i++)
 				ucv_stringbuf_append(pb, ",");
 
@@ -3979,12 +4154,12 @@ ucv_is_equal(uc_value_t *uv1, uc_value_t *uv2)
 			return false;
 
 		ucv_object_foreach_uv(uv1, key, val) {
-			if (!ucv_is_equal(val, ucv_object_lookup_string(uv2, key, NULL)))
+			if (!ucv_is_equal(val, ucv_object_lookup(uv2, key, NULL)))
 				return false;
 		}
 
 		ucv_object_foreach_uv(uv2, key, val) {
-			ucv_object_lookup_string(uv1, key, &b1);
+			ucv_object_lookup(uv1, key, &b1);
 
 			if (!b1)
 				return false;

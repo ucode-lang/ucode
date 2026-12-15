@@ -129,8 +129,9 @@ typedef struct {
 	uc_value_t **entries;
 } uc_array_t;
 
-/* `key` is a string value. A deleted entry has no key; its `value` is an
- * integer, a position behind it up to which all entries are deleted. */
+/* `key` is a value of any type. A deleted entry has a marker as its key; its
+ * `value` is an integer, a position behind it up to which all entries are
+ * deleted. */
 typedef struct {
 	uc_value_t *key;
 	uc_value_t *value;
@@ -149,7 +150,8 @@ typedef struct {
 	uint32_t *index;
 	uint32_t count;
 	uint32_t used;
-	uint32_t size;
+	uint32_t size : 31;
+	uint32_t nonstring : 1;
 	uint32_t mask;
 	uc_object_iterator_t *iterators;
 } uc_object_t;
@@ -377,6 +379,11 @@ bool ucv_object_add(uc_value_t *, const char *, uc_value_t *);
 void ucv_object_sort(uc_value_t *, int (*)(const void *, const void *));
 void ucv_object_sort_r(uc_value_t *, int (*)(const char *, uc_value_t *, const char *, uc_value_t *, void *), void *);
 bool ucv_object_delete(uc_value_t *, const char *);
+uc_value_t *ucv_object_lookup(uc_value_t *, uc_value_t *, bool *);
+/* Takes ownership of key and value on success only. */
+bool ucv_object_set(uc_value_t *, uc_value_t *, uc_value_t *);
+bool ucv_object_unset(uc_value_t *, uc_value_t *);
+void ucv_object_sort_ex(uc_value_t *, int (*)(uc_value_t *, uc_value_t *, uc_value_t *, uc_value_t *, void *), void *);
 size_t ucv_object_length(uc_value_t *);
 
 uc_object_iterator_t *uc_object_iterator_init(uc_object_iterator_t *, uc_value_t *);

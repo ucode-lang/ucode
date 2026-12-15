@@ -2798,7 +2798,8 @@ uc_vm_insn_mobj(uc_vm_t *vm, uc_vm_insn_t insn)
 	case UC_OBJECT:
 		; /* a label can only be part of a statement and a declaration is not a statement */
 		ucv_object_foreach_uv(src, key, val)
-			ucv_object_insert_string(dst, key, ucv_get(val));
+			if (ucv_type(key) == UC_STRING)
+				ucv_object_set(dst, ucv_get(key), ucv_get(val));
 
 		ucv_put(src);
 		break;
@@ -3155,6 +3156,7 @@ uc_vm_object_iterator_next(uc_vm_t *vm, uc_vm_insn_t insn,
 	uc_object_t *obj = ucv_as_object(v);
 	uc_object_iterator_t *iter;
 	uc_value_t *key, *val;
+	char *str;
 
 	if (!res) {
 		/* object is empty */
@@ -3181,8 +3183,12 @@ uc_vm_object_iterator_next(uc_vm_t *vm, uc_vm_insn_t insn,
 	}
 
 	/* no next key */
-	if (!uc_object_iterator_next(iter, &key, &val))
+	if (!uc_object_iterator_next_string(iter, &key, &str, &val)) {
+		if (!k)
+			ucv_put(&res->header);
+
 		return false;
+	}
 
 	uc_vm_stack_push(vm, ucv_get(key));
 
@@ -3515,7 +3521,8 @@ uc_vm_insn_dynload(uc_vm_t *vm, uc_vm_insn_t insn)
 		modobj = ucv_object_new(vm);
 
 		ucv_object_foreach_uv(modscope, key, val)
-			ucv_object_insert_string(modobj, key, ucv_get(val));
+			if (ucv_type(key) == UC_STRING)
+				ucv_object_set(modobj, ucv_get(key), ucv_get(val));
 
 		ucv_set_constant(modobj, true);
 
