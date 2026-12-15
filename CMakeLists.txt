@@ -299,6 +299,12 @@ if(NOT UCODE_WASM)
   if(NOT FMOD_FUNCTION_EXISTS)
     target_link_libraries(libucode m)
   endif()
+
+  # glibc before 2.34 has pthread_kill() in libpthread only
+  check_function_exists(pthread_kill PTHREAD_KILL_FUNCTION_EXISTS)
+  if(NOT PTHREAD_KILL_FUNCTION_EXISTS)
+    target_link_libraries(libucode pthread)
+  endif()
 endif()
 
 if(NOT UCODE_WASM)

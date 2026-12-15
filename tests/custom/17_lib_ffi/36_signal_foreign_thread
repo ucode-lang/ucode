@@ -1,0 +1,61 @@
+A handler that `signal()` installs must also run when the kernel delivers
+the signal to a thread that did not create a VM, for example a thread that
+a C library starts. The test starts such a thread through the FFI and sends
+the signal to it.
+
+-- Testcase --
+{%
+import * as ffi from 'ffi';
+
+// SIGTERM is 15 on every Linux architecture.
+const SIGTERM = 15;
+
+// Some environments keep pthread symbols in a separate libpthread rather than
+// in libc; others (musl) expose them directly through libc. Try the separate
+// library first, then fall back to ffi.C's global symbol table.
+let libpthread;
+
+try {
+	libpthread = ffi.dlopen('libpthread.so.0');
+}
+catch (e) {
+	libpthread = ffi.C;
+}
+
+let pthread_create = libpthread.wrap('int pthread_create(unsigned long *, void *, void *, void *)');
+let pthread_kill = libpthread.wrap('int pthread_kill(unsigned long, int)');
+let pthread_cancel = libpthread.wrap('int pthread_cancel(unsigned long)');
+let pthread_join = libpthread.wrap('int pthread_join(unsigned long, void **)');
+let tid = ffi.ctype('unsigned long[1]');
+let got;
+
+signal('TERM', (signo) => { got = signo; });
+
+// pause() takes no argument, so it runs as a thread start routine on the
+// usual ABIs.
+if (pthread_create(tid, null, ffi.C.dlsym('pause'), null) != 0)
+	die("pthread_create failed\n");
+
+pthread_kill(tid.get(0), SIGTERM);
+
+// A long limit, for runs under valgrind.
+for (let i = 0; i < 500 && got == null; i++)
+	sleep(10);
+
+// The signal can arrive before the thread enters pause(), which then does
+// not return. pause() is a cancellation point, so cancel the thread before
+// the join.
+pthread_cancel(tid.get(0));
+pthread_join(tid.get(0), null);
+
+print("handler ran for signal ", got, "\n");
+%}
+-- End --
+
+-- Expect stdout --
+handler ran for signal 15
+-- End --
+
+-- Platform --
+Linux
+-- End --
