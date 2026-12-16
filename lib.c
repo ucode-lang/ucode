@@ -5937,7 +5937,11 @@ uc_hexenc(uc_vm_t *vm, size_t nargs)
 	len = printbuf_length(buf) - off;
 
 	/* memset the last expected output char to grow the output buffer */
-	printbuf_memset(buf, off + len * 2, 0, 1);
+	if (printbuf_memset(buf, off + len * 2, 0, 1)) {
+		printbuf_free(buf);
+
+		return NULL;
+	}
 
 	/* translate string into hex back to front to reuse the same buffer */
 	while (len > 0) {
@@ -6018,7 +6022,11 @@ uc_hexdec(uc_vm_t *vm, size_t nargs)
 	off = printbuf_length(buf);
 
 	/* preallocate the output buffer */
-	printbuf_memset(buf, off, 0, n / 2 + 1);
+	if (printbuf_memset(buf, off, 0, n / 2 + 1)) {
+		printbuf_free(buf);
+
+		return NULL;
+	}
 
 	for (i = 0, n = 0; i < len; i++) {
 		if (!isxdigit(p[i]))
