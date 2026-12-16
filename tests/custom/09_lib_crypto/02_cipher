@@ -1,0 +1,55 @@
+Symmetric ciphers follow OpenSSL names and take raw binary keys and IVs.
+AEAD ciphers such as AES-GCM additionally expose setAAD(), getAuthTag()
+and setAuthTag(); decryption verifies the tag in final().
+
+-- Args --
+-R
+-- End --
+
+-- Testcase --
+import * as crypto from 'crypto';
+
+let key = '0123456789abcdef0123456789abcdef';
+let iv = '0123456789abcdef';
+
+let c = crypto.createCipheriv('aes-256-cbc', key, iv);
+let ct = c.update('secret') + c.final();
+print("ct: ", ct, "\n");
+
+let d = crypto.createDecipheriv('aes-256-cbc', key, iv);
+print("pt: ", d.update(ct, 'hex', 'binary') + d.final('binary'), "\n");
+
+let ec = crypto.createCipheriv('aes-256-ecb', key, null);
+let ect = ec.update('secret') + ec.final();
+print("ecb: ", ect, "\n");
+
+let ed = crypto.createDecipheriv('aes-256-ecb', key, null);
+print("ecb pt: ", ed.update(ect, 'hex', 'binary') + ed.final('binary'), "\n");
+
+let gcmkey = '0123456789abcdef0123456789abcdef';
+let gcmiv = '012345678901';
+let gc = crypto.createCipheriv('aes-256-gcm', gcmkey, gcmiv);
+gc.setAAD('aad');
+let gct = gc.update('secret');
+let gfin = gc.final();
+let tag = gc.getAuthTag();
+print("gcm ct: ", gct, "\n");
+print("gcm fin len: ", length(gfin), "\n");
+print("gcm tag: ", tag, "\n");
+
+let gd = crypto.createDecipheriv('aes-256-gcm', gcmkey, gcmiv);
+gd.setAAD('aad');
+gd.setAuthTag(tag);
+print("gcm pt: ", gd.update(gct, 'hex', 'binary') + gd.final('binary'), "\n");
+-- End --
+
+-- Expect stdout --
+ct: 27f1e77066665ae5dd264b109c5edd92
+pt: secret
+ecb: 576d4fc3463e61e181f76d0884ab620c
+ecb pt: secret
+gcm ct: 39db1f2d4aa1
+gcm fin len: 0
+gcm tag: ad27b2b979c2883c974827b7031f1690
+gcm pt: secret
+-- End --

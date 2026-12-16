@@ -719,6 +719,7 @@ uc_uloop_timer(uc_vm_t *vm, size_t nargs)
  *
  * handle.fileno();
  * handle.handle();
+ * handle.events();
  *
  * handle.delete();
  */
@@ -727,9 +728,20 @@ typedef struct {
 	struct uloop_fd fd;
 	dev_t dev;
 	ino_t ino;
+	unsigned int events;
 	bool error_cb;
 	struct list_head list;
 } uc_uloop_handle_t;
+
+/* The IO events a descriptor can be watched for, as opposed to the mode flags
+ * which apply to a registration as a whole. */
+#ifdef ULOOP_PRIORITY
+#define UC_ULOOP_IO_EVENTS	(ULOOP_READ | ULOOP_WRITE | ULOOP_PRIORITY)
+#else
+#define UC_ULOOP_IO_EVENTS	(ULOOP_READ | ULOOP_WRITE)
+#endif
+
+#define UC_ULOOP_MODE_FLAGS	(ULOOP_EDGE_TRIGGER | ULOOP_BLOCKING | ULOOP_ERROR_CB)
 
 /* Live handles of all VMs, as they share the epoll instance of uloop. */
 static LIST_HEAD(uc_uloop_handles);
@@ -794,10 +806,12 @@ uc_uloop_handles_detach(void)
 static int
 uc_uloop_handle_fd_delete(uc_uloop_handle_t *handle)
 {
+	/* an unregistered handle is not on the global list anymore, deleting it
+	 * must not leave the instance linked in it */
+	list_del_init(&handle->list);
+
 	if (!handle->fd.registered)
 		return uloop_fd_delete(&handle->fd);
-
-	list_del_init(&handle->list);
 
 	if (!uc_uloop_handle_fd_valid(handle) ||
 	    uloop_fd_delete(&handle->fd) != 0)
@@ -822,6 +836,24 @@ uc_uloop_handle_claim(uc_uloop_handle_t *handle)
 	}
 
 	list_add_tail(&handle->list, &uc_uloop_handles);
+}
+
+/* Registers a handle for a new set of events.  A handle is on the global list
+ * only for as long as it is registered, since removing it from the event loop
+ * may free the instance once no script reference is left. */
+static int
+uc_uloop_handle_fd_add(uc_uloop_handle_t *handle, unsigned int flags)
+{
+	int ret;
+
+	list_del_init(&handle->list);
+
+	ret = uloop_fd_add(&handle->fd, flags);
+
+	if (ret == 0 && handle->fd.registered)
+		uc_uloop_handle_claim(handle);
+
+	return ret;
 }
 
 static int
@@ -890,6 +922,111 @@ uc_uloop_handle_handle(uc_vm_t *vm, size_t nargs)
 		err_return(EINVAL);
 
 	ok_return(ucv_get(ucv_resource_value_get(handle->cb.obj, 1)));
+}
+
+/**
+ * Get or set the events the handle is registered for.
+ *
+ * When called without arguments, returns the events currently watched for.
+ * When called with an event mask, the descriptor is re-armed for the given IO
+ * events and the mask valid before the call is returned.  This lets a callback
+ * which could not consume everything at once watch for what it still needs,
+ * which is how a transport keeping its own buffers, such as a {@link
+ * module:crypto.TLSSocket|TLS socket}, drives an event loop.
+ *
+ * The mode flags given when the handle was created - `ULOOP_EDGE_TRIGGER`,
+ * `ULOOP_BLOCKING` and `ULOOP_ERROR_CB` - are retained by every re-arm, only
+ * the IO events are replaced.
+ *
+ * A mask without IO events removes the descriptor from the event loop while
+ * keeping the handle instance usable, so that a later call can watch it again;
+ * this is not the same as deleting the handle.
+ *
+ * Re-arming returns `null` when the handle is no longer registered because its
+ * descriptor was closed or taken over by another handle, or when the given mask
+ * is invalid.
+ *
+ * @function module:uloop.handle#events
+ *
+ * @param {number} [events]
+ * Bitwise OR-ed flags of IO events (`ULOOP_READ`, `ULOOP_WRITE`,
+ * `ULOOP_PRIORITY`) to watch for from now on.  When omitted, the current mask
+ * is returned unchanged.
+ *
+ * @returns {number}
+ * The events the handle was registered for before the call.
+ *
+ * @example
+ * // Echo on a TLS socket, watching for whatever the socket is waiting for
+ * const handle = uloop.handle(tls, () => {
+ *     // protocol() is null until the handshake completed; handshake() then
+ *     // resumes it and null means that it still needs more IO
+ *     if (tls.protocol() == null && tls.handshake() == null)
+ *         return handle.events(tls.wanted() == "write" ? uloop.ULOOP_WRITE : uloop.ULOOP_READ);
+ *
+ *     let data = tls.read(4096);
+ *
+ *     if (data != null)
+ *         tls.write(data);
+ *
+ *     if (!tls.flush())
+ *         return handle.events(uloop.ULOOP_WRITE);
+ *
+ *     handle.events(uloop.ULOOP_READ);
+ * }, uloop.ULOOP_READ);
+ */
+static uc_value_t *
+uc_uloop_handle_events(uc_vm_t *vm, size_t nargs)
+{
+	uc_uloop_handle_t *handle = uc_fn_thisval("uloop.handle");
+	unsigned int prev, flags;
+	uint64_t f;
+	int ret;
+
+	if (!handle)
+		err_return(EINVAL);
+
+	if (!nargs)
+		ok_return(ucv_uint64_new(handle->events));
+
+	f = ucv_uint64_get(uc_fn_arg(0));
+
+	if (errno || f > (uint64_t)UINT_MAX)
+		err_return(errno ? errno : EINVAL);
+
+	if (uc_uloop_handle_is_dead(handle))
+		err_return(EBADF);
+
+	/* re-arming a descriptor which was closed through the script, or which
+	 * refers to another file now, would watch a possibly recycled one */
+	if (!uc_uloop_handle_fd_valid(handle)) {
+		uc_uloop_handle_kill(handle);
+		err_return(EBADF);
+	}
+
+	prev = handle->events;
+
+	/* libubox replaces the flags of a registration wholesale, so carry the
+	 * mode flags of this handle over into the new registration */
+	flags = ((unsigned int)f & UC_ULOOP_IO_EVENTS) | (prev & UC_ULOOP_MODE_FLAGS);
+
+	handle->events = flags;
+
+	ret = uc_uloop_handle_fd_add(handle, flags);
+
+	if (ret != 0) {
+		handle->events = prev;
+		err_return(errno);
+	}
+
+	/* a registered descriptor keeps the instance alive without a script
+	 * reference, an unregistered one is collectable again */
+	if (handle->fd.registered)
+		uc_uloop_cb_pin(&handle->cb);
+	else
+		uc_uloop_cb_unpin(&handle->cb);
+
+	ok_return(ucv_uint64_new(prev));
 }
 
 /**
@@ -1092,6 +1229,7 @@ uc_uloop_handle(uc_vm_t *vm, size_t nargs)
 	handle->fd.cb = uc_uloop_handle_cb;
 	handle->dev = st.st_dev;
 	handle->ino = st.st_ino;
+	handle->events = (unsigned int)f | ULOOP_ERROR_CB;
 	handle->error_cb = f & ULOOP_ERROR_CB;
 	INIT_LIST_HEAD(&handle->list);
 
@@ -2706,6 +2844,7 @@ static const uc_function_list_t timer_fns[] = {
 static const uc_function_list_t handle_fns[] = {
 	{ "fileno",		uc_uloop_handle_fileno },
 	{ "handle",		uc_uloop_handle_handle },
+	{ "events",		uc_uloop_handle_events },
 	{ "delete",		uc_uloop_handle_delete },
 };
 

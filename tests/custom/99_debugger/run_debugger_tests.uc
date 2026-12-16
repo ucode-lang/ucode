@@ -196,8 +196,9 @@ function run_debugger(source_code, steps, timeout_sec) {
 		// breakpoint at line 1). The quiet periods below are tuned short
 		// (150/300ms) to keep the suite fast: the server emits each verb's
 		// response as a tight burst with no deliberate pacing, so a burst
-		// settles well inside that window even under valgrind. If a slow CI
-		// host ever drops a late frame, nudge the second value up.
+		// settles well inside that window even under valgrind and in a
+		// sanitizer instrumented build. If a slow CI host ever drops a late
+		// frame, nudge the second value up.
 		for (let msg in drain_messages(conn, 150))
 			push(messages, msg);
 

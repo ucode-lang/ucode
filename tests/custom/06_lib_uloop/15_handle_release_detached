@@ -1,0 +1,101 @@
+A handle which was detached from the event loop with an empty event mask is
+not registered anymore.  Deleting such a handle still has to take it out of the
+set of tracked handles, otherwise the released instance stays linked in it and
+the next handle which walks that set walks through freed memory, which showed up
+as an endless loop when creating an unrelated handle.
+
+-- Testcase --
+{%
+	import * as uloop from 'uloop';
+	import * as socket from 'socket';
+
+	uloop.init();
+
+	let peer = socket.pair(socket.SOCK_STREAM);
+	let handle = uloop.handle(peer[0], () => null, uloop.ULOOP_READ);
+
+	// detach the descriptor, release the handle and drop the last reference
+	handle.events(0);
+	handle.delete();
+	handle = null;
+
+	// allocate in between, so that a handle left behind in the tracked set is
+	// hit by an instance reusing its memory
+	let filler = [];
+	let i = 0;
+
+	while (i++ < 64)
+		filler[i] = { number: i, text: sprintf('%064d', i), data: [i, i, i, i] };
+
+	let other = uloop.handle(peer[1], () => null, uloop.ULOOP_READ);
+
+	printf("new handle after released: %s\n", other != null);
+
+	other.delete();
+
+	// the released descriptor can be watched again afterwards
+	let again = uloop.handle(peer[0], () => null, uloop.ULOOP_READ);
+
+	printf("watched again: %s\n", again != null);
+
+	again.delete();
+	peer[0].close();
+	peer[1].close();
+
+	uloop.done();
+%}
+-- End --
+
+-- Expect stdout --
+new handle after released: true
+watched again: true
+-- End --
+
+-- Testcase --
+{%
+	import * as uloop from 'uloop';
+	import * as socket from 'socket';
+
+	uloop.init();
+
+	let pairs = [];
+	let handles = [];
+	let i = 0;
+
+	// detach and release a series of handles, then create new ones, which is
+	// only safe when nothing was left behind in the tracked set
+	while (i < 8) {
+		pairs[i] = socket.pair(socket.SOCK_STREAM);
+
+		let handle = uloop.handle(pairs[i][0], () => null, uloop.ULOOP_READ);
+
+		handle.events(0);
+		handle.delete();
+		handle = null;
+
+		i++;
+	}
+
+	i = 0;
+
+	while (i < 8) {
+		handles[i] = uloop.handle(pairs[i][1], () => null, uloop.ULOOP_READ);
+
+		i++;
+	}
+
+	printf("released: %d created: %s\n", i, handles[7] != null);
+
+	while (i-- > 0) {
+		handles[i].delete();
+		pairs[i][0].close();
+		pairs[i][1].close();
+	}
+
+	uloop.done();
+%}
+-- End --
+
+-- Expect stdout --
+released: 8 created: true
+-- End --

@@ -32,3 +32,41 @@ jobs:
           path: |
             build/scan
             tests/cram/**/*.t.err
+
+  sanitizer_testing:
+    name: Instrumented build and tests
+    runs-on: ubuntu-latest
+
+    # The same image the native checks run in.  It provides the OpenWrt host
+    # libraries and OpenSSL development files, but neither libmd nor libffi,
+    # which is why the packages behind those two modules are installed below.
+    container:
+      image: registry.gitlab.com/ynezz/openwrt-ci/native-testing:latest
+
+    env:
+      ASAN_OPTIONS: detect_leaks=1:halt_on_error=1:print_stacktrace=1
+      UBSAN_OPTIONS: halt_on_error=1:print_stacktrace=1
+
+    steps:
+      - uses: actions/checkout@v3
+
+      - name: Install module dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libmd-dev libffi-dev
+
+      # Every target is instrumented this way, the dlopen'ed modules included,
+      # which is what makes a memory error inside a module fail the test suite.
+      - name: Build with sanitizers
+        run: |
+          cmake -B build-san \
+            -DCMAKE_C_COMPILER=clang-11 \
+            -DCMAKE_BUILD_TYPE=Debug \
+            -DUNIT_TESTING=on \
+            -DBUILD_SANITIZERS=on
+          cmake --build build-san --parallel
+
+      - name: Run tests
+        run: |
+          cd build-san
+          ctest --output-on-failure

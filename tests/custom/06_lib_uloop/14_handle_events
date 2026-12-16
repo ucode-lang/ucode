@@ -1,0 +1,186 @@
+A uloop handle can be re-armed for a different set of IO events, which is what
+a transport keeping its own buffers needs in order to drive an event loop. The
+mode flags of the original registration are retained by every re-arm, a mask
+without IO events detaches the descriptor from the event loop without deleting
+the handle, and a handle whose descriptor was closed or taken over refuses to
+watch a possibly recycled descriptor.
+
+-- Testcase --
+{%
+	import * as uloop from 'uloop';
+	import * as socket from 'socket';
+
+	uloop.init();
+
+	// a socket pair is full duplex, so both interests can be tested on it
+	let peer = socket.pair(socket.SOCK_STREAM);
+	let fired = 0;
+	let reported = 0;
+	let handle = uloop.handle(peer[0], (flags) => {
+		fired++;
+		reported = flags;
+		peer[0].recv(1);
+		uloop.end();
+	}, uloop.ULOOP_READ);
+
+	let created = handle.events();
+
+	printf("created mask: %s\n", created == (uloop.ULOOP_READ | uloop.ULOOP_ERROR_CB));
+
+	let previous = handle.events(uloop.ULOOP_WRITE);
+
+	printf("previous mask: %s\n", previous == created);
+	printf("re-armed mask: %s\n", handle.events() == (uloop.ULOOP_WRITE | uloop.ULOOP_ERROR_CB));
+
+	peer[1].send('x');
+
+	uloop.timer(200, () => uloop.end());
+	uloop.run();
+
+	// the socket is readable too, but only writability is watched
+	printf("writability reported: %s %s\n", fired == 1, (reported & uloop.ULOOP_READ) == 0);
+
+	handle.events(uloop.ULOOP_READ);
+
+	peer[1].send('y');
+
+	uloop.timer(200, () => uloop.end());
+	uloop.run();
+
+	printf("readability reported: %s %s\n", fired == 2, (reported & uloop.ULOOP_READ) != 0);
+
+	let detached = handle.events(0);
+
+	printf("detached: %s %s\n", detached == (uloop.ULOOP_READ | uloop.ULOOP_ERROR_CB),
+		handle.events() == uloop.ULOOP_ERROR_CB);
+
+	peer[1].send('z');
+
+	uloop.timer(100, () => uloop.end());
+	uloop.run();
+
+	printf("unwatched: %s\n", fired == 2);
+
+	printf("invalid mask: %s %s %s\n", handle.events('x') == null, handle.events(-1) == null,
+		handle.events(1 << 32) == null);
+
+	handle.delete();
+	peer[0].close();
+	peer[1].close();
+
+	uloop.done();
+%}
+-- End --
+
+-- Expect stdout --
+created mask: true
+previous mask: true
+re-armed mask: true
+writability reported: true true
+readability reported: true true
+detached: true true
+unwatched: true
+invalid mask: true true true
+-- End --
+
+-- Testcase --
+{%
+	import * as uloop from 'uloop';
+	import * as fs from 'fs';
+
+	uloop.init();
+
+	let fds = fs.pipe();
+	let modes = uloop.ULOOP_EDGE_TRIGGER | uloop.ULOOP_BLOCKING | uloop.ULOOP_ERROR_CB;
+	let rearmed = null;
+	let handle;
+
+	handle = uloop.handle(fds[0], () => {
+		rearmed = handle.events(uloop.ULOOP_WRITE);
+		uloop.end();
+	}, uloop.ULOOP_READ | uloop.ULOOP_EDGE_TRIGGER | uloop.ULOOP_BLOCKING);
+
+	fds[1].write('x');
+	fds[1].flush();
+
+	uloop.timer(200, () => uloop.end());
+	uloop.run();
+
+	printf("mode flags kept: %s\n", handle.events() == (uloop.ULOOP_WRITE | modes));
+	printf("previous mask: %s\n", rearmed == (uloop.ULOOP_READ | modes));
+
+	handle.delete();
+	fds[0].close();
+	fds[1].close();
+
+	uloop.done();
+%}
+-- End --
+
+-- Expect stdout --
+mode flags kept: true
+previous mask: true
+-- End --
+
+-- Testcase --
+{%
+	import * as uloop from 'uloop';
+	import * as fs from 'fs';
+
+	uloop.init();
+
+	let fds = fs.pipe();
+	let handle = uloop.handle(fds[0], () => null, uloop.ULOOP_READ);
+
+	fds[0].close();
+	fds[1].close();
+
+	printf("closed descriptor refused: %s %s\n", handle.events(uloop.ULOOP_READ) == null,
+		uloop.error() != null);
+
+	// the handle stays disabled once its descriptor was recognized as gone
+	printf("refused again: %s\n", handle.events(uloop.ULOOP_READ) == null);
+
+	uloop.done();
+%}
+-- End --
+
+-- Expect stdout --
+closed descriptor refused: true true
+refused again: true
+-- End --
+
+-- Testcase --
+{%
+	import * as uloop from 'uloop';
+	import * as fs from 'fs';
+
+	uloop.init();
+
+	let fds = fs.pipe();
+	let fileno = fds[0].fileno();
+	let old = uloop.handle(fds[0], () => null, uloop.ULOOP_READ);
+
+	fds[0].close();
+	fds[1].close();
+
+	let other = fs.pipe();
+	let newer = uloop.handle(other[0], () => null, uloop.ULOOP_READ);
+
+	printf("number reused: %s\n", other[0].fileno() == fileno);
+
+	// creating a handle on the same number took the descriptor away from the old one
+	printf("taken over refused: %s\n", old.events(uloop.ULOOP_READ) == null);
+
+	newer.delete();
+	other[0].close();
+	other[1].close();
+
+	uloop.done();
+%}
+-- End --
+
+-- Expect stdout --
+number reused: true
+taken over refused: true
+-- End --

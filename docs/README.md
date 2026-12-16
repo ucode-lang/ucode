@@ -26,6 +26,8 @@ embedding API, see the [ucode manual](https://ucode-lang.org/manual/).
 
 - [core](https://ucode-lang.org/ucode/module-core.html) — the builtin
   functions available to every script.
+- [crypto](https://ucode-lang.org/ucode/module-crypto.html) — hashes, HMAC,
+  ciphers, signatures, keys, X.509 certificates and TLS.
 - [debug](https://ucode-lang.org/ucode/module-debug.html) — breakpoints,
   backtraces, memory dumps and the line-based debug protocol.
 - [digest](https://ucode-lang.org/ucode/module-digest.html) — MD2/4/5,

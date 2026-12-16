@@ -14,7 +14,10 @@ contrib/lemon
 *.so*
 tests/cram/*.t.err
 tests/cram/.venv
-examples/
+examples/*
+!examples/*.c
+!examples/*.uc
+!/examples/ffi/
 /docs/*
 !/docs/*.md
 !/docs/CNAME
@@ -36,4 +39,6 @@ examples/
 /debian/*.substvars
 /node_modules/
 /build/
+/Makefile.ci
+/openwrt-ci/
 package-lock.json
