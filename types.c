@@ -223,9 +223,7 @@ ucv_gc_mark(uc_value_t *uv)
 		ucv_gc_mark(object->proto);
 
 		for (i = 0; i < object->used; i++) {
-			if (object->nonstring)
-				ucv_gc_mark(object->entries[i].key);
-
+			ucv_gc_mark(object->entries[i].key);
 			ucv_gc_mark(object->entries[i].value);
 		}
 
@@ -1256,9 +1254,6 @@ ucv_object_find_key(uc_object_t *object, uc_value_t *key)
 	if (ucv_object_key_is_string(key))
 		return ucv_object_find(object, _ucv_string_get(&key), ucv_string_length(key), key);
 
-	if (!object->nonstring)
-		return NULL;
-
 	if (!object->index) {
 		for (n = 0; n < object->used; n++)
 			if (ucv_object_key_equal(object->entries[n].key, key))
@@ -1523,9 +1518,6 @@ ucv_object_set(uc_value_t *uv, uc_value_t *key, uc_value_t *val)
 
 		return true;
 	}
-
-	if (!ucv_object_key_is_string(key))
-		object->nonstring = true;
 
 	ucv_object_append(object, key, val);
 
@@ -1869,8 +1861,8 @@ ucv_object_string_keys_count(uc_value_t *uv)
 {
 	size_t n = 0;
 
-	if (ucv_type(uv) != UC_OBJECT || !ucv_as_object(uv)->nonstring)
-		return ucv_object_length(uv);
+	if (ucv_type(uv) != UC_OBJECT)
+		return 0;
 
 	ucv_object_foreach_uv(uv, key, val)
 		n += ucv_object_key_is_string(key);
@@ -3514,8 +3506,18 @@ ucv_to_json(uc_value_t *uv)
 	case UC_OBJECT:
 		jso = json_object_new_object();
 
-		ucv_object_foreach(uv, key, val)
-			json_object_object_add(jso, key, ucv_to_json(val));
+		if (ucv_object_is_dict(uv)) {
+			ucv_object_foreach_uv(uv, key, val) {
+				char *ks = ucv_to_string(NULL, key);
+
+				json_object_object_add(jso, ks ? ks : "", ucv_to_json(val));
+				free(ks);
+			}
+		}
+		else {
+			ucv_object_foreach(uv, key, val)
+				json_object_object_add(jso, key, ucv_to_json(val));
+		}
 
 		return jso;
 
@@ -3771,6 +3773,7 @@ ucv_to_stringbuf_formatted(uc_vm_t *vm, uc_stringbuf_t *pb, uc_value_t *uv, size
 	bool json = (pad_char != '\0');
 	bool constified = false;
 	bool pending = false;
+	bool dict;
 	uc_resource_type_t *restype;
 	uc_cfunction_t *cfunction;
 	uc_function_t *function;
@@ -3889,16 +3892,45 @@ ucv_to_stringbuf_formatted(uc_vm_t *vm, uc_stringbuf_t *pb, uc_value_t *uv, size
 		ucv_stringbuf_append(pb, "{");
 
 		i = 0;
+		dict = ucv_object_is_dict(uv);
 
 		ucv_object_foreach_uv(uv, key, val) {
-			if (!ucv_object_key_is_string(key))
+			if (!dict && !ucv_object_key_is_string(key))
 				continue;
 
 			if (i++)
 				ucv_stringbuf_append(pb, ",");
 
 			ucv_to_stringbuf_add_padding(pb, pad_char, (depth + 1) * pad_size);
-			ucv_to_string_json_encoded(pb, _ucv_string_get(&key), ucv_string_length(key), false);
+
+			if (dict) {
+				if (json) {
+					/* JSON mode: stringify the value key to a JSON string,
+					 * preserving the full byte length of string keys */
+					if (ucv_type(key) == UC_STRING) {
+						ucv_to_string_json_encoded(pb, ucv_string_get(key),
+						                           ucv_string_length(key), false);
+					}
+					else {
+						s = ucv_to_string(vm, key);
+						l = s ? strlen(s) : 0;
+						ucv_to_string_json_encoded(pb, s, l, false);
+						free(s);
+					}
+				}
+				else {
+					/* plain mode: emit the key as a computed property expression */
+					ucv_stringbuf_append(pb, "[");
+					ucv_to_stringbuf_formatted(vm, pb, key, depth + 1,
+					                           pad_char ? pad_char : '\1', pad_size);
+					ucv_stringbuf_append(pb, "]");
+				}
+			}
+			else {
+				ucv_to_string_json_encoded(pb, _ucv_string_get(&key),
+				                           ucv_string_length(key), false);
+			}
+
 			ucv_stringbuf_append(pb, ": ");
 			ucv_to_stringbuf_formatted(vm, pb, val, depth + 1, pad_char ? pad_char : '\1', pad_size);
 
@@ -4442,20 +4474,39 @@ ucv_key_to_index(uc_value_t *val)
 	return INT64_MIN;
 }
 
+/* Store `val` under the raw key `key`, borrowing key and consuming val on
+ * success only. Unlike ucv_object_store(), the key is neither converted to a
+ * string nor copied: dicts use the value itself, including a null key. */
+static bool
+ucv_object_put_key_raw(uc_value_t *uv, uc_value_t *key, uc_value_t *val)
+{
+	uc_value_t *k = ucv_get(key);
+
+	if (ucv_object_set(uv, k, val))
+		return true;
+
+	ucv_put(k);
+	ucv_put(val);
+
+	return false;
+}
+
 /*
  * Raw key lookup: array index, resource type-proto, object prototype chain.
  * Sets *found and returns the located value (or NULL). Does NOT resolve
  * upvalue references and does NOT dispatch __get__ — those are layered on by
- * the aware ucv_key_get().
+ * the aware ucv_key_get(). Dicts look up the value key itself, while regular
+ * objects convert the key to a string as before.
  */
 static uc_value_t *
 ucv_key_get_raw(uc_vm_t *vm, uc_value_t *scope, uc_value_t *key, bool *found)
 {
-	uc_value_t *o, *v = NULL, *inst_proto, *kv;
-	const char *k;
-	char *copy;
+	uc_value_t *o, *v = NULL, *inst_proto, *kv = NULL;
+	const char *k = NULL;
+	char *copy = NULL;
 	int64_t idx;
-	size_t len;
+	size_t len = 0;
+	bool dict;
 
 	*found = false;
 
@@ -4471,51 +4522,66 @@ ucv_key_get_raw(uc_vm_t *vm, uc_value_t *scope, uc_value_t *key, bool *found)
 		}
 	}
 
-	if (!*found) {
+	dict = ucv_object_is_dict(scope);
+
+	/* a dict looks up the value key itself before any string conversion */
+	if (!*found && dict)
+		v = ucv_object_lookup(scope, key, found);
+
+	/* Check resource type prototype first */
+	if (!*found && ucv_type(scope) == UC_RESOURCE) {
+		uc_value_t *uv = scope;
+
 		k = ucv_key_bytes(vm, &key, &len, &copy);
 		kv = copy ? NULL : key;
 
-		/* Check resource type prototype first */
-		if (ucv_type(scope) == UC_RESOURCE) {
-			uc_value_t *uv = scope;
+		if (uv->ext_flag) {
+			uc_resource_ext_t *ext = (uc_resource_ext_t *)scope;
 
-			if (uv->ext_flag) {
-				uc_resource_ext_t *ext = (uc_resource_ext_t *)scope;
+			/* Check instance-specific proto first (set via
+			 * ucv_resource_new_prototyped); returns NULL for resources
+			 * without an instance proto. */
+			if ((inst_proto = ucv_resource_proto_get(scope)) != NULL) {
+				v = ucv_object_lookup_key(inst_proto, k, len, kv, found);
+			}
 
-				/* Check instance-specific proto first (set via
-				 * ucv_resource_new_prototyped); returns NULL for resources
-				 * without an instance proto. */
-				if ((inst_proto = ucv_resource_proto_get(scope)) != NULL) {
-					v = ucv_object_lookup_key(inst_proto, k, len, kv, found);
-				}
-
-				/* Then fall back to type prototype */
-				if (!*found && ext->type && ext->type->proto) {
-					v = ucv_object_lookup_key(ext->type->proto, k, len, kv, found);
-				}
-			} else {
-				uc_resource_t *res = ucv_as_resource(scope);
-				if (res->type && res->type->proto) {
-					v = ucv_object_lookup_key(res->type->proto, k, len, kv, found);
-				}
+			/* Then fall back to type prototype */
+			if (!*found && ext->type && ext->type->proto) {
+				v = ucv_object_lookup_key(ext->type->proto, k, len, kv, found);
+			}
+		} else {
+			uc_resource_t *res = ucv_as_resource(scope);
+			if (res->type && res->type->proto) {
+				v = ucv_object_lookup_key(res->type->proto, k, len, kv, found);
 			}
 		}
+	}
 
-		/* Then check object prototype chain */
-		if (!*found) {
-			for (o = scope; o; o = ucv_prototype_get(o)) {
-				if (ucv_type(o) != UC_OBJECT)
-					continue;
+	/* Then check object prototype chain. A dict already checked its own keys,
+	 * so continue at its prototype; a regular object starts at itself. */
+	if (!*found) {
+		for (o = dict ? ucv_prototype_get(scope) : scope;
+		     o; o = ucv_prototype_get(o)) {
+			if (ucv_type(o) != UC_OBJECT)
+				continue;
+
+			if (ucv_object_is_dict(o)) {
+				v = ucv_object_lookup(o, key, found);
+			} else {
+				if (!k) {
+					k = ucv_key_bytes(vm, &key, &len, &copy);
+					kv = copy ? NULL : key;
+				}
 
 				v = ucv_object_lookup_key(o, k, len, kv, found);
-
-				if (*found)
-					break;
 			}
-		}
 
-		free(copy);
+			if (*found)
+				break;
+		}
 	}
+
+	free(copy);
 
 	return v;
 }
@@ -4704,7 +4770,11 @@ ucv_key_get(uc_vm_t *vm, uc_value_t *scope, uc_value_t *key)
 	uc_value_t *meta, *val;
 	bool found;
 
-	if (!scope || !key)
+	if (!scope)
+		return NULL;
+
+	/* a dict key may be null, unlike a regular object property key */
+	if (!ucv_object_is_dict(scope) && !key)
 		return NULL;
 
 	val = ucv_key_get_raw(vm, scope, key, &found);
@@ -4739,9 +4809,14 @@ ucv_key_set(uc_vm_t *vm, uc_value_t *scope, uc_value_t *key, uc_value_t *val)
 {
 	uc_value_t *meta = NULL;
 	int64_t idx;
+	bool found;
 
-	/* only a null key is invalid, a null value stores null */
-	if (!scope || !key)
+	if (!scope)
+		return NULL;
+
+	/* a dict key may be null, unlike a regular object property key; a null
+	 * value stores null either way */
+	if (!ucv_object_is_dict(scope) && !key)
 		return NULL;
 
 	switch (ucv_type(scope)) {
@@ -4771,8 +4846,15 @@ ucv_key_set(uc_vm_t *vm, uc_value_t *scope, uc_value_t *key, uc_value_t *val)
 		break;
 
 	case UC_OBJECT:
-		if (ucv_object_has_key(vm, scope, key))
+		if (ucv_object_is_dict(scope)) {
+			/* dict keys keep their value semantics, including null keys; use
+			 * the found flag because a stored null value is a null pointer */
+			ucv_object_lookup(scope, key, &found);
+			if (found)
+				return ucv_object_put_key_raw(scope, key, ucv_get(val)) ? ucv_get(val) : NULL;
+		} else if (ucv_object_has_key(vm, scope, key)) {
 			return ucv_object_put_key(vm, scope, key, ucv_get(val)) ? ucv_get(val) : NULL;
+		}
 
 		break;
 
@@ -4804,6 +4886,9 @@ ucv_key_set(uc_vm_t *vm, uc_value_t *scope, uc_value_t *key, uc_value_t *val)
 	}
 
 	/* without a __set__ in effect, the value ends up as own key */
+	if (ucv_object_is_dict(scope))
+		return ucv_object_put_key_raw(scope, key, ucv_get(val)) ? ucv_get(val) : NULL;
+
 	return ucv_object_put_key(vm, scope, key, ucv_get(val)) ? ucv_get(val) : NULL;
 }
 
@@ -4811,17 +4896,27 @@ bool
 ucv_key_delete(uc_vm_t *vm, uc_value_t *scope, uc_value_t *key)
 {
 	uc_value_t *meta, *rv;
-	bool deleted, refused;
+	bool deleted, refused, found;
 
-	if (!scope || !key)
+	if (!scope)
+		return false;
+
+	/* a dict key may be null, unlike a regular object property key */
+	if (!ucv_object_is_dict(scope) && !key)
 		return false;
 
 	refused = false;
 
 	switch (ucv_type(scope)) {
 	case UC_OBJECT:
-		if (ucv_object_has_key(vm, scope, key))
+		if (ucv_object_is_dict(scope)) {
+			/* a stored null value is a null pointer, check found instead */
+			ucv_object_lookup(scope, key, &found);
+			if (found)
+				return ucv_object_unset(scope, key);
+		} else if (ucv_object_has_key(vm, scope, key)) {
 			return ucv_object_del_key(vm, scope, key);
+		}
 
 		break;
 
@@ -4882,6 +4977,9 @@ ucv_key_delete(uc_vm_t *vm, uc_value_t *scope, uc_value_t *key)
 		}
 	}
 
+	if (ucv_object_is_dict(scope))
+		return ucv_object_unset(scope, key);
+
 	return ucv_object_del_key(vm, scope, key);
 }
 
@@ -4899,7 +4997,11 @@ ucv_key_rawget(uc_vm_t *vm, uc_value_t *scope, uc_value_t *key)
 	uc_value_t *val;
 	bool found;
 
-	if (!scope || !key)
+	if (!scope)
+		return NULL;
+
+	/* dict keys may be null and are looked up by value */
+	if (!ucv_object_is_dict(scope) && !key)
 		return NULL;
 
 	val = ucv_key_get_raw(vm, scope, key, &found);
@@ -4910,7 +5012,10 @@ ucv_key_rawget(uc_vm_t *vm, uc_value_t *scope, uc_value_t *key)
 uc_value_t *
 ucv_key_rawset(uc_vm_t *vm, uc_value_t *scope, uc_value_t *key, uc_value_t *val)
 {
-	if (!scope || !key)
+	if (!scope)
+		return NULL;
+
+	if (!ucv_object_is_dict(scope) && !key)
 		return NULL;
 
 	switch (ucv_type(scope)) {
@@ -4918,6 +5023,9 @@ ucv_key_rawset(uc_vm_t *vm, uc_value_t *scope, uc_value_t *key, uc_value_t *val)
 		return ucv_array_set_key(scope, key, ucv_get(val)) ? ucv_get(val) : NULL;
 
 	case UC_OBJECT:
+		if (ucv_object_is_dict(scope))
+			return ucv_object_put_key_raw(scope, key, ucv_get(val)) ? ucv_get(val) : NULL;
+
 		return ucv_object_put_key(vm, scope, key, ucv_get(val)) ? ucv_get(val) : NULL;
 
 	default:
@@ -4928,10 +5036,37 @@ ucv_key_rawset(uc_vm_t *vm, uc_value_t *scope, uc_value_t *key, uc_value_t *val)
 bool
 ucv_key_rawdelete(uc_vm_t *vm, uc_value_t *scope, uc_value_t *key)
 {
-	if (!scope || !key)
+	if (!scope)
 		return false;
 
+	if (!ucv_object_is_dict(scope) && !key)
+		return false;
+
+	if (ucv_object_is_dict(scope))
+		return ucv_object_unset(scope, key);
+
 	return ucv_object_del_key(vm, scope, key);
+}
+
+/*
+ * Dict (value-key object) implementation
+ *
+ * A dict reuses the object entry storage, which already compares string keys
+ * by their bytes and non-string keys by value or pointer; the `dict` flag
+ * tells property access, iteration and formatting to keep the key values
+ * instead of converting them to strings. The aware ucv_key_*() accessors
+ * dispatch __get__ / __set__ / __delete__ from the prototype chain for dict
+ * scopes just as they do for regular objects.
+ */
+
+uc_value_t *
+ucv_object_dict_new(uc_vm_t *vm)
+{
+	uc_value_t *dict = ucv_object_new(vm);
+
+	ucv_as_object(dict)->dict = true;
+
+	return dict;
 }
 
 /* The registry holds the closure that uc_vm_execute() runs, so that a later

@@ -435,7 +435,9 @@ uc_length(uc_vm_t *vm, size_t nargs)
 
 	switch (ucv_type(arg)) {
 	case UC_OBJECT:
-		return ucv_int64_new(ucv_object_string_keys_count(arg));
+		return ucv_int64_new(ucv_object_is_dict(arg)
+			? ucv_object_length(arg)
+			: ucv_object_string_keys_count(arg));
 
 	case UC_ARRAY:
 		return ucv_int64_new(ucv_array_length(arg));
@@ -958,6 +960,92 @@ uc_die(uc_vm_t *vm, size_t nargs)
 }
 
 /**
+ * Create a dictionary object with arbitrary value keys.
+ *
+ * Unlike regular objects which are limited to string keys, dictionary objects
+ * allow any ucode value as a key. Key uniqueness follows the same semantics as
+ * the {@link module:core#uniq|uniq()} function:
+ *
+ *  - Scalar values (null, boolean, integer, double, string): compared by value
+ *  - Non-scalar values (arrays, objects, resources, closures): compared by
+ *    reference (pointer equality)
+ *  - NaN doubles are treated as equal
+ *
+ * If an existing object, dict or array is passed as argument, its entries
+ * are copied into the new dictionary:
+ *
+ *  - Objects: string keys become string-value keys in the dict
+ *  - Dicts: value keys are copied as-is
+ *  - Arrays: numeric indices become integer-value keys
+ *
+ * @function module:core#dict
+ *
+ * @param {?*} [src=null]
+ * An optional source object, dict, or array to initialize from.
+ *
+ * @returns {Object}
+ * A new dictionary object.
+ *
+ * @example
+ * let d = dict();
+ * d[true] = "yes";
+ * d[false] = "no";
+ * d[42] = "answer";
+ * d["foo"] = "bar";
+ *
+ * // keys() returns actual key values
+ * keys(d);  // [true, false, 42, "foo"]
+ *
+ * // initialize from an existing object
+ * let d2 = dict({ a: 1, b: 2 });
+ * d2["a"];  // 1
+ *
+ * // spread dict into regular object (keys converted to strings)
+ * let obj = { ...d };
+ */
+static void
+uc_dict_set_raw(uc_value_t *dict, uc_value_t *key, uc_value_t *val)
+{
+	uc_value_t *k = ucv_get(key);
+	uc_value_t *v = ucv_get(val);
+
+	if (!ucv_object_set(dict, k, v)) {
+		ucv_put(k);
+		ucv_put(v);
+	}
+}
+
+static uc_value_t *
+uc_dict(uc_vm_t *vm, size_t nargs)
+{
+	uc_value_t *src = uc_fn_arg(0);
+	uc_value_t *dict = ucv_object_dict_new(vm);
+	size_t i;
+
+	if (src) {
+		if (ucv_object_is_dict(src)) {
+			ucv_object_foreach_uv(src, key, val)
+				uc_dict_set_raw(dict, key, val);
+		}
+		else if (ucv_type(src) == UC_OBJECT) {
+			ucv_object_foreach_uv(src, key, val)
+				if (ucv_type(key) == UC_STRING)
+					uc_dict_set_raw(dict, key, val);
+		}
+		else if (ucv_type(src) == UC_ARRAY) {
+			for (i = 0; i < ucv_array_length(src); i++) {
+				uc_value_t *key = ucv_int64_new((int64_t)i);
+
+				uc_dict_set_raw(dict, key, ucv_array_get(src, i));
+				ucv_put(key);
+			}
+		}
+	}
+
+	return dict;
+}
+
+/**
  * Check whether the given key exists within the given object value.
  *
  * Returns `true` if the given key is present within the object passed as the
@@ -990,12 +1078,18 @@ uc_exists(uc_vm_t *vm, size_t nargs)
 	if (ucv_type(obj) != UC_OBJECT)
 		return ucv_boolean_new(false);
 
-	k = uc_cast_string(vm, &key, &freeable);
+	if (ucv_object_is_dict(obj)) {
+		/* raw own-key lookup with value-key semantics, like the object path */
+		ucv_object_lookup(obj, key, &found);
+	}
+	else {
+		k = uc_cast_string(vm, &key, &freeable);
 
-	ucv_object_lookup_bytes(obj, k, freeable ? strlen(k) : ucv_string_length(key), &found);
+		ucv_object_lookup_bytes(obj, k, freeable ? strlen(k) : ucv_string_length(key), &found);
 
-	if (freeable)
-		free(k);
+		if (freeable)
+			free(k);
+	}
 
 	return ucv_boolean_new(found);
 }
@@ -1377,7 +1471,7 @@ uc_keys(uc_vm_t *vm, size_t nargs)
 	arr = ucv_array_new(vm);
 
 	ucv_object_foreach_uv(obj, key, val)
-		if (ucv_type(key) == UC_STRING)
+		if (ucv_object_is_dict(obj) || ucv_type(key) == UC_STRING)
 			ucv_array_push(arr, ucv_get(key));
 
 	return arr;
@@ -1583,7 +1677,9 @@ uc_ord(uc_vm_t *vm, size_t nargs)
  * Query the type of the given value.
  *
  * Returns the type of the given value as a string which might be one of
- * `"function"`, `"object"`, `"array"`, `"double"`, `"int"`, or `"bool"`.
+ * `"function"`, `"dict"`, `"object"`, `"array"`, `"double"`, `"int"`, or
+ * `"bool"`. Dictionary objects created with `dict()` report `"dict"`, while
+ * regular objects report `"object"`.
  *
  * Returns `null` when no value or `null` is passed.
  *
@@ -1613,6 +1709,9 @@ uc_type(uc_vm_t *vm, size_t nargs)
 
 	case UC_NULL:
 		return NULL;
+
+	case UC_OBJECT:
+		return ucv_string_new(ucv_object_is_dict(v) ? "dict" : "object");
 
 	default:
 		return ucv_string_new(ucv_typename(v));
@@ -2408,9 +2507,9 @@ uc_values(uc_vm_t *vm, size_t nargs)
 
 	arr = ucv_array_new(vm);
 
-	ucv_object_foreach(obj, key, val) {
-		(void)key;
-		ucv_array_push(arr, ucv_get(val));
+	ucv_object_foreach_uv(obj, key, val) {
+		if (ucv_object_is_dict(obj) || ucv_type(key) == UC_STRING)
+			ucv_array_push(arr, ucv_get(val));
 	}
 
 	return arr;
@@ -6708,6 +6807,7 @@ const uc_function_list_t uc_stdlib_functions[] = {
 	[UC_FN_SIGNAL    ] = { "signal",    uc_signal },
 	[UC_FN_STRFTIME  ] = { "strftime",  uc_strftime },
 	[UC_FN_STRPTIME  ] = { "strptime",  uc_strptime },
+	[UC_FN_DICT      ] = { "dict",      uc_dict },
 };
 
 

@@ -141,7 +141,11 @@ typedef struct uc_object_iterator uc_object_iterator_t;
 
 /* The entries are in insertion order; `used` counts them with the deleted
  * ones, `count` without. Objects with many keys also have a hash index of
- * `mask` + 1 slots that hold entry positions plus one. */
+ * `mask` + 1 slots that hold entry positions plus one.
+ *
+ * A `dict` is an object which exposes value keys to scripts: keys are not
+ * converted to strings, `keys()`, `for-in` and stringification use the key
+ * values directly and prototype lookups preserve their type. */
 typedef struct {
 	uc_value_t header;
 	uc_weakref_t ref;
@@ -151,7 +155,7 @@ typedef struct {
 	uint32_t count;
 	uint32_t used;
 	uint32_t size : 31;
-	uint32_t nonstring : 1;
+	uint32_t dict : 1;
 	uint32_t mask;
 	uc_object_iterator_t *iterators;
 } uc_object_t;
@@ -410,6 +414,15 @@ bool ucv_object_iterator_next(uc_value_t *, uc_value_t **, uc_value_t **);
 	     iterp##key; iterp##key = NULL)								\
 		for (uc_value_t *key = NULL, *val = NULL;					\
 		     uc_object_iterator_next(iterp##key, &key, &val); )
+
+/* Dicts are objects with arbitrary value keys, iterated by ucv_object_foreach_uv(). */
+static inline bool
+ucv_object_is_dict(uc_value_t *uv)
+{
+	return (ucv_type(uv) == UC_OBJECT && ((uc_object_t *)uv)->dict);
+}
+
+uc_value_t *ucv_object_dict_new(uc_vm_t *);
 
 uc_value_t *ucv_cfunction_new(const char *, uc_cfn_ptr_t);
 

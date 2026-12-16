@@ -3251,18 +3251,40 @@ uc_vm_insn_mobj(uc_vm_t *vm, uc_vm_insn_t insn)
 	switch (ucv_type(src)) {
 	case UC_OBJECT:
 		; /* a label can only be part of a statement and a declaration is not a statement */
-		ucv_object_foreach_uv(src, key, val)
-			if (ucv_type(key) == UC_STRING)
-				ucv_object_set(dst, ucv_get(key), ucv_get(val));
+		ucv_object_foreach_uv(src, key, val) {
+			if (!ucv_object_is_dict(src) && ucv_type(key) != UC_STRING)
+				continue;
+
+			/* rawset() stores dict keys by value and converts a dict key to a
+			 * string when spreading into a regular object; a null dict key is
+			 * not accepted as a regular object property key, convert it first */
+			if (key == NULL && !ucv_object_is_dict(dst)) {
+				uc_value_t *k = ucv_string_new("null");
+
+				ucv_put(ucv_key_rawset(vm, dst, k, val));
+				ucv_put(k);
+			}
+			else {
+				ucv_put(ucv_key_rawset(vm, dst, key, val));
+			}
+		}
 
 		ucv_put(src);
 		break;
 
 	case UC_ARRAY:
 		for (i = 0; i < ucv_array_length(src); i++) {
-			xasprintf(&s, "%zu", i);
-			ucv_object_add(dst, s, ucv_get(ucv_array_get(src, i)));
-			free(s);
+			if (ucv_object_is_dict(dst)) {
+				uc_value_t *key = ucv_int64_new((int64_t)i);
+
+				ucv_put(ucv_key_rawset(vm, dst, key, ucv_array_get(src, i)));
+				ucv_put(key);
+			}
+			else {
+				xasprintf(&s, "%zu", i);
+				ucv_object_add(dst, s, ucv_get(ucv_array_get(src, i)));
+				free(s);
+			}
 		}
 
 		ucv_put(src);
@@ -3430,11 +3452,20 @@ uc_vm_key_exists(uc_value_t *scope, uc_value_t *key)
 	uc_value_t *o;
 	bool found = false;
 
-	if (ucv_type(key) != UC_STRING)
-		return false;
+	for (o = scope; o != NULL && !found; o = ucv_prototype_get(o)) {
+		if (ucv_type(o) != UC_OBJECT)
+			continue;
 
-	for (o = scope; o != NULL && !found; o = ucv_prototype_get(o))
-		ucv_object_lookup_bytes(o, ucv_string_get(key), ucv_string_length(key), &found);
+		if (ucv_object_is_dict(o)) {
+			/* dict keys are values, match them by value-key semantics */
+			ucv_object_lookup(o, key, &found);
+		}
+		else if (ucv_type(key) == UC_STRING) {
+			/* regular object keys are strings, anything else cannot match */
+			ucv_object_lookup_bytes(o, ucv_string_get(key),
+			                        ucv_string_length(key), &found);
+		}
+	}
 
 	return found;
 }
@@ -3611,6 +3642,7 @@ uc_vm_object_iterator_next(uc_vm_t *vm, uc_vm_insn_t insn,
 	uc_object_iterator_t *iter;
 	uc_value_t *key, *val;
 	char *str;
+	bool has_next;
 
 	if (!res) {
 		/* object is empty */
@@ -3636,8 +3668,14 @@ uc_vm_object_iterator_next(uc_vm_t *vm, uc_vm_insn_t insn,
 		return false;
 	}
 
-	/* no next key */
-	if (!uc_object_iterator_next_string(iter, &key, &str, &val)) {
+	/* no next key: dicts yield their value keys, regular objects their
+	 * string keys only */
+	if (ucv_object_is_dict(v))
+		has_next = uc_object_iterator_next(iter, &key, &val);
+	else
+		has_next = uc_object_iterator_next_string(iter, &key, &str, &val);
+
+	if (!has_next) {
 		if (!k)
 			ucv_put(&res->header);
 
