@@ -2087,19 +2087,19 @@ printbuf_truncate(uc_stringbuf_t *sb, size_t off, size_t maxcols, bool tail)
 			s += utf8_sequence_length(s);
 		}
 
-		size_t keeplen = (sb->buf + sb->bpos) - s;
-		size_t trunclen = s - (sb->buf + off);
+		size_t keepoff = s - sb->buf;
+		size_t keeplen = sb->bpos - keepoff;
+		size_t trunclen = keepoff - off;
 		size_t elliplen = sizeof("…") - 1;
 
 		/* Reserve enough additional space for ellipsis mb sequence. */
 		if (trunclen < elliplen)
 			printbuf_memset(sb, -1, ' ', elliplen - trunclen);
 
-		memmove(sb->buf + off + elliplen, s, keeplen);
+		memmove(sb->buf + off + elliplen, sb->buf + keepoff, keeplen);
 		memcpy(sb->buf + off, "…", elliplen);
 
-		sb->bpos += elliplen;
-		sb->bpos -= trunclen;
+		sb->bpos = off + elliplen + keeplen;
 		sb->buf[sb->bpos] = 0;
 
 		return maxcols;
