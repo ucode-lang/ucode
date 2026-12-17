@@ -1,0 +1,62 @@
+The parser of a task message lives across iterations of the event loop and
+keeps the arrays and objects of an unfinished message away from the
+collector. The task writes one message in two parts to the pipe, and the
+main process collects in between: the collection must not free the parts
+that the parser holds.
+
+-- Platform --
+Linux
+-- End --
+
+-- Testcase --
+{%
+	import * as uloop from 'uloop';
+	import * as fs from 'fs';
+	import * as struct from 'struct';
+
+	uloop.init();
+
+	let parent_fds = fs.lsdir('/proc/self/fd');
+	let collect;
+
+	collect = uloop.timer(0, () => { gc(); collect.set(0); });
+	uloop.timer(5000, () => uloop.end());
+
+	uloop.task(
+		(pipe) => {
+			let json = sprintf("%J", { list: [ 1, { name: "item-number-1" }, [ "second-item" ] ], tail: { key: "value-of-tail" } });
+			let header_size = length(struct.pack('N', 0));
+			let msg = struct.pack('N*', length(json) + header_size, json);
+			let half = length(msg) / 2;
+
+			for (let fd in fs.lsdir('/proc/self/fd')) {
+				if (index(parent_fds, fd) >= 0)
+					continue;
+
+				// the write end of the output pipe is the one new descriptor with O_WRONLY
+				if (!match(fs.readfile(`/proc/self/fdinfo/${fd}`), /flags:\t[0-7]*1\n/))
+					continue;
+
+				let out = fs.fdopen(+fd, 'w');
+
+				out.write(substr(msg, 0, half));
+				out.flush();
+				sleep(200);
+				out.write(substr(msg, half));
+				out.flush();
+			}
+		},
+		(msg) => {
+			printf("%J\n", msg);
+			uloop.end();
+		}
+	);
+
+	uloop.run();
+	uloop.done();
+%}
+-- End --
+
+-- Expect stdout --
+{ "list": [ 1, { "name": "item-number-1" }, [ "second-item" ] ], "tail": { "key": "value-of-tail" } }
+-- End --

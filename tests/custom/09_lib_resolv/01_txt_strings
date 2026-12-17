@@ -1,0 +1,106 @@
+Test that `query()` joins the strings of a TXT record with one space
+between two strings, and that `txt_as_array` returns them one by one. A
+task answers the queries on a local UDP socket, so the test needs no
+network.
+
+-- Testcase --
+{%
+	import * as resolv from 'resolv';
+	import * as socket from 'socket';
+
+	let uloop;
+
+	try {
+		uloop = require('uloop');
+	}
+	catch (e) {
+		exit(77);
+	}
+
+	function txt_record(...strings) {
+		let rdata = join('', map(strings, s => chr(length(s)) + s));
+
+		// name pointer to the question, type TXT, class IN, TTL 60
+		return "\xc0\x0c" + chr(0, 16, 0, 1, 0, 0, 0, 60, 0, length(rdata)) + rdata;
+	}
+
+	function reply(query) {
+		let question_end = 12;
+
+		while (ord(query, question_end))
+			question_end += ord(query, question_end) + 1;
+
+		// ID of the query, a response without error, 1 question, 3 answers
+		return substr(query, 0, 2) + chr(0x81, 0x80, 0, 1, 0, 3, 0, 0, 0, 0) +
+			substr(query, 12, question_end + 5 - 12) +
+			txt_record("hello", "world") +
+			txt_record("single") +
+			txt_record("", "a", "", "b");
+	}
+
+	let server = socket.create(socket.AF_INET, socket.SOCK_DGRAM);
+
+	server.bind("127.0.0.1", 0);
+
+	function serve() {
+		for (let i = 0; i < 2; i++) {
+			if (!socket.poll(5000, server)[0][1])
+				return;
+
+			let client = {};
+			let query = server.recv(512, 0, client);
+
+			server.send(reply(query), 0, client);
+		}
+	}
+
+	uloop.init();
+	uloop.task(serve, () => uloop.end());
+
+	let options = {
+		type: 'TXT',
+		nameserver: `127.0.0.1#${server.sockname().port}`,
+		timeout: 5000,
+		retries: 1,
+		edns_maxsize: 0
+	};
+
+	printf("%.J\n", resolv.query('example.org', options));
+	printf("%.J\n", resolv.query('example.org', { ...options, txt_as_array: true }));
+
+	uloop.timer(5000, () => uloop.end());
+	uloop.run();
+	uloop.done();
+%}
+-- End --
+
+-- Expect stdout --
+{
+	"example.org": {
+		"TXT": [
+			"hello world",
+			"single",
+			" a  b"
+		]
+	}
+}
+{
+	"example.org": {
+		"TXT": [
+			[
+				"hello",
+				"world"
+			],
+			[
+				"single"
+			],
+			[
+				"",
+				"a",
+				"",
+				"b"
+			]
+		]
+	}
+}
+-- End --

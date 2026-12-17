@@ -16,6 +16,7 @@
 
 #include <assert.h>
 #include <math.h>
+#include <inttypes.h>
 #include <errno.h>
 #include <limits.h>
 #include <stddef.h>
@@ -781,7 +782,7 @@ void uc_vm_free(uc_vm_t *vm)
 	uc_vector_clear(&vm->stack);
 	uc_vector_clear(&vm->callframes);
 
-	printbuf_free(vm->strbuf);
+	uc_stringbuf_free(vm->strbuf);
 
 	ucv_freeall(vm);
 
@@ -902,15 +903,15 @@ static char *
 uc_vm_format_val(uc_vm_t *vm, uc_value_t *val)
 {
 	if (!vm->strbuf)
-		vm->strbuf = xprintbuf_new();
+		vm->strbuf = uc_stringbuf_new();
 	else
-		printbuf_reset(vm->strbuf);
+		uc_stringbuf_reset(vm->strbuf);
 
 	ucv_to_stringbuf(NULL, vm->strbuf, val, true);
 
-	if (printbuf_length(vm->strbuf) >= 64) {
-		printbuf_memset(vm->strbuf, 60, '.', 3);
-		printbuf_memset(vm->strbuf, 63, 0, 1);
+	if (uc_stringbuf_length(vm->strbuf) >= 64) {
+		uc_stringbuf_memset(vm->strbuf, 60, '.', 3);
+		uc_stringbuf_memset(vm->strbuf, 63, 0, 1);
 	}
 
 	return vm->strbuf->buf;
@@ -1511,11 +1512,11 @@ uc_dump_insn(uc_vm_t *vm, uint8_t *pos, uc_vm_insn_t insn)
 	source = uc_vm_frame_source(frame);
 
 	if (last_srcpos == 0 || last_source != source || srcpos != last_srcpos) {
-		buf = xprintbuf_new();
+		buf = uc_stringbuf_new();
 
 		uc_source_context_format(buf, source, srcpos, true);
-		fwrite(buf->buf, 1, printbuf_length(buf), stderr);
-		printbuf_free(buf);
+		fwrite(buf->buf, 1, uc_stringbuf_length(buf), stderr);
+		uc_stringbuf_free(buf);
 
 		last_source = source;
 		last_srcpos = srcpos;
@@ -4600,12 +4601,12 @@ uc_vm_execute(uc_vm_t *vm, uc_program_t *program, uc_value_t **retval)
 	uc_vm_run_begin(closure, !kept);
 
 	if (vm->trace) {
-		buf = xprintbuf_new();
+		buf = uc_stringbuf_new();
 
 		uc_source_context_format(buf, uc_vm_frame_source(frame), 0, true);
 
-		fwrite(buf->buf, 1, printbuf_length(buf), stderr);
-		printbuf_free(buf);
+		fwrite(buf->buf, 1, uc_stringbuf_length(buf), stderr);
+		uc_stringbuf_free(buf);
 
 		uc_vm_frame_dump(vm, frame);
 	}

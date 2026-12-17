@@ -3844,7 +3844,7 @@ uc_ctype_tostring(uc_vm_t *vm, size_t nargs)
 			}
 			else if (clen != CTSIZE_INVALID && ctt->size > 0)
 			{
-				ucv_stringbuf_printf(sb, " (len=%zu)", clen / ctt->size);
+				ucv_stringbuf_printf(sb, " (len=%zu)", (size_t)(clen / ctt->size));
 			}
 		}
 		break;

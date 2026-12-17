@@ -64,3 +64,27 @@ Returns `null` if the input is not an array value.
 	null
 ]
 -- End --
+
+
+NaN values with different signs count as equal, as do 0.0 and -0.0,
+independent of the number of items.
+
+-- Testcase --
+{%
+	for (let n in [ 0, 10, 1000 ]) {
+		let items = [];
+
+		for (let i = 1; i <= n; i++)
+			push(items, i);
+
+		push(items, 0.0, -0.0, NaN, -NaN);
+		print(slice(uniq(items), n), "\n");
+	}
+%}
+-- End --
+
+-- Expect stdout --
+[ 0.0, "NaN" ]
+[ 0.0, "NaN" ]
+[ 0.0, "NaN" ]
+-- End --

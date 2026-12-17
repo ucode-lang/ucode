@@ -30,7 +30,7 @@
 #include "ucode/source.h"
 #include "ucode/program.h"
 
-#include "ucode/internal/json-c-compat.h"
+#include "ucode/json.h"
 
 #ifdef __GLIBC__
 # define POSIXLY_CORRECT_FLAG "+"
@@ -294,11 +294,11 @@ compile(uc_vm_t *vm, uc_source_t *src, FILE *precompile, const compile_opts_t *o
 				fwrite(ucv_string_get(res), ucv_string_length(res), 1, stdout);
 			}
 			else {
-				uc_stringbuf_t *pb = xprintbuf_new();
+				uc_stringbuf_t *pb = uc_stringbuf_new();
 
 				ucv_to_stringbuf_formatted(vm, pb, res, 0, '\t', 1);
-				fwrite(pb->buf, pb->bpos, 1, stdout);
-				printbuf_free(pb);
+				fwrite(pb->buf, uc_stringbuf_length(pb), 1, stdout);
+				uc_stringbuf_free(pb);
 			}
 		}
 
@@ -456,13 +456,22 @@ parse_compile_flags(char *opt, char **interp, uc_search_path_t *dynlink_list,
 	}
 }
 
+static void
+parse_define_object(uc_value_t *globals, uc_value_t *obj)
+{
+	ucv_object_foreach(obj, key, val)
+		ucv_object_add(globals, key, ucv_get(val));
+
+	ucv_put(obj);
+}
+
 static bool
 parse_define_file(char *opt, uc_value_t *globals)
 {
-	enum json_tokener_error err = json_tokener_continue;
+	uc_json_error_t err = UC_JSON_CONTINUE;
 	char buf[128], *name = NULL, *p;
-	struct json_tokener *tok;
-	json_object *jso = NULL;
+	uc_json_parser_t *parser;
+	uc_value_t *val = NULL;
 	size_t rlen;
 	FILE *fp;
 
@@ -496,7 +505,7 @@ parse_define_file(char *opt, uc_value_t *globals)
 		return true;
 	}
 
-	tok = xjs_new_tokener();
+	parser = uc_json_parser_new(NULL);
 
 	while (true) {
 		rlen = fread(buf, 1, sizeof(buf), fp);
@@ -504,35 +513,30 @@ parse_define_file(char *opt, uc_value_t *globals)
 		if (rlen == 0)
 			break;
 
-		jso = json_tokener_parse_ex(tok, buf, rlen);
-		err = json_tokener_get_error(tok);
+		val = uc_json_parse(parser, buf, rlen);
+		err = uc_json_parser_error(parser);
 
-		if (err != json_tokener_continue)
+		if (err != UC_JSON_CONTINUE)
 			break;
 	}
 
-	json_tokener_free(tok);
+	uc_json_parser_free(parser);
 	fclose(fp);
 
-	if (err != json_tokener_success || !json_object_is_type(jso, json_type_object)) {
-		json_object_put(jso);
+	if (err != UC_JSON_SUCCESS || ucv_type(val) != UC_OBJECT) {
+		ucv_put(val);
 
 		fprintf(stderr, "Invalid definition file \"%s\": %s\n",
-		        p, (err != json_tokener_success)
+		        p, (err != UC_JSON_SUCCESS)
 		             ? "JSON parse failure" : "Not a valid JSON object");
 
 		return false;
 	}
 
-	if (name && *name) {
-		ucv_object_add(globals, name, ucv_from_json(NULL, jso));
-	}
-	else {
-		json_object_object_foreach(jso, key, val)
-			ucv_object_add(globals, key, ucv_from_json(NULL, val));
-	}
-
-	json_object_put(jso);
+	if (name && *name)
+		ucv_object_add(globals, name, val);
+	else
+		parse_define_object(globals, val);
 
 	return true;
 }
@@ -540,10 +544,10 @@ parse_define_file(char *opt, uc_value_t *globals)
 static bool
 parse_define_string(char *opt, uc_value_t *globals)
 {
-	enum json_tokener_error err;
-	struct json_tokener *tok;
-	json_object *jso = NULL;
+	uc_json_parser_t *parser;
 	char *name = NULL, *p;
+	uc_value_t *val;
+	uc_json_error_t err;
 	bool rv = false;
 	size_t len;
 
@@ -558,27 +562,26 @@ parse_define_string(char *opt, uc_value_t *globals)
 	}
 
 	len = strlen(p);
-	tok = xjs_new_tokener();
+	parser = uc_json_parser_new(NULL);
 
-	/* NB: the len + 1 here is intentional to pass the terminating \0 byte
-	 * to the json-c parser. This is required to work-around upstream
-	 * issue #681 <https://github.com/json-c/json-c/issues/681> */
-	jso = json_tokener_parse_ex(tok, p, len + 1);
+	/* NB: the len + 1 here is intentional, the terminating \0 byte ends the
+	 * input, so that values without delimiter such as `null` complete */
+	val = uc_json_parse(parser, p, len + 1);
 
-	err = json_tokener_get_error(tok);
+	err = uc_json_parser_error(parser);
 
 	/* Treat trailing bytes after a parsed value as error */
-	if (err == json_tokener_success && json_tokener_get_parse_end(tok) < len)
-		err = json_tokener_error_parse_unexpected;
+	if (err == UC_JSON_SUCCESS && uc_json_parser_end(parser) < len)
+		err = UC_JSON_ERROR_UNEXPECTED;
 
-	json_tokener_free(tok);
+	uc_json_parser_free(parser);
 
-	if (err != json_tokener_success) {
-		json_object_put(jso);
+	if (err != UC_JSON_SUCCESS) {
+		ucv_put(val);
 
 		if (!name || !*name) {
 			fprintf(stderr, "Invalid -D option value \"%s\": %s\n",
-			        p, json_tokener_error_desc(err));
+			        p, uc_json_error_desc(err));
 
 			return false;
 		}
@@ -589,19 +592,17 @@ parse_define_string(char *opt, uc_value_t *globals)
 	}
 
 	if (name && *name) {
-		ucv_object_add(globals, name, ucv_from_json(NULL, jso));
+		ucv_object_add(globals, name, val);
 		rv = true;
 	}
-	else if (json_object_is_type(jso, json_type_object)) {
-		json_object_object_foreach(jso, key, val)
-			ucv_object_add(globals, key, ucv_from_json(NULL, val));
+	else if (ucv_type(val) == UC_OBJECT) {
+		parse_define_object(globals, val);
 		rv = true;
 	}
 	else {
+		ucv_put(val);
 		fprintf(stderr, "Invalid -D option value \"%s\": Not a valid JSON object\n", p);
 	}
-
-	json_object_put(jso);
 
 	return rv;
 }

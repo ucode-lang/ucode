@@ -33,7 +33,6 @@
 #include "ucode/internal/program.h"
 #include "ucode/internal/source.h"
 #include "ucode/internal/chunk.h"
-#include "ucode/internal/json-c-compat.h"
 
 /* initial capacity step of array entry vectors; must be at least 2 */
 #define UC_ARRAY_INIT_SIZE 2
@@ -548,9 +547,137 @@ ucv_string_new_length(const char *str, size_t length)
 }
 
 uc_stringbuf_t *
+uc_stringbuf_new(void)
+{
+	uc_stringbuf_t *sb = xalloc(sizeof(*sb));
+
+	sb->size = 32;
+	sb->buf = xalloc(sb->size);
+
+	return sb;
+}
+
+void
+uc_stringbuf_free(uc_stringbuf_t *sb)
+{
+	if (!sb)
+		return;
+
+	free(sb->buf);
+	free(sb);
+}
+
+/* Grows the buffer to hold at least `size` bytes; a zeroed buffer is an
+ * empty one without storage */
+static bool
+uc_stringbuf_resize(uc_stringbuf_t *sb, size_t size)
+{
+	size_t next = sb->size ? sb->size : 32;
+	char *buf;
+
+	while (next < size)
+		next = (next > SIZE_MAX / 2) ? SIZE_MAX : next * 2;
+
+	buf = realloc(sb->buf, next);
+
+	if (!buf)
+		return false;
+
+	sb->buf = buf;
+	sb->size = next;
+
+	return true;
+}
+
+void
+uc_stringbuf_grow(uc_stringbuf_t *sb, size_t size)
+{
+	if (!uc_stringbuf_resize(sb, size)) {
+		fprintf(stderr, "Out of memory\n");
+		abort();
+	}
+}
+
+/* Fills `len` bytes from `offset` with `c`, and pads the bytes between the
+ * end and `offset` with NUL; returns -1 if the buffer cannot grow, so that
+ * callers can report it */
+int
+uc_stringbuf_memset(uc_stringbuf_t *sb, size_t offset, int c, size_t len)
+{
+	if (len >= SIZE_MAX - offset)
+		return -1;
+
+	if (offset + len + 1 > sb->size && !uc_stringbuf_resize(sb, offset + len + 1))
+		return -1;
+
+	if (sb->bpos < offset)
+		memset(sb->buf + sb->bpos, 0, offset - sb->bpos);
+
+	memset(sb->buf + offset, c, len);
+
+	if (sb->bpos < offset + len)
+		sb->bpos = offset + len;
+
+	sb->buf[sb->bpos] = 0;
+
+	return 0;
+}
+
+void
+uc_stringbuf_reset(uc_stringbuf_t *sb)
+{
+	sb->bpos = 0;
+
+	if (sb->buf)
+		sb->buf[0] = 0;
+}
+
+int
+uc_stringbuf_printf(uc_stringbuf_t *sb, const char *fmt, ...)
+{
+	size_t room = sb->size - sb->bpos;
+	size_t limit = room < INT_MAX ? room : INT_MAX;
+	va_list ap;
+	int len, rv;
+
+	va_start(ap, fmt);
+	len = vsnprintf(sb->buf + sb->bpos, limit, fmt, ap);
+	va_end(ap);
+
+	if (len < 0) {
+		if (sb->buf)
+			sb->buf[sb->bpos] = 0;
+
+		return -1;
+	}
+
+	if ((size_t)len >= limit) {
+		if ((size_t)len >= SIZE_MAX - sb->bpos) {
+			fprintf(stderr, "Out of memory\n");
+			abort();
+		}
+
+		uc_stringbuf_grow(sb, sb->bpos + (size_t)len + 1);
+		va_start(ap, fmt);
+		rv = vsnprintf(sb->buf + sb->bpos, (size_t)len + 1, fmt, ap);
+		va_end(ap);
+
+		if (rv != len) {
+			sb->buf[sb->bpos] = 0;
+
+			return -1;
+		}
+	}
+
+	sb->bpos += len;
+
+	return len;
+}
+
+uc_stringbuf_t *
 ucv_stringbuf_new(void)
 {
-	uc_stringbuf_t *sb = xprintbuf_new();
+	uc_stringbuf_t *sb = uc_stringbuf_new();
 	uc_string_t ustr = {
 		.header = {
 			.type = UC_STRING,
@@ -558,7 +685,7 @@ ucv_stringbuf_new(void)
 		}
 	};
 
-	printbuf_memappend_fast(sb, (char *)&ustr, (int)sizeof(ustr));
+	uc_stringbuf_add(sb, (char *)&ustr, sizeof(ustr));
 
 	return sb;
 }
@@ -568,7 +695,7 @@ ucv_stringbuf_finish(uc_stringbuf_t *sb)
 {
 	uc_string_t *ustr = (uc_string_t *)sb->buf;
 
-	ustr->length = printbuf_length(sb) - offsetof(uc_string_t, str);
+	ustr->length = uc_stringbuf_length(sb) - offsetof(uc_string_t, str);
 
 	free(sb);
 
@@ -3398,158 +3525,6 @@ ucv_property_get(uc_value_t *uv, const char *key)
 }
 
 
-uc_value_t *
-ucv_from_json(uc_vm_t *vm, json_object *jso)
-{
-	//uc_array_t *arr;
-	uc_value_t *uv, *item;
-	int64_t n;
-	size_t i;
-
-	switch (json_object_get_type(jso)) {
-	case json_type_null:
-		return NULL;
-
-	case json_type_boolean:
-		return ucv_boolean_new(json_object_get_boolean(jso));
-
-	case json_type_double:
-		return ucv_double_new(json_object_get_double(jso));
-
-	case json_type_int:
-		n = json_object_get_int64(jso);
-
-		if (n == INT64_MAX)
-			return ucv_uint64_new(json_object_get_uint64(jso));
-
-		return ucv_int64_new(n);
-
-	case json_type_object:
-		uv = ucv_object_new(vm);
-
-		json_object_object_foreach(jso, key, val) {
-			item = ucv_from_json(vm, val);
-
-			if (!ucv_object_add(uv, key, item))
-				ucv_put(item);
-
-#ifdef __clang_analyzer__
-			/* Clang static analyzer does not understand that the object retains
-			 * our item so pretend to free it here to suppress the false positive
-			 * memory leak warning. */
-			ucv_put(item);
-#endif
-		}
-
-		return uv;
-
-	case json_type_array:
-		/* XXX
-		arr = (uc_array_t *)ucv_array_new_length(vm, json_object_array_length(jso));
-
-		for (i = 0; i < arr->count; i++)
-			arr->entries[i] = ucv_from_json(vm, json_object_array_get_idx(jso, i));
-
-		return &arr->header;
-		*/
-		uv = ucv_array_new(vm);
-
-		for (i = 0; i < json_object_array_length(jso); i++) {
-			item = ucv_from_json(vm, json_object_array_get_idx(jso, i));
-
-			if (!ucv_array_push(uv, item))
-				ucv_put(item);
-
-#ifdef __clang_analyzer__
-			/* Clang static analyzer does not understand that the array retains
-			 * our item so pretend to free it here to suppress the false positive
-			 * memory leak warning. */
-			ucv_put(item);
-#endif
-		}
-
-		return uv;
-
-	case json_type_string:
-		return ucv_string_new_length(json_object_get_string(jso), json_object_get_string_len(jso));
-	}
-
-	return NULL;
-}
-
-json_object *
-ucv_to_json(uc_value_t *uv)
-{
-	uc_regexp_t *regexp;
-	uc_array_t *array;
-	json_object *jso;
-	size_t i;
-	char *s;
-
-	switch (ucv_type(uv)) {
-	case UC_BOOLEAN:
-		return json_object_new_boolean(ucv_boolean_get(uv));
-
-	case UC_INTEGER:
-		if (ucv_is_u64(uv))
-			return json_object_new_uint64(ucv_uint64_get(uv));
-
-		return json_object_new_int64(ucv_int64_get(uv));
-
-	case UC_DOUBLE:
-		return json_object_new_double(ucv_double_get(uv));
-
-	case UC_STRING:
-		return json_object_new_string_len(ucv_string_get(uv), ucv_string_length(uv));
-
-	case UC_ARRAY:
-		array = ucv_as_array(uv);
-		jso = json_object_new_array_ext(array->count);
-
-		for (i = 0; i < array->count; i++)
-			json_object_array_put_idx(jso, i, ucv_to_json(array->entries[i]));
-
-		return jso;
-
-	case UC_OBJECT:
-		jso = json_object_new_object();
-
-		ucv_object_foreach(uv, key, val)
-			json_object_object_add(jso, key, ucv_to_json(val));
-
-		return jso;
-
-	case UC_REGEXP:
-		regexp = ucv_as_regexp(uv);
-		i = asprintf(&s, "/%s/%s%s%s%s",
-			regexp->source,
-			regexp->global ? "g" : "",
-			regexp->icase ? "i" : "",
-			regexp->newline ? "s" : "",
-			regexp->multiline ? "m" : "");
-
-		if (i <= 0)
-			return NULL;
-
-		jso = json_object_new_string_len(s, i);
-
-		free(s);
-
-		return jso;
-
-	case UC_CLOSURE:
-	case UC_CFUNCTION:
-	case UC_RESOURCE:
-	case UC_UPVALUE:
-	case UC_PROGRAM:
-	case UC_SOURCE:
-	case UC_NULL:
-		return NULL;
-	}
-
-	return NULL;
-}
-
 /*
  * Length of the UTF-8 sequence starting at s, or zero if the bytes there
  * do not form a valid RFC 3629 sequence: no overlong forms, no surrogates,
@@ -3732,18 +3707,12 @@ ucv_call_tostring(uc_vm_t *vm, uc_stringbuf_t *pb, uc_value_t *uv, bool json)
 	return true;
 }
 
-void
-_ucv_stringbuf_append(uc_stringbuf_t *pb, const char *str, size_t len)
-{
-	printbuf_memappend_fast(pb, str, (int)len);
-}
-
 static void
 ucv_to_stringbuf_add_padding(uc_stringbuf_t *pb, char pad_char, size_t pad_size)
 {
 	if (pad_char != '\0' && pad_char != '\1') {
 		ucv_stringbuf_append(pb, "\n");
-		printbuf_memset(pb, -1, pad_char, pad_size);
+		uc_stringbuf_memset(pb, uc_stringbuf_length(pb), pad_char, pad_size);
 	}
 	else {
 		ucv_stringbuf_append(pb, " ");
@@ -3758,7 +3727,7 @@ ucv_to_stringbuf_add_double(uc_stringbuf_t *pb, double val, bool json)
 	if (!json)
 		return;
 
-	for (char *p = pb->buf + pb->bpos - len; len > 0; len--, p++)
+	for (char *p = pb->buf + uc_stringbuf_length(pb) - len; len > 0; len--, p++)
 		if (*p == '.' || *p == 'e')
 			return;
 
@@ -4050,7 +4019,7 @@ out:
 static char *
 ucv_to_string_any(uc_vm_t *vm, uc_value_t *uv, char pad_char, size_t pad_size)
 {
-	uc_stringbuf_t *pb = xprintbuf_new();
+	uc_stringbuf_t *pb = uc_stringbuf_new();
 	char *rv;
 
 	ucv_to_stringbuf_formatted(vm, pb, uv, 0, pad_char, pad_size);
@@ -5042,6 +5011,49 @@ void
 ucv_freeall(uc_vm_t *vm)
 {
 	ucv_gc_common(vm, true);
+}
+
+void
+ucv_gc_register(uc_vm_t *vm, uc_value_t *uv)
+{
+	uc_object_t *object;
+	uc_array_t *array;
+	size_t i;
+
+	switch (ucv_type(uv)) {
+	case UC_ARRAY:
+		array = ucv_as_array(uv);
+
+		if (array->ref.next)
+			return;
+
+		ucv_ref(&vm->values, &array->ref);
+		vm->alloc_refs++;
+		ucv_gc_register(vm, array->proto);
+
+		for (i = 0; i < array->count; i++)
+			ucv_gc_register(vm, array->entries[i]);
+
+		break;
+
+	case UC_OBJECT:
+		object = ucv_as_object(uv);
+
+		if (object->ref.next)
+			return;
+
+		ucv_ref(&vm->values, &object->ref);
+		vm->alloc_refs++;
+		ucv_gc_register(vm, object->proto);
+
+		for (i = 0; i < object->used; i++)
+			ucv_gc_register(vm, object->entries[i].value);
+
+		break;
+
+	default:
+		break;
+	}
 }
 
 void

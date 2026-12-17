@@ -57,6 +57,7 @@
  */
 
 #include <assert.h>
+#include <inttypes.h>
 #include <unistd.h>
 #include <signal.h>
 #include <sys/ioctl.h>
@@ -90,13 +91,12 @@ extern bool debug_remote_has_active_connection(void);
 #include "ucode/compiler.h"
 #include "ucode/vm.h"
 
-/* Append a NUL-terminated string; like printbuf_strappend() but for
- * non-literal strings (printbuf_memappend_fast() compares its size
- * argument against the buffer's int fields, hence the cast). */
+/* Append a NUL-terminated string; like uc_stringbuf_append() but for
+ * non-literal strings. */
 static void
 printbuf_strcat(uc_stringbuf_t *sb, const char *s)
 {
-	printbuf_memappend_fast(sb, s, (int)strlen(s));
+	uc_stringbuf_add(sb, s, strlen(s));
 }
 
 static char *memdump_signal = "USR2";
@@ -105,7 +105,7 @@ static char *memdump_directory = "/tmp";
 struct memdump_walk_ctx {
 	FILE *out;
 	uc_closure_t *current_closure;
-	struct lh_table *seen;
+	uc_set_t seen;
 };
 
 static uc_callframe_t *
@@ -127,10 +127,10 @@ debuginfo_stackslot_to_callframe(uc_vm_t *vm, size_t slot)
 }
 
 static void
-uc_debug_discover_ucv(uc_value_t *uv, struct lh_table *seen);
+uc_debug_discover_ucv(uc_value_t *uv, uc_set_t *seen);
 
 static void
-uc_debug_discover_ucv(uc_value_t *uv, struct lh_table *seen)
+uc_debug_discover_ucv(uc_value_t *uv, uc_set_t *seen)
 {
 	uc_function_t *function;
 	uc_closure_t *closure;
@@ -139,18 +139,13 @@ uc_debug_discover_ucv(uc_value_t *uv, struct lh_table *seen)
 	uc_array_t *array;
 	uc_resource_type_t *restype;
 	uc_program_t *program;
-	unsigned long hash;
 	size_t i;
-
-	hash = lh_get_hash(seen, uv);
 
 	if (ucv_is_scalar(uv))
 		return;
 
-	if (lh_table_lookup_entry_w_hash(seen, uv, hash))
+	if (!uc_set_add(seen, uv))
 		return;
-
-	lh_table_insert_w_hash(seen, uv, NULL, hash, 0);
 
 	switch (ucv_type(uv)) {
 	case UC_ARRAY:
@@ -217,11 +212,11 @@ uc_debug_discover_ucv(uc_value_t *uv, struct lh_table *seen)
 }
 
 static void
-print_value(FILE *out, size_t pad, struct lh_table *seen,
+print_value(FILE *out, size_t pad, uc_set_t *seen,
             uc_vm_t *vm, uc_value_t *uv);
 
 static void
-print_value(FILE *out, size_t pad, struct lh_table *seen,
+print_value(FILE *out, size_t pad, uc_set_t *seen,
             uc_vm_t *vm, uc_value_t *uv)
 {
 	uc_resource_type_t *restype;
@@ -242,7 +237,7 @@ print_value(FILE *out, size_t pad, struct lh_table *seen,
 	if (!ucv_is_scalar(uv))
 		fprintf(out, "; %" PRIu32 " refs", uv->refcount);
 
-	if (!lh_table_lookup_entry(seen, uv))
+	if (!uc_set_has(seen, uv))
 		fprintf(out, "; unreachable");
 
 	if (ucv_is_constant(uv))
@@ -407,13 +402,6 @@ print_memdump(uc_vm_t *vm, FILE *out)
 	char *s;
 
 	ctx.out = out;
-	ctx.seen = lh_kptr_table_new(16, NULL);
-
-	if (!ctx.seen) {
-		fprintf(stderr, "Unable to allocate lookup table: %m\n");
-
-		return;
-	}
 
 	fprintf(ctx.out, "STACK\n");
 
@@ -472,7 +460,7 @@ print_memdump(uc_vm_t *vm, FILE *out)
 
 		fprintf(ctx.out, "\n");
 
-		uc_debug_discover_ucv(vm->stack.entries[i], ctx.seen);
+		uc_debug_discover_ucv(vm->stack.entries[i], &ctx.seen);
 
 		s = ucv_to_string(NULL, vm->stack.entries[i]);
 		fprintf(ctx.out, "  #value = %s\n", s);
@@ -489,13 +477,13 @@ print_memdump(uc_vm_t *vm, FILE *out)
 		fprintf(ctx.out, "\n");
 
 		uc_debug_discover_ucv(vm->callframes.entries[i].ctx,
-			ctx.seen);
+			&ctx.seen);
 
 		uc_debug_discover_ucv(&vm->callframes.entries[i].closure->header,
-			ctx.seen);
+			&ctx.seen);
 
 		uc_debug_discover_ucv(&vm->callframes.entries[i].cfunction->header,
-			ctx.seen);
+			&ctx.seen);
 
 		s = ucv_to_string(NULL, vm->callframes.entries[i].ctx);
 		fprintf(ctx.out, "  #context = %s\n", s);
@@ -520,7 +508,7 @@ print_memdump(uc_vm_t *vm, FILE *out)
 	fprintf(ctx.out, "---\n\n");
 
 	fprintf(ctx.out, "GLOBALS\n");
-	uc_debug_discover_ucv(vm->globals, ctx.seen);
+	uc_debug_discover_ucv(vm->globals, &ctx.seen);
 	i = 0;
 	ucv_object_foreach(vm->globals, gk, gv) {
 		s = ucv_to_string(NULL, gv);
@@ -531,7 +519,7 @@ print_memdump(uc_vm_t *vm, FILE *out)
 	fprintf(ctx.out, "---\n\n");
 
 	fprintf(ctx.out, "REGISTRY\n");
-	uc_debug_discover_ucv(vm->registry, ctx.seen);
+	uc_debug_discover_ucv(vm->registry, &ctx.seen);
 	i = 0;
 	ucv_object_foreach(vm->registry, rk, rv) {
 		s = ucv_to_string(NULL, rv);
@@ -542,7 +530,7 @@ print_memdump(uc_vm_t *vm, FILE *out)
 	fprintf(ctx.out, "---\n\n");
 
 	fprintf(ctx.out, "EXCEPTION\n");
-	uc_debug_discover_ucv(vm->exception.stacktrace, ctx.seen);
+	uc_debug_discover_ucv(vm->exception.stacktrace, &ctx.seen);
 	s = ucv_to_string(NULL, vm->exception.stacktrace);
 	fprintf(ctx.out, "%s\n", s);
 	free(s);
@@ -554,7 +542,7 @@ print_memdump(uc_vm_t *vm, FILE *out)
 		fprintf(ctx.out, "[%zu] %s\n", i,
 			vm->restypes.entries[i]->name);
 
-		uc_debug_discover_ucv(vm->restypes.entries[i]->proto, ctx.seen);
+		uc_debug_discover_ucv(vm->restypes.entries[i]->proto, &ctx.seen);
 
 		s = ucv_to_string(NULL, vm->restypes.entries[i]->proto);
 		fprintf(ctx.out, "  #prototype = %s\n", s);
@@ -572,10 +560,10 @@ print_memdump(uc_vm_t *vm, FILE *out)
 		uv = (uc_value_t *)((uintptr_t)ref - offsetof(uc_array_t, ref));
 
 		fprintf(ctx.out, "[%zu] ", i);
-		print_value(ctx.out, 0, ctx.seen, vm, uv);
+		print_value(ctx.out, 0, &ctx.seen, vm, uv);
 	}
 
-	lh_table_free(ctx.seen);
+	uc_set_free(&ctx.seen);
 }
 
 static uc_value_t *
@@ -2072,8 +2060,7 @@ static size_t
 printbuf_truncate(uc_stringbuf_t *sb, size_t off, size_t maxcols, bool tail)
 {
 	if (maxcols == 0) {
-		sb->bpos = off;
-		sb->buf[off] = 0;
+		uc_stringbuf_truncate(sb, off);
 
 		return 0;
 	}
@@ -2087,20 +2074,19 @@ printbuf_truncate(uc_stringbuf_t *sb, size_t off, size_t maxcols, bool tail)
 			s += utf8_sequence_length(s);
 		}
 
-		size_t keeplen = (sb->buf + sb->bpos) - s;
-		size_t trunclen = s - (sb->buf + off);
+		size_t keepoff = s - sb->buf;
+		size_t keeplen = uc_stringbuf_length(sb) - keepoff;
+		size_t trunclen = keepoff - off;
 		size_t elliplen = sizeof("…") - 1;
 
 		/* Reserve enough additional space for ellipsis mb sequence. */
 		if (trunclen < elliplen)
-			printbuf_memset(sb, -1, ' ', elliplen - trunclen);
+			uc_stringbuf_memset(sb, uc_stringbuf_length(sb), ' ', elliplen - trunclen);
 
-		memmove(sb->buf + off + elliplen, s, keeplen);
+		memmove(sb->buf + off + elliplen, sb->buf + keepoff, keeplen);
 		memcpy(sb->buf + off, "…", elliplen);
 
-		sb->bpos += elliplen;
-		sb->bpos -= trunclen;
-		sb->buf[sb->bpos] = 0;
+		uc_stringbuf_truncate(sb, off + elliplen + keeplen);
 
 		return maxcols;
 	}
@@ -2111,8 +2097,8 @@ printbuf_truncate(uc_stringbuf_t *sb, size_t off, size_t maxcols, bool tail)
 			s += utf8_sequence_length(s);
 		}
 
-		sb->bpos = s - sb->buf;
-		printbuf_strappend(sb, "…");
+		uc_stringbuf_truncate(sb, s - sb->buf);
+		uc_stringbuf_append(sb, "…");
 
 		return maxcols;
 	}
@@ -2124,7 +2110,7 @@ static size_t
 printbuf_append_uv(uc_stringbuf_t *sb, uc_vm_t *vm, uc_value_t *val,
                    size_t maxcols)
 {
-	int pos = sb->bpos;
+	size_t pos = uc_stringbuf_length(sb), cut = pos;
 	const char *end;
 	size_t len;
 
@@ -2140,9 +2126,10 @@ printbuf_append_uv(uc_stringbuf_t *sb, uc_vm_t *vm, uc_value_t *val,
 		default:  len = maxcols - 1; end = "…";   break;
 		}
 
-		for (sb->bpos = pos; len > 0; len--)
-			sb->bpos += utf8_sequence_length(sb->buf + sb->bpos);
+		for (; len > 0; len--)
+			cut += utf8_sequence_length(sb->buf + cut);
 
+		uc_stringbuf_truncate(sb, cut);
 		printbuf_strcat(sb, end);
 
 		return maxcols;
@@ -2156,7 +2143,7 @@ printbuf_append_funcname(uc_stringbuf_t *sb, uc_vm_t *vm, uc_value_t *val,
                          size_t maxcols)
 {
 	char *placeholder = NULL;
-	int off = sb->bpos;
+	size_t off = uc_stringbuf_length(sb);
 
 	if (val == NULL)
 		return 0;
@@ -2169,7 +2156,7 @@ printbuf_append_funcname(uc_stringbuf_t *sb, uc_vm_t *vm, uc_value_t *val,
 
 			if (v == val) {
 				printbuf_strcat(sb, rt->name);
-				printbuf_strappend(sb, "#");
+				uc_stringbuf_append(sb, "#");
 				goto name;
 			}
 		}
@@ -2183,7 +2170,7 @@ printbuf_append_funcname(uc_stringbuf_t *sb, uc_vm_t *vm, uc_value_t *val,
 
 			if (symval == val) {
 				printbuf_strcat(sb, modname);
-				printbuf_strappend(sb, ".");
+				uc_stringbuf_append(sb, ".");
 				goto name;
 			}
 		}
@@ -2216,7 +2203,7 @@ name:
 
 	/* no prefix and no name yet, try to name by containing property name */
 	for (uc_weakref_t *ref = vm->values.next;
-		ref != &vm->values && sb->bpos == off;
+		ref != &vm->values && uc_stringbuf_length(sb) == off;
 		ref = ref->next)
 	{
 		uc_object_t *obj =
@@ -2228,7 +2215,7 @@ name:
 		ucv_object_foreach(&obj->header, k, v) {
 			if (v == val) {
 				printbuf_strcat(sb, k);
-				printbuf_strappend(sb, ":");
+				uc_stringbuf_append(sb, ":");
 				break;
 			}
 		}
@@ -2245,11 +2232,11 @@ printbuf_append_function(uc_stringbuf_t *sb, uc_vm_t *vm, uc_value_t *val,
                          uc_callframe_t *frame, size_t maxcols)
 {
 	uc_type_t t = ucv_type(val);
-	int off = sb->bpos;
+	size_t off = uc_stringbuf_length(sb);
 
 	if (t == UC_CFUNCTION) {
 		printbuf_append_funcname(sb, vm, val, SIZE_MAX);
-		printbuf_strappend(sb, "(");
+		uc_stringbuf_append(sb, "(");
 
 		if (frame) {
 			size_t prev_frame = vm->stack.count;
@@ -2263,7 +2250,7 @@ printbuf_append_function(uc_stringbuf_t *sb, uc_vm_t *vm, uc_value_t *val,
 
 			for (size_t j = 1; j < prev_frame - frame->stackframe; j++) {
 				if (j > 1)
-					printbuf_strappend(sb, ", ");
+					uc_stringbuf_append(sb, ", ");
 
 				uc_value_t *argval =
 					(frame->stackframe + j < vm->stack.count)
@@ -2274,7 +2261,7 @@ printbuf_append_function(uc_stringbuf_t *sb, uc_vm_t *vm, uc_value_t *val,
 			}
 		}
 
-		printbuf_strappend(sb, ")");
+		uc_stringbuf_append(sb, ")");
 	}
 	else if (t == UC_CLOSURE) {
 		uc_closure_t *cl = ucv_as_closure(val);
@@ -2282,12 +2269,12 @@ printbuf_append_function(uc_stringbuf_t *sb, uc_vm_t *vm, uc_value_t *val,
 
 		if (cl->function->module) {
 			char *s = filename_to_modulename(vm, source->filename);
-			sprintbuf(sb, "module(%s)", s ? s : "");
+			uc_stringbuf_printf(sb, "module(%s)", s ? s : "");
 			free(s);
 		}
 		else {
 			printbuf_append_funcname(sb, vm, val, SIZE_MAX);
-			printbuf_strappend(sb, "(");
+			uc_stringbuf_append(sb, "(");
 
 			if (frame) {
 				for (size_t i = 0; i < cl->function->nargs; i++) {
@@ -2295,19 +2282,19 @@ printbuf_append_function(uc_stringbuf_t *sb, uc_vm_t *vm, uc_value_t *val,
 						&cl->function->chunk, i, i + 1, false);
 
 					if (i > 0)
-						printbuf_strappend(sb, ", ");
+						uc_stringbuf_append(sb, ", ");
 
 					if (i + 1 == cl->function->nargs && cl->function->vararg)
-						printbuf_strappend(sb, "...");
+						uc_stringbuf_append(sb, "...");
 
 					if (argname) {
 						printbuf_strcat(sb, ucv_string_get(argname));
 
-						printbuf_strappend(sb, "=");
+						uc_stringbuf_append(sb, "=");
 						ucv_put(argname);
 					}
 					else {
-						sprintbuf(sb, "$%zu=", i + 1);
+						uc_stringbuf_printf(sb, "$%zu=", i + 1);
 					}
 
 					uc_value_t *argval =
@@ -2319,7 +2306,7 @@ printbuf_append_function(uc_stringbuf_t *sb, uc_vm_t *vm, uc_value_t *val,
 				}
 			}
 
-			printbuf_strappend(sb, ")");
+			uc_stringbuf_append(sb, ")");
 		}
 	}
 
@@ -2329,9 +2316,9 @@ printbuf_append_function(uc_stringbuf_t *sb, uc_vm_t *vm, uc_value_t *val,
 static size_t
 printbuf_append_srcpath(uc_stringbuf_t *sb, uc_source_t *source, size_t maxcols)
 {
-	int off = sb->bpos;
+	size_t off = uc_stringbuf_length(sb);
 
-	printbuf_memset(sb, off + PATH_MAX, 0, 1);
+	uc_stringbuf_memset(sb, off + PATH_MAX, 0, 1);
 
 	if (realpath(source->filename, sb->buf + off)) {
 		size_t pathlen = strlen(sb->buf + off);
@@ -2348,11 +2335,10 @@ printbuf_append_srcpath(uc_stringbuf_t *sb, uc_source_t *source, size_t maxcols)
 			}
 		}
 
-		sb->bpos = off + pathlen;
-		sb->buf[sb->bpos] = 0;
+		uc_stringbuf_truncate(sb, off + pathlen);
 	}
 	else {
-		sb->bpos = off;
+		uc_stringbuf_truncate(sb, off);
 		printbuf_strcat(sb, source->filename);
 	}
 
@@ -2626,7 +2612,7 @@ lookup_source(uc_vm_t *vm, location_t *loc)
 				}
 			}
 
-			printbuf_reset(&filename);
+			uc_stringbuf_reset(&filename);
 		}
 	}
 
@@ -3188,7 +3174,7 @@ build_variables_json(uc_vm_t *vm, uc_callframe_t *frame)
 
 		ucv_object_add(item, "name", ucv_string_new("this"));
 		ucv_object_add(item, "kind", ucv_string_new("this"));
-		ucv_object_add(item, "value_repr", ucv_string_new_length(vb.buf, vb.bpos));
+		ucv_object_add(item, "value_repr", ucv_string_new_length(vb.buf, uc_stringbuf_length(&vb)));
 
 		free(vb.buf);
 		ucv_array_push(arr, item);
@@ -3275,7 +3261,7 @@ build_variables_json(uc_vm_t *vm, uc_callframe_t *frame)
 			uc_stringbuf_t vb = { 0 };
 
 			ucv_to_stringbuf(vm, &vb, vval, false);
-			ucv_object_add(item, "value_repr", ucv_string_new_length(vb.buf, vb.bpos));
+			ucv_object_add(item, "value_repr", ucv_string_new_length(vb.buf, uc_stringbuf_length(&vb)));
 			free(vb.buf);
 		}
 		else {
@@ -3867,7 +3853,7 @@ build_paused_payload(uc_vm_t *vm, debug_breakpoint_t *dbk)
 				frame->closure ? &frame->closure->header : &frame->cfunction->header,
 				SIZE_MAX);
 
-			ucv_array_push(breadcrumb, ucv_string_new_length(namebuf.buf, namebuf.bpos));
+			ucv_array_push(breadcrumb, ucv_string_new_length(namebuf.buf, uc_stringbuf_length(&namebuf)));
 			free(namebuf.buf);
 		}
 
@@ -3886,7 +3872,7 @@ build_paused_payload(uc_vm_t *vm, debug_breakpoint_t *dbk)
 
 			printbuf_append_srcpath(&pathbuf, source, SIZE_MAX);
 
-			ucv_object_add(obj, "file", ucv_string_new_length(pathbuf.buf, pathbuf.bpos));
+			ucv_object_add(obj, "file", ucv_string_new_length(pathbuf.buf, uc_stringbuf_length(&pathbuf)));
 			ucv_object_add(obj, "line", ucv_uint64_new(line));
 			ucv_object_add(obj, "col", ucv_uint64_new(byte));
 
@@ -3895,7 +3881,7 @@ build_paused_payload(uc_vm_t *vm, debug_breakpoint_t *dbk)
 
 		uc_stringbuf_t fnbuf = { 0 };
 		printbuf_append_funcname(&fnbuf, vm, &funframe->closure->header, SIZE_MAX);
-		ucv_object_add(obj, "function", ucv_string_new_length(fnbuf.buf, fnbuf.bpos));
+		ucv_object_add(obj, "function", ucv_string_new_length(fnbuf.buf, uc_stringbuf_length(&fnbuf)));
 		free(fnbuf.buf);
 	}
 	else if (topframe && topframe->cfunction) {
@@ -4123,10 +4109,10 @@ proto_cmd_list(uc_vm_t *vm, debug_breakpoint_t *dbk, uc_value_t *payload, int fd
 				printbuf_append_srcpath(&pathbuf, source, SIZE_MAX);
 				printbuf_append_function(&fnbuf, vm, &cl.header, NULL, SIZE_MAX);
 
-				ucv_object_add(item, "file", ucv_string_new_length(pathbuf.buf, pathbuf.bpos));
+				ucv_object_add(item, "file", ucv_string_new_length(pathbuf.buf, uc_stringbuf_length(&pathbuf)));
 				ucv_object_add(item, "line", ucv_uint64_new(line));
 				ucv_object_add(item, "col", ucv_uint64_new(byte > 1 ? byte : 1));
-				ucv_object_add(item, "function", ucv_string_new_length(fnbuf.buf, fnbuf.bpos));
+				ucv_object_add(item, "function", ucv_string_new_length(fnbuf.buf, uc_stringbuf_length(&fnbuf)));
 
 				free(pathbuf.buf);
 				free(fnbuf.buf);
@@ -4247,11 +4233,11 @@ proto_cmd_backtrace(uc_vm_t *vm, debug_breakpoint_t *dbk, uc_value_t *payload, i
 
 			ucv_object_add(item, "kind", ucv_string_new("script"));
 			ucv_object_add(item, "index", ucv_uint64_new(i));
-			ucv_object_add(item, "file", ucv_string_new_length(pathbuf.buf, pathbuf.bpos));
+			ucv_object_add(item, "file", ucv_string_new_length(pathbuf.buf, uc_stringbuf_length(&pathbuf)));
 			ucv_object_add(item, "line", ucv_uint64_new(line));
 			ucv_object_add(item, "col", ucv_uint64_new(byte));
 			ucv_object_add(item, "insn", ucv_uint64_new(insn));
-			ucv_object_add(item, "function", ucv_string_new_length(fnbuf.buf, fnbuf.bpos));
+			ucv_object_add(item, "function", ucv_string_new_length(fnbuf.buf, uc_stringbuf_length(&fnbuf)));
 
 			/* number of call frames collapsed into this one by tail call
 			 * optimization (see uc_vm_frame_reinit() in vm.c) - the frames
@@ -4281,7 +4267,7 @@ proto_cmd_backtrace(uc_vm_t *vm, debug_breakpoint_t *dbk, uc_value_t *payload, i
 			if (dladdr(cfn->cfn, &dli) != 0 && dli.dli_fname != NULL)
 				ucv_object_add(item, "module", ucv_string_new(dli.dli_fname));
 
-			ucv_object_add(item, "function", ucv_string_new_length(fnbuf.buf, fnbuf.bpos));
+			ucv_object_add(item, "function", ucv_string_new_length(fnbuf.buf, uc_stringbuf_length(&fnbuf)));
 
 			free(fnbuf.buf);
 		}
@@ -4318,11 +4304,10 @@ proto_cmd_variables(uc_vm_t *vm, debug_breakpoint_t *dbk, uc_value_t *payload, i
 static void
 proto_cmd_sources(uc_vm_t *vm, debug_breakpoint_t *dbk, uc_value_t *payload, int fd, bool *proceed)
 {
-	struct lh_table *sources = lh_kptr_table_new(16, NULL);
 	uc_value_t *items = ucv_array_new(vm);
-	struct lh_entry *e;
+	uc_set_t sources = { 0 };
 	uc_weakref_t *ref;
-	size_t i = 0;
+	size_t i;
 
 	for (ref = vm->values.next; ref != &vm->values; ref = ref->next) {
 		uc_closure_t *uc =
@@ -4334,25 +4319,20 @@ proto_cmd_sources(uc_vm_t *vm, debug_breakpoint_t *dbk, uc_value_t *payload, int
 		if (!uc->function || !uc->function->program)
 			continue;
 
-		for (size_t j = 0; j < uc->function->program->sources.count; j++) {
-			uc_source_t *source = uc->function->program->sources.entries[j];
-			unsigned long hash = lh_get_hash(sources, source);
-
-			if (!lh_table_lookup_entry_w_hash(sources, source, hash))
-				lh_table_insert_w_hash(sources, source, NULL, hash, 0);
-		}
+		for (size_t j = 0; j < uc->function->program->sources.count; j++)
+			uc_set_add(&sources, uc->function->program->sources.entries[j]);
 	}
 
-	lh_foreach(sources, e) {
-		uc_source_t *source = lh_entry_k(e);
+	for (i = 0; i < sources.count; i++) {
+		uc_source_t *source = sources.entries[i];
 		uc_value_t *item = ucv_object_new(vm);
 
-		ucv_object_add(item, "index", ucv_uint64_new(i++));
+		ucv_object_add(item, "index", ucv_uint64_new(i));
 		ucv_object_add(item, "file", ucv_string_new(source->filename));
 		ucv_array_push(items, item);
 	}
 
-	lh_table_free(sources);
+	uc_set_free(&sources);
 
 	uc_value_t *obj = ucv_object_new(vm);
 	ucv_object_add(obj, "items", items);
@@ -4379,7 +4359,7 @@ proto_cmd_print(uc_vm_t *vm, debug_breakpoint_t *dbk, uc_value_t *payload, int f
 
 		ucv_to_stringbuf_formatted(vm, &vb, res, 0, ' ', 2);
 
-		ucv_object_add(obj, "repr", ucv_string_new_length(vb.buf, vb.bpos));
+		ucv_object_add(obj, "repr", ucv_string_new_length(vb.buf, uc_stringbuf_length(&vb)));
 		debug_proto_write(fd, vm, "VALUE", obj);
 
 		ucv_put(obj);
@@ -4576,7 +4556,7 @@ proto_cmd_lines(uc_vm_t *vm, debug_breakpoint_t *dbk, uc_value_t *payload, int f
 		uc_stringbuf_t pathbuf = { 0 };
 
 		printbuf_append_srcpath(&pathbuf, loc.source, SIZE_MAX);
-		ucv_object_add(obj, "file", ucv_string_new_length(pathbuf.buf, pathbuf.bpos));
+		ucv_object_add(obj, "file", ucv_string_new_length(pathbuf.buf, uc_stringbuf_length(&pathbuf)));
 		free(pathbuf.buf);
 	}
 

@@ -1,6 +1,7 @@
 FROM mcr.microsoft.com/devcontainers/base:debian
 
-# Build, test and packaging dependencies (see debian/control and tests/)
+# Build, test and packaging dependencies (see debian/control and tests/).
+# libjson-c-dev is for libubox and ubus below; ucode itself does not use it.
 RUN apt-get update \
 	&& export DEBIAN_FRONTEND=noninteractive \
 	&& apt-get install -y --no-install-recommends \
