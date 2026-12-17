@@ -279,7 +279,7 @@ uc_error_message_indent(char **msg) {
 	if (!msg || !*msg)
 		return;
 
-	buf = xprintbuf_new();
+	buf = uc_stringbuf_new();
 	s = *msg;
 	len = strlen(s);
 
@@ -1402,7 +1402,7 @@ uc_keys(uc_vm_t *vm, size_t nargs)
 static uc_value_t *
 uc_lc(uc_vm_t *vm, size_t nargs)
 {
-	uc_stringbuf_t *buf = xprintbuf_new();
+	uc_stringbuf_t *buf = uc_stringbuf_new();
 	uc_value_t *rv;
 	size_t i, len;
 	char *s;
@@ -1410,7 +1410,7 @@ uc_lc(uc_vm_t *vm, size_t nargs)
 	ucv_to_stringbuf(vm, buf, uc_fn_arg(0), false);
 
 	s = buf->buf;
-	len = printbuf_length(buf);
+	len = uc_stringbuf_length(buf);
 
 	for (i = 0; i < len; i++)
 		if (s[i] >= 'A' && s[i] <= 'Z')
@@ -1418,7 +1418,7 @@ uc_lc(uc_vm_t *vm, size_t nargs)
 
 	rv = ucv_string_new_length(s, len);
 
-	printbuf_free(buf);
+	uc_stringbuf_free(buf);
 
 	return rv;
 }
@@ -2297,7 +2297,7 @@ uc_time(uc_vm_t *vm, size_t nargs)
 static uc_value_t *
 uc_uc(uc_vm_t *vm, size_t nargs)
 {
-	uc_stringbuf_t *buf = xprintbuf_new();
+	uc_stringbuf_t *buf = uc_stringbuf_new();
 	uc_value_t *rv;
 	size_t i, len;
 	char *s;
@@ -2305,7 +2305,7 @@ uc_uc(uc_vm_t *vm, size_t nargs)
 	ucv_to_stringbuf(vm, buf, uc_fn_arg(0), false);
 
 	s = buf->buf;
-	len = printbuf_length(buf);
+	len = uc_stringbuf_length(buf);
 
 	for (i = 0; i < len; i++)
 		if (s[i] >= 'a' && s[i] <= 'z')
@@ -2313,7 +2313,7 @@ uc_uc(uc_vm_t *vm, size_t nargs)
 
 	rv = ucv_string_new_length(s, len);
 
-	printbuf_free(buf);
+	uc_stringbuf_free(buf);
 
 	return rv;
 }
@@ -2555,6 +2555,9 @@ enum {
 	FMT_C_STR  = (1 << 5),
 	FMT_C_JSON = (1 << 6),
 };
+
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wformat-nonliteral"
 
 static void
 uc_printf_common(uc_vm_t *vm, size_t nargs, uc_stringbuf_t *buf)
@@ -2833,6 +2836,8 @@ parse_precision:
 	ucv_stringbuf_addstr(buf, last, p - last);
 }
 
+#pragma GCC diagnostic pop
+
 /**
  * Formats the given arguments according to the given format string.
  *
@@ -2925,14 +2930,14 @@ uc_sprintf(uc_vm_t *vm, size_t nargs)
 static uc_value_t *
 uc_printf(uc_vm_t *vm, size_t nargs)
 {
-	uc_stringbuf_t *buf = xprintbuf_new();
+	uc_stringbuf_t *buf = uc_stringbuf_new();
 	size_t len;
 
 	uc_printf_common(vm, nargs, buf);
 
-	len = fwrite(buf->buf, 1, printbuf_length(buf), vm->output);
+	len = fwrite(buf->buf, 1, uc_stringbuf_length(buf), vm->output);
 
-	printbuf_free(buf);
+	uc_stringbuf_free(buf);
 
 	return ucv_int64_new(len);
 }
@@ -3069,7 +3074,7 @@ static bool
 uc_require_path(uc_vm_t *vm, const char *path_template, const char *name,
                 uc_value_t **res, bool module_mode)
 {
-	uc_stringbuf_t *buf = xprintbuf_new();
+	uc_stringbuf_t *buf = uc_stringbuf_new();
 	const char *p, *q, *last;
 	uc_value_t *modtable;
 	bool rv;
@@ -3115,7 +3120,7 @@ uc_require_path(uc_vm_t *vm, const char *path_template, const char *name,
 		ucv_object_add(modtable, name, ucv_get(*res));
 
 out:
-	printbuf_free(buf);
+	uc_stringbuf_free(buf);
 
 	return rv;
 }
@@ -3777,6 +3782,17 @@ uc_replace(uc_vm_t *vm, size_t nargs)
 	return ucv_stringbuf_finish(resbuf);
 }
 
+static bool
+uc_json_size_check(uc_vm_t *vm, size_t size)
+{
+	if (size <= INT_MAX)
+		return true;
+
+	uc_vm_raise_exception(vm, EXCEPTION_RUNTIME, "JSON data too large");
+
+	return false;
+}
+
 static struct json_tokener *
 uc_json_from_object(uc_vm_t *vm, uc_value_t *obj, json_object **jso)
 {
@@ -3829,17 +3845,26 @@ uc_json_from_object(uc_vm_t *vm, uc_value_t *obj, json_object **jso)
 		}
 
 		if (ucv_type(rbuf) != UC_STRING) {
-			buf = xprintbuf_new();
+			buf = uc_stringbuf_new();
 			ucv_to_stringbuf_formatted(vm, buf, rbuf, 0, '\0', 0);
 
-			*jso = json_tokener_parse_ex(tok, buf->buf, printbuf_length(buf));
+			if (!uc_json_size_check(vm, uc_stringbuf_length(buf))) {
+				uc_stringbuf_free(buf);
+
+				goto fail;
+			}
+
+			*jso = json_tokener_parse_ex(tok, buf->buf, uc_stringbuf_length(buf));
 
 			trail = (json_tokener_get_error(tok) == json_tokener_success &&
-			         json_tokener_get_parse_end(tok) < (size_t)printbuf_length(buf));
+			         json_tokener_get_parse_end(tok) < uc_stringbuf_length(buf));
 
-			printbuf_free(buf);
+			uc_stringbuf_free(buf);
 		}
 		else {
+			if (!uc_json_size_check(vm, ucv_string_length(rbuf)))
+				goto fail;
+
 			*jso = json_tokener_parse_ex(tok, ucv_string_get(rbuf), ucv_string_length(rbuf));
 
 			trail = (json_tokener_get_error(tok) == json_tokener_success &&
@@ -3871,9 +3896,14 @@ out:
 static struct json_tokener *
 uc_json_from_string(uc_vm_t *vm, uc_value_t *str, json_object **jso)
 {
-	struct json_tokener *tok = xjs_new_tokener();
+	struct json_tokener *tok;
 	size_t i;
 	char *p;
+
+	if (!uc_json_size_check(vm, ucv_string_length(str) + 1))
+		return NULL;
+
+	tok = xjs_new_tokener();
 
 	/* NB: the len + 1 here is intentional to pass the terminating \0 byte
 	 * to the json-c parser. This is required to work-around upstream
@@ -5062,13 +5092,13 @@ uc_b64dec(uc_vm_t *vm, size_t nargs)
 
 	buf = ucv_stringbuf_new();
 	src = ucv_string_get(str);
-	off = printbuf_length(buf);
+	off = uc_stringbuf_length(buf);
 
 	state = BYTE1;
 
 	/* memset the last expected output char to pre-grow the output buffer */
-	if (printbuf_memset(buf, off + ((ucv_string_length(str) + 3) / 4) * 3, 0, 1)) {
-		printbuf_free(buf);
+	if (uc_stringbuf_memset(buf, off + ((ucv_string_length(str) + 3) / 4) * 3, 0, 1)) {
+		uc_stringbuf_free(buf);
 
 		return NULL;
 	}
@@ -5170,12 +5200,12 @@ uc_b64dec(uc_vm_t *vm, size_t nargs)
 	}
 
 	/* Truncate buffer length to actual output length */
-	buf->bpos = off;
+	uc_stringbuf_truncate(buf, off);
 
 	return ucv_stringbuf_finish(buf);
 
 err:
-	printbuf_free(buf);
+	uc_stringbuf_free(buf);
 
 	return NULL;
 }
@@ -5703,7 +5733,7 @@ uc_strftime(uc_vm_t *vm, size_t nargs)
 	 * be able to distinguish both cases. The format is truncated at the first
 	 * NUL byte since strftime() would not process anything beyond it anyway.
 	 */
-	sfmt = xprintbuf_new();
+	sfmt = uc_stringbuf_new();
 
 	for (p = ucv_string_get(fmt); *p; p++) {
 		if (p[0] == '%' && p[1] == 's') {
@@ -5721,7 +5751,7 @@ uc_strftime(uc_vm_t *vm, size_t nargs)
 
 	ucv_stringbuf_append(sfmt, " ");
 
-	for (buflen = 64 + sfmt->bpos * 4; buflen <= 1024 * 1024; buflen *= 2) {
+	for (buflen = 64 + uc_stringbuf_length(sfmt) * 4; buflen <= 1024 * 1024; buflen *= 2) {
 		buf = xrealloc(buf, buflen);
 #pragma GCC diagnostic push
 #pragma GCC diagnostic ignored "-Wformat-nonliteral"
@@ -5734,7 +5764,7 @@ uc_strftime(uc_vm_t *vm, size_t nargs)
 		}
 	}
 
-	printbuf_free(sfmt);
+	uc_stringbuf_free(sfmt);
 	free(buf);
 
 	return res;
@@ -5930,14 +5960,18 @@ uc_hexenc(uc_vm_t *vm, size_t nargs)
 		return NULL;
 
 	buf = ucv_stringbuf_new();
-	off = printbuf_length(buf);
+	off = uc_stringbuf_length(buf);
 
 	ucv_to_stringbuf(vm, buf, input, false);
 
-	len = printbuf_length(buf) - off;
+	len = uc_stringbuf_length(buf) - off;
 
 	/* memset the last expected output char to grow the output buffer */
-	printbuf_memset(buf, off + len * 2, 0, 1);
+	if (uc_stringbuf_memset(buf, off + len * 2, 0, 1)) {
+		uc_stringbuf_free(buf);
+
+		return NULL;
+	}
 
 	/* translate string into hex back to front to reuse the same buffer */
 	while (len > 0) {
@@ -5947,7 +5981,7 @@ uc_hexenc(uc_vm_t *vm, size_t nargs)
 	}
 
 	/* do not include sentinel `\0` in string length */
-	buf->bpos--;
+	uc_stringbuf_truncate(buf, uc_stringbuf_length(buf) - 1);
 
 	return ucv_stringbuf_finish(buf);
 }
@@ -6015,10 +6049,14 @@ uc_hexdec(uc_vm_t *vm, size_t nargs)
 		return NULL;
 
 	buf = ucv_stringbuf_new();
-	off = printbuf_length(buf);
+	off = uc_stringbuf_length(buf);
 
 	/* preallocate the output buffer */
-	printbuf_memset(buf, off, 0, n / 2 + 1);
+	if (uc_stringbuf_memset(buf, off, 0, n / 2 + 1)) {
+		uc_stringbuf_free(buf);
+
+		return NULL;
+	}
 
 	for (i = 0, n = 0; i < len; i++) {
 		if (!isxdigit(p[i]))
@@ -6029,7 +6067,7 @@ uc_hexdec(uc_vm_t *vm, size_t nargs)
 	}
 
 	/* do not include sentinel `\0` in string length */
-	buf->bpos--;
+	uc_stringbuf_truncate(buf, uc_stringbuf_length(buf) - 1);
 
 	return ucv_stringbuf_finish(buf);
 }

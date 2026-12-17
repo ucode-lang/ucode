@@ -738,7 +738,7 @@ uc_value_t *uc_ctype_repr_complex(void *sp, CTSize size)
 	if (!(im.u32.hi & 0x80000000u) || im.n != im.n)
 		ucv_stringbuf_append(sb, "+");
 	ucv_stringbuf_printf(sb, "%.14g", im.n);
-	if (sb->buf[sb->bpos - 1] >= 'a')
+	if (sb->buf[uc_stringbuf_length(sb) - 1] >= 'a')
 		ucv_stringbuf_append(sb, "I");
 	else
 		ucv_stringbuf_append(sb, "i");

@@ -88,22 +88,23 @@ static const char * ziniterr(int ret)
 static int
 def_chunks(zstrm_t * const zstrm)
 {
+	size_t off;
 	int ret;
 
 	/* run deflate() on input until output buffer not full */
 	do {
-		if (printbuf_memset(zstrm->outbuf, -1, 0, CHUNK))
+		off = uc_stringbuf_length(zstrm->outbuf);
+
+		if (uc_stringbuf_memset(zstrm->outbuf, off, 0, CHUNK))
 			return Z_MEM_ERROR;
 
-		zstrm->outbuf->bpos -= CHUNK;
-
 		zstrm->strm.avail_out = CHUNK;
-		zstrm->strm.next_out = (unsigned char *)(zstrm->outbuf->buf + zstrm->outbuf->bpos);
+		zstrm->strm.next_out = (unsigned char *)(zstrm->outbuf->buf + off);
 
 		ret = deflate(&zstrm->strm, zstrm->flush);
 		assert(ret != Z_STREAM_ERROR);
 
-		zstrm->outbuf->bpos += CHUNK - zstrm->strm.avail_out;
+		uc_stringbuf_truncate(zstrm->outbuf, off + CHUNK - zstrm->strm.avail_out);
 	} while (zstrm->strm.avail_out == 0);
 	assert(zstrm->strm.avail_in == 0);	// all input will be used
 
@@ -274,14 +275,14 @@ uc_zlib_deflate(uc_vm_t * const vm, const size_t nargs)
 	default:
 		uc_vm_raise_exception(vm, EXCEPTION_TYPE,
 				      "Passed value is neither a string nor an object");
-		printbuf_free(zstrm.outbuf);
+		uc_stringbuf_free(zstrm.outbuf);
 		goto out;
 	}
 
 	if (!success) {
 		if (vm->exception.type == EXCEPTION_NONE)	// do not clobber previous exception
 			uc_vm_raise_exception(vm, EXCEPTION_RUNTIME, "Zlib error: %s", zstrm.strm.msg);
-		printbuf_free(zstrm.outbuf);
+		uc_stringbuf_free(zstrm.outbuf);
 		goto out;
 	}
 
@@ -295,17 +296,18 @@ out:
 static int
 inf_chunks(zstrm_t * const zstrm)
 {
+	size_t off;
 	int ret;
 
 	/* run inflate() on input until output buffer not full */
 	do {
-		if (printbuf_memset(zstrm->outbuf, -1, 0, CHUNK))
+		off = uc_stringbuf_length(zstrm->outbuf);
+
+		if (uc_stringbuf_memset(zstrm->outbuf, off, 0, CHUNK))
 			return Z_MEM_ERROR;
 
-		zstrm->outbuf->bpos -= CHUNK;
-
 		zstrm->strm.avail_out = CHUNK;
-		zstrm->strm.next_out = (unsigned char *)(zstrm->outbuf->buf + zstrm->outbuf->bpos);
+		zstrm->strm.next_out = (unsigned char *)(zstrm->outbuf->buf + off);
 
 		ret = inflate(&zstrm->strm, zstrm->flush);
 		assert(ret != Z_STREAM_ERROR);
@@ -313,10 +315,12 @@ inf_chunks(zstrm_t * const zstrm)
 		case Z_NEED_DICT:
 		case Z_DATA_ERROR:
 		case Z_MEM_ERROR:
+			uc_stringbuf_truncate(zstrm->outbuf, off);
+
 			return ret;
 		}
 
-		zstrm->outbuf->bpos += CHUNK - zstrm->strm.avail_out;
+		uc_stringbuf_truncate(zstrm->outbuf, off + CHUNK - zstrm->strm.avail_out);
 	} while (zstrm->strm.avail_out == 0);
 
 	return ret;
@@ -475,14 +479,14 @@ uc_zlib_inflate(uc_vm_t * const vm, const size_t nargs)
 	default:
 		uc_vm_raise_exception(vm, EXCEPTION_TYPE,
 				      "Passed value is neither a string nor an object");
-		printbuf_free(zstrm.outbuf);
+		uc_stringbuf_free(zstrm.outbuf);
 		goto out;
 	}
 
 	if (!success) {
 		if (vm->exception.type == EXCEPTION_NONE)	// do not clobber previous exception
 			uc_vm_raise_exception(vm, EXCEPTION_RUNTIME, "Zlib error: %s", zstrm.strm.msg);
-		printbuf_free(zstrm.outbuf);
+		uc_stringbuf_free(zstrm.outbuf);
 		goto out;
 	}
 
@@ -925,7 +929,7 @@ static void destroy_zstrmd(void *z)
 
 	if (zstrm) {
 		(void)deflateEnd(&zstrm->strm);
-		printbuf_free(zstrm->outbuf);
+		uc_stringbuf_free(zstrm->outbuf);
 		free(zstrm);
 	}
 }
@@ -936,7 +940,7 @@ static void destroy_zstrmi(void *z)
 
 	if (zstrm) {
 		(void)inflateEnd(&zstrm->strm);
-		printbuf_free(zstrm->outbuf);
+		uc_stringbuf_free(zstrm->outbuf);
 		free(zstrm);
 	}
 }

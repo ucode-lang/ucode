@@ -21,6 +21,7 @@
 
 #include <stdio.h>
 #include <stddef.h>
+#include <stdint.h>
 #include <stdlib.h>
 #include <stdbool.h>
 #include <stdarg.h> /* va_start(), va_end(), va_list */
@@ -126,16 +127,55 @@ static inline int xvasprintf(char **strp, const char *fmt, va_list ap) {
 	return len;
 }
 
-static inline struct printbuf *xprintbuf_new(void) {
-	struct printbuf *pb = printbuf_new();
+/* string buffers; `buf` is NUL-terminated after `bpos` bytes */
 
-	if (!pb) {
+typedef struct {
+	char *buf;
+	size_t bpos;
+	size_t size;
+} uc_stringbuf_t;
+
+uc_stringbuf_t *uc_stringbuf_new(void);
+void uc_stringbuf_free(uc_stringbuf_t *sb);
+void uc_stringbuf_grow(uc_stringbuf_t *sb, size_t size);
+int uc_stringbuf_memset(uc_stringbuf_t *sb, size_t offset, int c, size_t len);
+void uc_stringbuf_reset(uc_stringbuf_t *sb);
+__attribute__((format(printf, 2, 3)))
+int uc_stringbuf_printf(uc_stringbuf_t *sb, const char *fmt, ...);
+
+static inline void
+uc_stringbuf_add(uc_stringbuf_t *sb, const char *s, size_t len)
+{
+	if (len >= SIZE_MAX - sb->bpos) {
 		fprintf(stderr, "Out of memory\n");
 		abort();
 	}
 
-	return pb;
+	if (sb->bpos + len + 1 > sb->size)
+		uc_stringbuf_grow(sb, sb->bpos + len + 1);
+
+	memcpy(sb->buf + sb->bpos, s, len);
+	sb->bpos += len;
+	sb->buf[sb->bpos] = 0;
 }
+
+static inline size_t
+uc_stringbuf_length(uc_stringbuf_t *sb)
+{
+	return sb->bpos;
+}
+
+static inline void
+uc_stringbuf_truncate(uc_stringbuf_t *sb, size_t len)
+{
+	if (len >= sb->bpos)
+		return;
+
+	sb->bpos = len;
+	sb->buf[len] = 0;
+}
+
+#define uc_stringbuf_append(sb, str) uc_stringbuf_add((sb), "" str, sizeof(str) - 1)
 
 
 /* linked lists */

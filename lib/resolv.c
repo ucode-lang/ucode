@@ -527,12 +527,12 @@ parse_reply(uc_vm_t *vm, uc_value_t *res_obj, const unsigned char *msg, size_t l
 
 					if (n > rdlen) {
 						set_error(EBADMSG, "TXT string exceeds record length");
-						printbuf_free(buf);
+						uc_stringbuf_free(buf);
 
 						return -1;
 					}
 
-					if (buf->bpos > 0)
+					if (p > ns_rr_rdata(rr) + 1)
 						ucv_stringbuf_append(buf, " ");
 
 					ucv_stringbuf_addstr(buf, (const char *)p, n);

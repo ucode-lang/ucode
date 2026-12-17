@@ -251,7 +251,7 @@ args_get_(uc_vm_t *vm, size_t nargs, int *fdptr, ...)
 static void
 strbuf_free(uc_stringbuf_t *sb)
 {
-	printbuf_free(sb);
+	uc_stringbuf_free(sb);
 }
 
 static bool
@@ -261,7 +261,7 @@ strbuf_grow(uc_stringbuf_t *sb, size_t size)
 		if (size > (size_t)INT_MAX - sizeof(uc_string_t))
 			err_return(EOVERFLOW, "Requested size too large");
 
-		if (printbuf_memset(sb, sizeof(uc_string_t) + size - 1, '\0', 1))
+		if (uc_stringbuf_memset(sb, sizeof(uc_string_t) + size - 1, '\0', 1))
 			err_return(ENOMEM, "Out of memory");
 	}
 
@@ -277,7 +277,7 @@ strbuf_data(uc_stringbuf_t *sb)
 static size_t
 strbuf_size(uc_stringbuf_t *sb)
 {
-	return (size_t)sb->bpos - sizeof(uc_string_t);
+	return uc_stringbuf_length(sb) - sizeof(uc_string_t);
 }
 
 static uc_value_t *
@@ -311,7 +311,7 @@ strbuf_alloc(size_t size)
 	uc_stringbuf_t *sb = ucv_stringbuf_new();
 
 	if (!strbuf_grow(sb, size)) {
-		printbuf_free(sb);
+		uc_stringbuf_free(sb);
 
 		return NULL;
 	}
