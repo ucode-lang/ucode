@@ -123,7 +123,7 @@ uc_chunk_stmt_end(uc_chunk_t *chunk, size_t offset)
 		uc_vector_push(offsets, { OFFSETINFO_MAX_BYTES, 0 });
 	}
 
-	if (i > 0 || o == NULL || OFFSETINFO_IS_END(o)) {
+	if (i > 0 || offsets->count == 0 || OFFSETINFO_IS_END(o)) {
 		/* advance by `i` bytes, set start of statement flag */
 		uc_vector_push(offsets, { i, 0x80 });
 	}
