@@ -1961,7 +1961,7 @@ uc_nl_convert_rta_numrange(const uc_nl_attr_spec_t *spec, struct nl_msg *msg, st
 		n2 = ucv_int64_new(swap ? ntohl(ranges.u32->high) : ranges.u32->high);
 	}
 
-	arr = ucv_array_new(vm);
+	arr = ucv_array_new_length(vm, 2);
 
 	ucv_array_push(arr, n1);
 	ucv_array_push(arr, n2);
@@ -3379,7 +3379,7 @@ uc_nl_convert_attr(const uc_nl_attr_spec_t *spec, struct nl_msg *msg, char *base
 		if (flags.mask == 0)
 			return ucv_uint64_new(flags.flags);
 
-		v = ucv_array_new(vm);
+		v = ucv_array_new_length(vm, 2);
 
 		ucv_array_push(v, ucv_uint64_new(flags.flags));
 		ucv_array_push(v, ucv_uint64_new(flags.mask));

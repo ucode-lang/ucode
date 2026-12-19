@@ -1114,15 +1114,13 @@ uc_lexer_init(uc_lexer_t *lex, uc_parse_config_t *config, uc_source_t *source)
 	lex->off = 0;
 	lex->rbuf = NULL;
 
-	lex->buffer.count = 0;
-	lex->buffer.entries = NULL;
+	uc_vector_init(&lex->buffer);
 
 	lex->lead_surrogate = 0;
 
 	lex->lastoff = 0;
 
-	lex->templates.count = 0;
-	lex->templates.entries = NULL;
+	uc_vector_init(&lex->templates);
 
 	if (config && config->raw_mode) {
 		lex->state = UC_LEX_IDENTIFY_TOKEN;

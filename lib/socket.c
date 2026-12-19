@@ -2902,7 +2902,7 @@ uc_socket_addrinfo(uc_vm_t *vm, size_t nargs)
 static uc_value_t *
 uc_socket_poll(uc_vm_t *vm, size_t nargs)
 {
-	struct { struct pollfd *entries; size_t count; } pfds = { 0 };
+	uc_vector(struct pollfd) pfds = { 0 };
 	uc_value_t *timeoutarg, *rv, *item;
 	int64_t timeout;
 	int ret;
@@ -3030,8 +3030,8 @@ uc_socket_connect(uc_vm_t *vm, size_t nargs)
 		int fd;
 	} *ap;
 
-	struct { struct address *entries; size_t count; } addresses = { 0 };
-	struct { struct pollfd *entries; size_t count; } pollfds = { 0 };
+	uc_vector(struct address) addresses = { 0 };
+	uc_vector(struct pollfd) pollfds = { 0 };
 	struct addrinfo *ai_results, *ai_hints, *ai;
 	uc_value_t *host, *serv, *hints, *timeout;
 	const char *errmsg = NULL;
@@ -3631,7 +3631,7 @@ uc_socket_pair(uc_vm_t *vm, size_t nargs)
 	}
 #endif
 
-	res = ucv_array_new(vm);
+	res = ucv_array_new_length(vm, 2);
 	ucv_array_set(res, 0, ucv_socket_new(vm, sockfds[0]));
 	ucv_array_set(res, 1, ucv_socket_new(vm, sockfds[1]));
 	ok_return(res);

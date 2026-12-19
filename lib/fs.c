@@ -2571,7 +2571,7 @@ uc_fs_glob(uc_vm_t *vm, size_t nargs)
 		glob(ucv_string_get(pat), i ? GLOB_APPEND : 0, NULL, &gl);
 	}
 
-	arr = ucv_array_new(vm);
+	arr = ucv_array_new_length(vm, gl.gl_pathc);
 
 	for (i = 0; i < gl.gl_pathc; i++)
 		ucv_array_push(arr, ucv_string_new(gl.gl_pathv[i]));

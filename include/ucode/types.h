@@ -124,9 +124,8 @@ typedef struct {
 typedef struct {
 	uc_value_t header;
 	uc_weakref_t ref;
-	size_t count;
 	uc_value_t *proto;
-	uc_value_t **entries;
+	uc_vector(uc_value_t *);
 } uc_array_t;
 
 /* `key` is a value of any type. A deleted entry has a marker as its key; its

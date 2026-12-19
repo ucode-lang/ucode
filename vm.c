@@ -143,7 +143,7 @@ uc_vm_alloc_global_scope(uc_vm_t *vm)
 	scope = ucv_object_new(vm);
 
 	/* build default require() search path */
-	arr = ucv_array_new(vm);
+	arr = ucv_array_new_length(vm, vm->config->module_search_path.count);
 
 	for (i = 0; i < vm->config->module_search_path.count; i++)
 		ucv_array_push(arr, ucv_string_new(vm->config->module_search_path.entries[i]));
@@ -930,7 +930,7 @@ uc_vm_frame_dump(uc_vm_t *vm, uc_callframe_t *frame)
 		frame - vm->callframes.entries);
 
 	fprintf(stderr, "   |- stackframe %zu/%zu\n",
-		frame->stackframe, vm->stack.count);
+		frame->stackframe, (size_t)vm->stack.count);
 
 	fprintf(stderr, "   |- ctx %s\n",
 		uc_vm_format_val(vm, frame->ctx));
@@ -1007,7 +1007,7 @@ uc_vm_stack_push(uc_vm_t *vm, uc_value_t *value)
 
 	if (vm->trace) {
 		fprintf(stderr, "  [+%zd] %s\n",
-			vm->stack.count - 1,
+			(size_t)vm->stack.count - 1,
 			uc_vm_format_val(vm, vm->stack.entries[vm->stack.count - 1]));
 	}
 }
@@ -1023,7 +1023,7 @@ uc_vm_stack_pop(uc_vm_t *vm)
 
 	if (vm->trace) {
 		fprintf(stderr, "  [-%zd] %s\n",
-			vm->stack.count,
+			(size_t)vm->stack.count,
 			uc_vm_format_val(vm, rv));
 	}
 

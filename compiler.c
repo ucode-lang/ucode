@@ -138,11 +138,9 @@ uc_compiler_init(uc_compiler_t *compiler, const char *name, uc_source_t *source,
 	compiler->program = program;
 	compiler->function = uc_program_function_new(program, name, source, srcpos);
 
-	compiler->locals.count = 0;
-	compiler->locals.entries = NULL;
+	uc_vector_init(&compiler->locals);
 
-	compiler->upvals.count = 0;
-	compiler->upvals.entries = NULL;
+	uc_vector_init(&compiler->upvals);
 
 	compiler->patchlist = NULL;
 
@@ -2712,6 +2710,7 @@ uc_compiler_literal_follow(uc_compiler_t *compiler)
 	parser->scanned.to = end;
 	parser->scanned.count = enclosed.count;
 	parser->scanned.entries = enclosed.entries;
+	parser->scanned.capacity = enclosed.capacity;
 
 	return follow;
 }
