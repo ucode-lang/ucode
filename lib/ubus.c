@@ -603,6 +603,7 @@ typedef struct {
 	struct ubus_context *ctx;
 	struct list_head list;
 	char *pattern;
+	bool relisten;
 	uc_vm_t *vm;
 	uc_value_t *res;
 } uc_ubus_listener_t;
@@ -961,17 +962,49 @@ uc_ubus_conn_alloc(uc_vm_t *vm, uc_value_t *timeout, const char *type)
 	return c;
 }
 
+static void uc_ubus_conn_relisten_cb(struct uloop_timeout *timeout);
+
 /*
- * ubus_reconnect() adds a listener's object again, but not its event
- * pattern registration with ubusd: register each listener again.
+ * Before libubus 2026-11-23, ubus_reconnect() adds a listener's object
+ * again, but not its event pattern registration with ubusd: register each
+ * listener again. A newer libubus registers the patterns itself; the second
+ * registration costs a pattern entry in ubusd, which sends an event once per
+ * object. A registration that fails while the connection stays up is tried
+ * again a second later; if the connection drops instead, the next reconnect
+ * registers all of them again.
  */
 static void
 uc_ubus_conn_relisten(uc_ubus_connection_t *c)
 {
 	uc_ubus_listener_t *uul;
+	bool retry = false;
 
-	list_for_each_entry(uul, &c->listeners, list)
-		ubus_register_event_handler(&c->ctx, &uul->ev, uul->pattern);
+	list_for_each_entry(uul, &c->listeners, list) {
+		if (!uul->relisten)
+			continue;
+
+		if (ubus_register_event_handler(&c->ctx, &uul->ev, uul->pattern))
+			retry = true;
+		else
+			uul->relisten = false;
+	}
+
+	if (retry && !c->disconnected && !c->ctx.sock.eof &&
+	    !c->reconnect.pending) {
+		c->reconnect.cb = uc_ubus_conn_relisten_cb;
+		uloop_timeout_set(&c->reconnect, 1000);
+	}
+}
+
+static void
+uc_ubus_conn_relisten_cb(struct uloop_timeout *timeout)
+{
+	uc_ubus_connection_t *c = container_of(timeout, uc_ubus_connection_t, reconnect);
+
+	if (c->disconnected || c->ctx.sock.eof)
+		return;
+
+	uc_ubus_conn_relisten(c);
 }
 
 /*
@@ -987,13 +1020,25 @@ static void
 uc_ubus_conn_reconnect_cb(struct uloop_timeout *timeout)
 {
 	uc_ubus_connection_t *c = container_of(timeout, uc_ubus_connection_t, reconnect);
+	uc_ubus_listener_t *uul;
+
+	if (c->disconnected)
+		return;
 
 	if (ubus_reconnect(&c->ctx, c->path)) {
+		/* an older libubus closes the new socket on a failed handshake
+		 * but leaves its number in sock.fd, where the connection would
+		 * look live and a later close() could hit a reused descriptor */
+		c->ctx.sock.fd = -1;
 		uloop_timeout_set(timeout, 1000);
 		return;
 	}
 
 	ubus_add_uloop(&c->ctx);
+
+	list_for_each_entry(uul, &c->listeners, list)
+		uul->relisten = true;
+
 	uc_ubus_conn_relisten(c);
 }
 
@@ -1001,6 +1046,11 @@ static void
 uc_ubus_conn_lost_cb(struct ubus_context *ctx)
 {
 	uc_ubus_connection_t *c = container_of(ctx, uc_ubus_connection_t, ctx);
+
+	/* disconnect() from within a callback closes the socket while libubus
+	 * is still reading it, and libubus then reports the connection lost */
+	if (c->disconnected)
+		return;
 
 	c->reconnect.cb = uc_ubus_conn_reconnect_cb;
 	uloop_timeout_set(&c->reconnect, 1000);
@@ -1058,7 +1108,7 @@ uc_ubus_connect(uc_vm_t *vm, size_t nargs)
 	ucv_resource_persistent_set(c->res, true);
 
 	if (socket)
-		c->path = strdup(ucv_string_get(socket));
+		c->path = xstrdup(ucv_string_get(socket));
 
 	c->ctx.connection_lost = uc_ubus_conn_lost_cb;
 
@@ -1098,7 +1148,9 @@ _conn_get(uc_vm_t *vm, uc_ubus_connection_t **conn)
 		res = uc_vm_registry_get(vm, "ubus.connection");
 		c = ucv_resource_data(res, "ubus.connection");
 
-		if (c && c->ctx.sock.fd >= 0)
+		/* a shared connection that ubusd dropped reconnects by itself;
+		 * keep it rather than open a second one beside it */
+		if (c && (c->ctx.sock.fd >= 0 || c->reconnect.pending))
 			goto out;
 
 		c = uc_ubus_conn_alloc(vm, NULL, "ubus.connection");
@@ -3045,6 +3097,11 @@ uc_ubus_listener_remove_common(uc_ubus_listener_t *uul)
  *
  * Returns `null` if the listener could not be removed.
  *
+ * Removing a listener needs ubusd: while the connection is down, removal
+ * fails and the listener stays. Once the connection is back it is
+ * registered again with the other listeners, and `remove()` can be
+ * called again.
+ *
  * @function module:ubus.listener#remove
  *
  * @returns {?boolean}
@@ -3159,7 +3216,7 @@ uc_ubus_listener(uc_vm_t *vm, size_t nargs)
 	ucv_resource_value_set(res, LISTEN_RES_CONN, ucv_get(c->res));
 	ucv_resource_value_set(res, LISTEN_RES_CB, ucv_get(cb));
 
-	uul->pattern = strdup(ucv_string_get(pattern));
+	uul->pattern = xstrdup(ucv_string_get(pattern));
 	list_add_tail(&uul->list, &c->listeners);
 
 	ok_return(ucv_get(res));
@@ -3633,11 +3690,12 @@ uc_ubus_conn_teardown(uc_ubus_connection_t *c)
 	 * the fd, timer and msgbuf -- it never frees the uc_ubus_connection_t
 	 * struct itself, which is owned by the resource refcount and freed in
 	 * free_connection() once that reaches zero. */
+	uloop_timeout_cancel(&c->reconnect);
+
 	if (c->disconnected)
 		return;
 
 	c->disconnected = true;
-	uloop_timeout_cancel(&c->reconnect);
 
 	if (c->fd_handle && c->ctx.sock.fd >= 0) {
 		uloop_fd_delete(&c->ctx.sock);
