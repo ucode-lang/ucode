@@ -590,25 +590,25 @@ read_size_t(uc_source_t *in, size_t *n, size_t size, const char *subj, char **er
 static bool
 _read_vector(uc_source_t *in, void *ptr, size_t itemsize, const char *subj, char **errp)
 {
-	struct { size_t count; void *data; } *vec = ptr;
+	uc_vector(void) *vec = ptr;
 	size_t rlen, len;
 	char subjbuf[64];
 
 	snprintf(subjbuf, sizeof(subjbuf), "%s vector size", subj);
 
-	if (!read_count(in, &vec->count, itemsize, subjbuf, errp))
+	if (!read_count(in, &len, itemsize, subjbuf, errp))
 		return false;
 
-	vec->data = xcalloc(vec->count, itemsize);
+	vec->count = len;
+	vec->entries = xcalloc(vec->count, itemsize);
 
-	len = vec->count;
-	rlen = uc_source_read(in, vec->data, len * itemsize);
+	rlen = uc_source_read(in, vec->entries, len * itemsize);
 
 	if (rlen != len * itemsize) {
-		free(vec->data);
+		free(vec->entries);
 
 		vec->count = 0;
-		vec->data = NULL;
+		vec->entries = NULL;
 
 		snprintf(subjbuf, sizeof(subjbuf), "%s vector data", subj);
 
@@ -823,7 +823,7 @@ read_chunk(uc_source_t *in, uc_chunk_t *chunk, uint32_t flags, const char *subj,
 	uc_varrange_t *varrange;
 	uc_ehrange_t *ehrange;
 	char subjbuf[192];
-	size_t i;
+	size_t i, count;
 
 	/* read bytecode data */
 	snprintf(subjbuf, sizeof(subjbuf), "%s byte code", subj);
@@ -835,17 +835,18 @@ read_chunk(uc_source_t *in, uc_chunk_t *chunk, uint32_t flags, const char *subj,
 	if (flags & UC_FUNCTION_F_HAS_EXCEPTIONS) {
 		snprintf(subjbuf, sizeof(subjbuf), "%s exception ranges count", subj);
 
-		if (!read_count(in, &chunk->ehranges.count,
+		if (!read_count(in, &count,
 		                sizeof(uint32_t) * 4, subjbuf, errp))
 			goto out;
 
+		chunk->ehranges.count = count;
 		chunk->ehranges.entries = xcalloc(
 			sizeof(chunk->ehranges.entries[0]),
 			chunk->ehranges.count);
 
 		for (i = 0; i < chunk->ehranges.count; i++) {
 			snprintf(subjbuf, sizeof(subjbuf), "%s exception range %zu of %zu offset",
-				subj, i, chunk->ehranges.count);
+				subj, i, count);
 
 			ehrange = &chunk->ehranges.entries[i];
 
@@ -861,17 +862,18 @@ read_chunk(uc_source_t *in, uc_chunk_t *chunk, uint32_t flags, const char *subj,
 	if (flags & UC_FUNCTION_F_HAS_VARDBG) {
 		snprintf(subjbuf, sizeof(subjbuf), "%s variable scopes count", subj);
 
-		if (!read_count(in, &chunk->debuginfo.variables.count,
+		if (!read_count(in, &count,
 		                sizeof(uint32_t) * 4, subjbuf, errp))
 			goto out;
 
+		chunk->debuginfo.variables.count = count;
 		chunk->debuginfo.variables.entries = xcalloc(
 			sizeof(chunk->debuginfo.variables.entries[0]),
 			chunk->debuginfo.variables.count);
 
 		for (i = 0; i < chunk->debuginfo.variables.count; i++) {
 			snprintf(subjbuf, sizeof(subjbuf), "%s variable scope %zu of %zu offset",
-				subj, i, chunk->debuginfo.variables.count);
+				subj, i, count);
 
 			varrange = &chunk->debuginfo.variables.entries[i];
 
@@ -904,18 +906,9 @@ read_chunk(uc_source_t *in, uc_chunk_t *chunk, uint32_t flags, const char *subj,
 out:
 	uc_vallist_free(&chunk->debuginfo.varnames);
 
-	free(chunk->entries);
-	free(chunk->ehranges.entries);
-	free(chunk->debuginfo.variables.entries);
-
-	chunk->count = 0;
-	chunk->entries = NULL;
-
-	chunk->ehranges.count = 0;
-	chunk->ehranges.entries = NULL;
-
-	chunk->debuginfo.variables.count = 0;
-	chunk->debuginfo.variables.entries = NULL;
+	uc_vector_clear(chunk);
+	uc_vector_clear(&chunk->ehranges);
+	uc_vector_clear(&chunk->debuginfo.variables);
 
 	return false;
 }

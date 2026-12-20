@@ -182,18 +182,12 @@ typedef struct CType {
 #define CTHASH_MASK	(CTHASH_SIZE-1)
 
 /* C callback state - only vcbid is used for ffi.import() tracking */
-typedef struct {
-  CTypeID1 *entries;
-  size_t count;
-} vcbid_t;
+uc_declare_vector(vcbid_t, CTypeID1);
 
 /* C type state. */
 typedef struct CTState {
 	CTypeID1 hash[CTHASH_SIZE];  /* Hash anchors for C type table. */
-	struct {
-	  size_t count;
-	  CType *entries;
-	} vtab;
+	uc_vector(CType) vtab;
 	vcbid_t vcbid;		/* Callback type table (used by ffi.import) */
 	uc_vm_t *vm;
 } CTState;

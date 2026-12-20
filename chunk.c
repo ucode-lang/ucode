@@ -28,17 +28,10 @@
 void
 uc_chunk_init(uc_chunk_t *chunk)
 {
-	chunk->count = 0;
-	chunk->entries = NULL;
-
-	chunk->ehranges.count = 0;
-	chunk->ehranges.entries = NULL;
-
-	chunk->debuginfo.offsets.count = 0;
-	chunk->debuginfo.offsets.entries = NULL;
-
-	chunk->debuginfo.variables.count = 0;
-	chunk->debuginfo.variables.entries = NULL;
+	uc_vector_init(chunk);
+	uc_vector_init(&chunk->ehranges);
+	uc_vector_init(&chunk->debuginfo.offsets);
+	uc_vector_init(&chunk->debuginfo.variables);
 
 	uc_vallist_init(&chunk->debuginfo.varnames);
 }
@@ -130,7 +123,7 @@ uc_chunk_stmt_end(uc_chunk_t *chunk, size_t offset)
 		uc_vector_push(offsets, { OFFSETINFO_MAX_BYTES, 0 });
 	}
 
-	if (i > 0 || o == NULL || OFFSETINFO_IS_END(o)) {
+	if (i > 0 || offsets->count == 0 || OFFSETINFO_IS_END(o)) {
 		/* advance by `i` bytes, set start of statement flag */
 		uc_vector_push(offsets, { i, 0x80 });
 	}

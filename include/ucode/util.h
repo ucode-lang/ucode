@@ -21,6 +21,7 @@
 
 #include <stdio.h>
 #include <stddef.h>
+#include <stdint.h>
 #include <stdlib.h>
 #include <stdbool.h>
 #include <stdarg.h> /* va_start(), va_end(), va_list */
@@ -168,28 +169,32 @@ static inline void uc_list_remove(uc_list_t *item)
 
 #define UC_VECTOR_INIT_SIZE 8
 
-#define uc_declare_vector(name, type) \
-	typedef struct { \
-		size_t count; \
+#define uc_vector(type) \
+	struct { \
 		type *entries; \
-	} name
+		uint32_t count; \
+		uint32_t capacity; \
+	}
 
-static inline size_t
-uc_vector_capacity(size_t init, size_t count)
+#define uc_declare_vector(name, type) \
+	typedef uc_vector(type) name
+
+static inline uint32_t
+uc_vector_capacity(uint32_t init, uint32_t count)
 {
 	if (count == 0)
 		return init;
 
-	size_t capacity = init;
+	uint64_t capacity = init;
 
-	while (capacity <= count)
+	while (capacity < count)
 		capacity += (capacity >> 1);
 
-	return capacity;
+	return capacity < UINT32_MAX ? (uint32_t)capacity : UINT32_MAX;
 }
 
 static inline void
-uc_vector_reduce_init_(char **base, size_t itemsize, size_t init, size_t count, size_t remove)
+uc_vector_reduce_init_(char **base, size_t itemsize, uint32_t init, uint32_t *capacity, uint32_t count, size_t remove)
 {
 	if (*base == NULL)
 		return;
@@ -197,50 +202,59 @@ uc_vector_reduce_init_(char **base, size_t itemsize, size_t init, size_t count, 
 	if (remove > count)
 		remove = count;
 
-	size_t next_capacity = uc_vector_capacity(init, count - remove);
+	uint32_t next_capacity = uc_vector_capacity(init, count - (uint32_t)remove);
 
-	if (uc_vector_capacity(next_capacity, count) != next_capacity)
+	if (next_capacity < *capacity) {
 		*base = (__typeof__(*base))xrealloc(*base, itemsize * next_capacity);
+		*capacity = next_capacity;
+	}
 }
 
 static inline void *
-uc_vector_extend_init_(char **base, size_t itemsize, size_t init, size_t count, size_t add)
+uc_vector_extend_init_(char **base, size_t itemsize, uint32_t init, uint32_t *capacity, uint32_t count, size_t add)
 {
-	size_t curr_capacity = uc_vector_capacity(init, count);
-
-	if (*base == NULL || count + add >= curr_capacity) {
-		size_t next_capacity = uc_vector_capacity(curr_capacity, count + add);
-
-		*base = (__typeof__(*base))xrealloc(*base, itemsize * next_capacity);
-
-		memset(*base + itemsize * count, 0,
-			itemsize * (next_capacity - count));
+	if (add >= UINT32_MAX - count) {
+		fprintf(stderr, "Out of memory\n");
+		abort();
 	}
+
+	uint32_t next_capacity = uc_vector_capacity(*capacity ? *capacity : init, count + (uint32_t)add);
+
+	*base = (__typeof__(*base))xrealloc(*base, itemsize * next_capacity);
+
+	memset(*base + itemsize * count, 0,
+		itemsize * (next_capacity - count));
+
+	*capacity = next_capacity;
 
 	return *base + itemsize * count;
 }
 
 static inline void
-uc_vector_reduce_(char **base, size_t itemsize, size_t count, size_t remove)
+uc_vector_reduce_(char **base, size_t itemsize, uint32_t *capacity, uint32_t count, size_t remove)
 {
-	uc_vector_reduce_init_(base, itemsize, UC_VECTOR_INIT_SIZE, count, remove);
+	uc_vector_reduce_init_(base, itemsize, UC_VECTOR_INIT_SIZE, capacity, count, remove);
 }
 
 static inline void *
-uc_vector_extend_(char **base, size_t itemsize, size_t count, size_t add)
+uc_vector_extend_(char **base, size_t itemsize, uint32_t *capacity, uint32_t count, size_t add)
 {
-	return uc_vector_extend_init_(base, itemsize, UC_VECTOR_INIT_SIZE, count, add);
+	return uc_vector_extend_init_(base, itemsize, UC_VECTOR_INIT_SIZE, capacity, count, add);
 }
 
 #define uc_vector_reduce_init(vec, init, remove) \
 	uc_vector_reduce_init_((char **)&(vec)->entries, \
-		sizeof((vec)->entries[0]), (init), (vec)->count, (remove))
+		sizeof((vec)->entries[0]), (init), &(vec)->capacity, \
+		(vec)->count, (remove))
 
 #define uc_vector_extend_init(vec, init, add) \
-	(__typeof__((vec)->entries + 0)) uc_vector_extend_init_( \
-		(char **)&(vec)->entries, \
-		sizeof((vec)->entries[0]), \
-		(init), (vec)->count, (add))
+	((__typeof__((vec)->entries + 0)) \
+		((int64_t)(vec)->count + (add) <= (vec)->capacity \
+			? (void *)((vec)->entries + (vec)->count) \
+			: uc_vector_extend_init_( \
+				(char **)&(vec)->entries, \
+				sizeof((vec)->entries[0]), \
+				(init), &(vec)->capacity, (vec)->count, (add))))
 
 #define uc_vector_reduce(vec, remove) \
 	uc_vector_reduce_init((vec), UC_VECTOR_INIT_SIZE, (remove))
@@ -251,11 +265,17 @@ uc_vector_extend_(char **base, size_t itemsize, size_t count, size_t add)
 #define uc_vector_grow(vec) \
 	uc_vector_extend((vec), 1)
 
+#define uc_vector_init(vec) \
+	do { \
+		(vec)->entries = NULL; \
+		(vec)->count = 0; \
+		(vec)->capacity = 0; \
+	} while(0)
+
 #define uc_vector_clear(vec) \
 	do { \
 		free((vec)->entries); \
-		(vec)->entries = NULL; \
-		(vec)->count = 0; \
+		uc_vector_init(vec); \
 	} while(0)
 
 #define uc_vector_first(vec) \

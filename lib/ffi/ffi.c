@@ -1109,10 +1109,7 @@ typedef struct {
 	};
 } path_token;
 
-typedef struct {
-	path_token *entries;
-	size_t count;
-} path_tokens;
+uc_declare_vector(path_tokens, path_token);
 
 /* Free path tokens */
 static void
@@ -2324,20 +2321,11 @@ uc_ctype_call(uc_vm_t *vm, size_t nargs)
 		fid = ctf->sib;
 	}
 
-	struct {
-		size_t count;
-		ffi_type **entries;
-	} argtypes = { 0 };
+	uc_vector(ffi_type *) argtypes = { 0 };
 
-	struct {
-		size_t count;
-		void **entries;
-	} argvalues = { 0 };
+	uc_vector(void *) argvalues = { 0 };
 
-	struct {
-		size_t count;
-		void **entries;
-	} argmem = { 0 };
+	uc_vector(void *) argmem = { 0 };
 
 	uc_value_t *rv = NULL;
 	size_t nfixedargs = 0;

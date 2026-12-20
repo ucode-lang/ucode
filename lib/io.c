@@ -286,7 +286,7 @@ uc_io_tcgetattr(uc_vm_t *vm, size_t nargs)
 	ucv_object_add(attrs, "ispeed", ucv_uint64_new(cfgetispeed(&tios)));
 	ucv_object_add(attrs, "ospeed", ucv_uint64_new(cfgetospeed(&tios)));
 
-	uc_value_t *cc_array = ucv_array_new(vm);
+	uc_value_t *cc_array = ucv_array_new_length(vm, NCCS);
 	for (i = 0; i < NCCS; i++) {
 		ucv_array_push(cc_array, ucv_int64_new((unsigned char)tios.c_cc[i]));
 	}
@@ -1321,7 +1321,7 @@ uc_io_pipe(uc_vm_t *vm, size_t nargs)
 	read_handle->fd = fds[0];
 	read_handle->close_on_free = true;
 
-	result = ucv_array_new(vm);
+	result = ucv_array_new_length(vm, 2);
 	ucv_array_push(result, res);
 
 	res = ucv_resource_create_ex(vm, "io.handle", (void **)&write_handle, 0,

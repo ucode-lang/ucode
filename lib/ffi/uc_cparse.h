@@ -46,6 +46,8 @@ typedef struct CPValue {
   CTypeID id;		/* C Type ID of the value. */
 } CPValue;
 
+uc_declare_vector(CPFuncIDs, CTypeID);
+
 /* C parser state. */
 typedef struct CPState {
   CPChar c;		/* Current character. */
@@ -66,8 +68,8 @@ typedef struct CPState {
   uc_value_t *uv_str;
   uc_value_t **uv_param;
   char *error;
-  struct cp_func_ids_buf { size_t count; CTypeID *entries; } func_ids_buf;  /* Optional buffer to collect function type IDs */
-  struct cp_func_ids_buf *func_ids;     /* Pointer to func_ids_buf or external buffer */
+  CPFuncIDs func_ids_buf;  /* Optional buffer to collect function type IDs */
+  CPFuncIDs *func_ids;     /* Pointer to func_ids_buf or external buffer */
 } CPState;
 
 UC_NOAPI bool uc_cparse(CPState *cp);

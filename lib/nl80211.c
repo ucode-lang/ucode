@@ -2478,6 +2478,7 @@ static int
 uc_nl_find_family_id(nl80211_conn_t *conn, const char *name)
 {
 	struct genl_family *fam;
+	int id;
 
 	if (!conn->cache && genl_ctrl_alloc_cache(conn->sock, &conn->cache))
 		return -NLE_NOMEM;
@@ -2487,7 +2488,10 @@ uc_nl_find_family_id(nl80211_conn_t *conn, const char *name)
 	if (!fam)
 		return -NLE_OBJ_NOTFOUND;
 
-	return genl_family_get_id(fam);
+	id = genl_family_get_id(fam);
+	genl_family_put(fam);
+
+	return id;
 }
 
 static int

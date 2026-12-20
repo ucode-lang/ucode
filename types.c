@@ -1566,10 +1566,7 @@ static void
 ucv_object_sort_common(uc_value_t *uv, object_sort_ctx_t *ctx)
 {
 	uc_object_t *object = ucv_as_object(uv);
-	struct {
-		size_t count;
-		uc_object_entry_t *entries;
-	} entries;
+	uc_vector(uc_object_entry_t) entries;
 	size_t size;
 
 	if (ucv_type(uv) != UC_OBJECT || ucv_is_constant(uv) || object->count <= 1)
@@ -2732,7 +2729,7 @@ static bool
 uc_re_class_write(const uc_re_units_t *units, bool neg, uc_re_bytes_t *expr,
                   bool *has_lf)
 {
-	uc_re_bytes_t body = { 0, NULL };
+	uc_re_bytes_t body = { 0 };
 	bool front_bracket = false, dash = false, caret = false;
 	bool bracket = false, backslash = false;
 	size_t i;
@@ -2931,8 +2928,8 @@ static bool
 uc_re_class_prepare(const char **pp, uc_re_bytes_t *out, bool multiline,
                     uc_re_groups_t *grp, char **error)
 {
-	uc_re_units_t units = { 0, NULL };
-	uc_re_bytes_t expr = { 0, NULL };
+	uc_re_units_t units = { 0 };
+	uc_re_bytes_t expr = { 0 };
 	const char *p = *pp;
 	bool neg, has_lf;
 
@@ -3017,7 +3014,7 @@ uc_regexp_prepare(const char *pattern, unsigned int flags, bool wrap,
 	bool multiline = (flags & UC_REGEXP_MULTILINE) != 0;
 	bool dotall = (flags & UC_REGEXP_DOTALL) != 0;
 	const char *dotall_class = uc_re_dotall_class();
-	uc_re_bytes_t lit = { 0, NULL };
+	uc_re_bytes_t lit = { 0 };
 	enum uc_re_esc kind;
 	const char *p;
 
@@ -3126,8 +3123,8 @@ uc_value_t *
 ucv_regexp_new_ex(const char *pattern, unsigned int flags, char **error)
 {
 	int cflags = REG_EXTENDED, res;
-	uc_re_bytes_t expr = { 0, NULL };
-	uc_re_groups_t grp = { 0, { 0, NULL } };
+	uc_re_bytes_t expr = { 0 };
+	uc_re_groups_t grp = { 0 };
 	uint32_t *map;
 	uc_regexp_t *re;
 	size_t j, n, len, maplen;
@@ -3452,7 +3449,7 @@ ucv_from_json(uc_vm_t *vm, json_object *jso)
 
 		return &arr->header;
 		*/
-		uv = ucv_array_new(vm);
+		uv = ucv_array_new_length(vm, json_object_array_length(jso));
 
 		for (i = 0; i < json_object_array_length(jso); i++) {
 			item = ucv_from_json(vm, json_object_array_get_idx(jso, i));

@@ -52,8 +52,8 @@ struct uc_source {
 	bool done, sized, moved;
 	uc_lineinfo_t lineinfo;
 	struct {
-		size_t count, offset;
-		uc_value_t **entries;
+		size_t offset;
+		uc_vector(uc_value_t *);
 	} exports;
 };
 
@@ -78,8 +78,7 @@ uc_declare_vector(uc_variables_t, uc_varrange_t);
 uc_declare_vector(uc_offsetinfo_t, uc_offset_t);
 
 typedef struct {
-	size_t count;
-	uint8_t *entries;
+	uc_vector(uint8_t);
 	uc_ehranges_t ehranges;
 	struct {
 		uc_variables_t variables;
