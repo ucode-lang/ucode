@@ -249,7 +249,7 @@ uc_vector_extend_(char **base, size_t itemsize, uint32_t *capacity, uint32_t cou
 
 #define uc_vector_extend_init(vec, init, add) \
 	((__typeof__((vec)->entries + 0)) \
-		((size_t)(vec)->count + (add) < (vec)->capacity \
+		((int64_t)(vec)->count + (add) < (vec)->capacity \
 			? (void *)((vec)->entries + (vec)->count) \
 			: uc_vector_extend_init_( \
 				(char **)&(vec)->entries, \
