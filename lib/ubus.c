@@ -1176,7 +1176,9 @@ _conn_get(uc_vm_t *vm, uc_ubus_connection_t **conn)
 		if (!c)
 			err_return(UBUS_STATUS_INVALID_ARGUMENT, "Invalid connection context");
 
-		if (c->ctx.sock.fd < 0)
+		/* one that waits to reconnect has no socket, but is not closed:
+		 * disconnect() must still reach it and stop the reconnect */
+		if (c->ctx.sock.fd < 0 && !c->reconnect.pending)
 			err_return(UBUS_STATUS_CONNECTION_FAILED, "Connection is closed");
 	}
 
