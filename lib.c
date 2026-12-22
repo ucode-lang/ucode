@@ -5888,9 +5888,16 @@ uc_strptime(uc_vm_t *vm, size_t nargs)
 static uc_value_t *
 uc_clock(uc_vm_t *vm, size_t nargs)
 {
-	clockid_t id = ucv_is_truish(uc_fn_arg(0)) ? CLOCK_MONOTONIC : CLOCK_REALTIME;
+	uc_value_t *arg = uc_fn_arg(0);
+	clockid_t id;
 	struct timespec ts;
 	uc_value_t *res;
+
+	if (ucv_type(arg) == UC_INTEGER) {
+		id = (clockid_t)ucv_int64_get(uc_fn_arg(0));
+	} else {
+		id = ucv_is_truish(arg) ? CLOCK_MONOTONIC : CLOCK_REALTIME;
+	}
 
 	if (clock_gettime(id, &ts) == -1)
 		return NULL;
@@ -6721,6 +6728,11 @@ void
 uc_stdlib_load(uc_value_t *scope)
 {
 	uc_function_list_register(scope, uc_stdlib_functions);
+	#define ADD_CONST(x) ucv_object_add(scope, #x, ucv_int64_new(x))
+	ADD_CONST(CLOCK_REALTIME);
+	ADD_CONST(CLOCK_MONOTONIC);
+	ADD_CONST(CLOCK_MONOTONIC_RAW);
+	ADD_CONST(CLOCK_BOOTTIME);
 }
 
 uc_cfn_ptr_t
