@@ -167,6 +167,11 @@ uc_vm_alloc_global_scope(uc_vm_t *vm)
 static void
 uc_vm_output_exception(uc_vm_t *vm, uc_exception_t *ex);
 
+/* The signal handler changes the bitmaps. If that took a lock, the handler could
+ * wait for the code it has interrupted. */
+_Static_assert(__atomic_always_lock_free(sizeof(unsigned long), 0),
+	"signal bitmaps need atomic operations without a lock");
+
 typedef struct {
 	uc_vm_t *vm;
 	pthread_t thread;
@@ -417,7 +422,7 @@ uc_vm_signal_handler(int sig)
 		/* Detect and clear a forwarded wakeup for this thread. */
 		for (i = 0; i < registry->capacity; i++) {
 			uc_vm_t *vm = registry->vms[i].vm;
-			uint64_t old;
+			unsigned long old;
 
 			if (!vm || registry->vms[i].thread != self)
 				continue;
@@ -4119,7 +4124,7 @@ uc_vm_signal_dispatch(uc_vm_t *vm)
 {
 	uc_exception_type_t ex = EXCEPTION_NONE;
 	uc_value_t *handler;
-	uint64_t bits, mask, pending[ARRAY_SIZE(vm->signal.raised)];
+	unsigned long bits, mask, pending[ARRAY_SIZE(vm->signal.raised)];
 	size_t i, j;
 	char drain[64];
 	int sig, rv, saved_errno;
@@ -4145,8 +4150,8 @@ uc_vm_signal_dispatch(uc_vm_t *vm)
 	for (i = 0; i < ARRAY_SIZE(pending) && ex == EXCEPTION_NONE; i++) {
 		bits = pending[i];
 
-		for (j = 0; j < 64; j++) {
-			sig = i * 64 + j + 1;
+		for (j = 0; j < UC_SIGNAL_SET_WORD_BITS; j++) {
+			sig = i * UC_SIGNAL_SET_WORD_BITS + j + 1;
 
 			if (sig >= UC_SYSTEM_SIGNAL_COUNT)
 				break;
@@ -4203,7 +4208,7 @@ static inline bool
 uc_vm_signal_pending(uc_vm_t *vm)
 {
 	for (size_t i = 0; i < ARRAY_SIZE(vm->signal.raised); i++)
-		if (vm->signal.raised[i])
+		if (__atomic_load_n(&vm->signal.raised[i], __ATOMIC_RELAXED))
 			return true;
 
 	return false;
