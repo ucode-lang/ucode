@@ -4208,7 +4208,7 @@ static inline bool
 uc_vm_signal_pending(uc_vm_t *vm)
 {
 	for (size_t i = 0; i < ARRAY_SIZE(vm->signal.raised); i++)
-		if (vm->signal.raised[i])
+		if (__atomic_load_n(&vm->signal.raised[i], __ATOMIC_RELAXED))
 			return true;
 
 	return false;
