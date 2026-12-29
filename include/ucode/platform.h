@@ -17,6 +17,7 @@
 #ifndef UCODE_PLATFORM_H
 #define UCODE_PLATFORM_H
 
+#include <limits.h>
 #include <signal.h>
 #include <stdbool.h>
 #include <stdint.h>
@@ -33,18 +34,23 @@ extern const char *uc_system_signal_names[];
 
 /* Signal bitmap helpers. Signal numbers are 1..UC_SYSTEM_SIGNAL_COUNT-1;
  * signal 0 is not a signal. Bitmaps are offset by one so 64 signals fit
- * into a single uint64_t on Linux/macOS/most BSDs. */
-#define UC_SIGNAL_SET_WORDS \
-	(((UC_SYSTEM_SIGNAL_COUNT - 1 + 63) & ~63) / 64)
+ * into a single word on 64-bit Linux/macOS/most BSDs. The signal handler
+ * modifies the words atomically, and not every 32-bit platform can do that
+ * with 64 bits. */
+#define UC_SIGNAL_SET_WORD_BITS (sizeof(unsigned long) * CHAR_BIT)
 
-#define UC_SIGNAL_SET_WORD(signo) (((signo) - 1) / 64)
-#define UC_SIGNAL_SET_BIT(signo)  (1ull << (((signo) - 1) % 64))
+#define UC_SIGNAL_SET_WORDS \
+	((UC_SYSTEM_SIGNAL_COUNT - 1 + UC_SIGNAL_SET_WORD_BITS - 1) / \
+	 UC_SIGNAL_SET_WORD_BITS)
+
+#define UC_SIGNAL_SET_WORD(signo) (((signo) - 1) / UC_SIGNAL_SET_WORD_BITS)
+#define UC_SIGNAL_SET_BIT(signo)  (1ul << (((signo) - 1) % UC_SIGNAL_SET_WORD_BITS))
 
 #define uc_signal_set_declare(name) \
-	uint64_t name[UC_SIGNAL_SET_WORDS]
+	unsigned long name[UC_SIGNAL_SET_WORDS]
 
 static inline bool
-uc_signal_set_contains(const uint64_t *set, int signo)
+uc_signal_set_contains(const unsigned long *set, int signo)
 {
 	if (signo <= 0 || signo >= UC_SYSTEM_SIGNAL_COUNT)
 		return false;
@@ -53,7 +59,7 @@ uc_signal_set_contains(const uint64_t *set, int signo)
 }
 
 static inline void
-uc_signal_set_add(uint64_t *set, int signo)
+uc_signal_set_add(unsigned long *set, int signo)
 {
 	if (signo <= 0 || signo >= UC_SYSTEM_SIGNAL_COUNT)
 		return;
@@ -62,7 +68,7 @@ uc_signal_set_add(uint64_t *set, int signo)
 }
 
 static inline void
-uc_signal_set_remove(uint64_t *set, int signo)
+uc_signal_set_remove(unsigned long *set, int signo)
 {
 	if (signo <= 0 || signo >= UC_SYSTEM_SIGNAL_COUNT)
 		return;
@@ -71,7 +77,7 @@ uc_signal_set_remove(uint64_t *set, int signo)
 }
 
 static inline bool
-uc_signal_set_empty(const uint64_t *set)
+uc_signal_set_empty(const unsigned long *set)
 {
 	size_t i;
 
