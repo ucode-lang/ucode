@@ -846,93 +846,102 @@ blob_to_ucv(uc_vm_t *vm, struct blob_attr *attr, bool table, const char **name,
 	}
 }
 
-static void
+static bool
 ucv_array_to_blob(uc_value_t *val, struct blob_buf *blob);
 
-static void
+static bool
 ucv_object_to_blob(uc_value_t *val, struct blob_buf *blob);
 
-static void
+/* Returns false if the value did not fit into the blob buffer. The buffer
+ * then holds an incomplete message which must not be sent. */
+static bool
 ucv_to_blob(const char *name, uc_value_t *val, struct blob_buf *blob)
 {
 	int64_t n;
 	void *c;
+	bool rv;
 
 	switch (ucv_type(val)) {
 	case UC_NULL:
-		blobmsg_add_field(blob, BLOBMSG_TYPE_UNSPEC, name, NULL, 0);
-		break;
+		return !blobmsg_add_field(blob, BLOBMSG_TYPE_UNSPEC, name, NULL, 0);
 
 	case UC_BOOLEAN:
-		blobmsg_add_u8(blob, name, ucv_boolean_get(val));
-		break;
+		return !blobmsg_add_u8(blob, name, ucv_boolean_get(val));
 
 	case UC_INTEGER:
 		n = ucv_int64_get(val);
 
 		if (errno == ERANGE)
-			blobmsg_add_u64(blob, name, ucv_uint64_get(val));
+			return !blobmsg_add_u64(blob, name, ucv_uint64_get(val));
 		else if (n >= INT32_MIN && n <= INT32_MAX)
-			blobmsg_add_u32(blob, name, n);
+			return !blobmsg_add_u32(blob, name, n);
 		else
-			blobmsg_add_u64(blob, name, n);
-
-		break;
+			return !blobmsg_add_u64(blob, name, n);
 
 	case UC_DOUBLE:
-		blobmsg_add_double(blob, name, ucv_double_get(val));
-		break;
+		return !blobmsg_add_double(blob, name, ucv_double_get(val));
 
 	case UC_STRING:
-		blobmsg_add_field(blob, BLOBMSG_TYPE_STRING, name,
-				  ucv_string_get(val), ucv_string_length(val) + 1);
-		break;
+		return !blobmsg_add_field(blob, BLOBMSG_TYPE_STRING, name,
+					  ucv_string_get(val), ucv_string_length(val) + 1);
 
 	case UC_ARRAY:
-		if (ucv_is_marked(val)) {
-			blobmsg_add_field(blob, BLOBMSG_TYPE_UNSPEC, name, NULL, 0);
-			break;
-		}
+		if (ucv_is_marked(val))
+			return !blobmsg_add_field(blob, BLOBMSG_TYPE_UNSPEC, name, NULL, 0);
+
+		c = blobmsg_open_array(blob, name);
+
+		if (!c)
+			return false;
 
 		ucv_set_mark(val);
-		c = blobmsg_open_array(blob, name);
-		ucv_array_to_blob(val, blob);
-		blobmsg_close_array(blob, c);
+		rv = ucv_array_to_blob(val, blob);
 		ucv_clear_mark(val);
-		break;
+		blobmsg_close_array(blob, c);
+
+		return rv;
 
 	case UC_OBJECT:
-		if (ucv_is_marked(val)) {
-			blobmsg_add_field(blob, BLOBMSG_TYPE_UNSPEC, name, NULL, 0);
-			break;
-		}
+		if (ucv_is_marked(val))
+			return !blobmsg_add_field(blob, BLOBMSG_TYPE_UNSPEC, name, NULL, 0);
+
+		c = blobmsg_open_table(blob, name);
+
+		if (!c)
+			return false;
 
 		ucv_set_mark(val);
-		c = blobmsg_open_table(blob, name);
-		ucv_object_to_blob(val, blob);
-		blobmsg_close_table(blob, c);
+		rv = ucv_object_to_blob(val, blob);
 		ucv_clear_mark(val);
-		break;
+		blobmsg_close_table(blob, c);
+
+		return rv;
 
 	default:
-		break;
+		return true;
 	}
 }
 
-static void
+static bool
 ucv_array_to_blob(uc_value_t *val, struct blob_buf *blob)
 {
 	size_t i;
 
 	for (i = 0; i < ucv_array_length(val); i++)
-		ucv_to_blob(NULL, ucv_array_get(val, i), blob);
+		if (!ucv_to_blob(NULL, ucv_array_get(val, i), blob))
+			return false;
+
+	return true;
 }
 
-static void
+static bool
 ucv_object_to_blob(uc_value_t *val, struct blob_buf *blob)
 {
 	ucv_object_foreach(val, k, v)
-		ucv_to_blob(k, v, blob);
+		if (!ucv_to_blob(k, v, blob))
+			return false;
+
+	return true;
 }
 
 
@@ -1366,8 +1375,9 @@ uc_ubus_call_common(uc_vm_t *vm, uc_ubus_connection_t *c, uc_ubus_call_res_t *re
 
 	blob_buf_init(&c->buf, 0);
 
-	if (funargs)
-		ucv_object_to_blob(funargs, &c->buf);
+	if (funargs && !ucv_object_to_blob(funargs, &c->buf))
+		errval_return(UBUS_STATUS_NO_MEMORY,
+		              "Unable to encode function arguments");
 
 	if (fd) {
 		bool fd_handle = false;
@@ -1572,8 +1582,9 @@ uc_ubus_defer_common(uc_vm_t *vm, uc_ubus_connection_t *c, uc_ubus_call_res_t *r
 
 	blob_buf_init(&c->buf, 0);
 
-	if (funargs)
-		ucv_object_to_blob(funargs, &c->buf);
+	if (funargs && !ucv_object_to_blob(funargs, &c->buf))
+		errval_return(UBUS_STATUS_NO_MEMORY,
+		              "Unable to encode function arguments");
 
 	if (fd) {
 		bool fd_handle = false;
@@ -1820,15 +1831,20 @@ uc_ubus_request_finish_common(uc_ubus_request_t *callctx, int code)
 	ubus_complete_deferred_request(callctx->ctx, &callctx->req, code);
 }
 
-static void
+static bool
 uc_ubus_request_send_reply(uc_ubus_request_t *callctx, uc_value_t *reply)
 {
 	if (!reply)
-		return;
+		return true;
 
 	blob_buf_init(&buf, 0);
-	ucv_object_to_blob(reply, &buf);
+
+	if (!ucv_object_to_blob(reply, &buf))
+		return false;
+
 	ubus_send_reply(callctx->ctx, &callctx->req, buf.head);
+
+	return true;
 }
 
 static void
@@ -1907,7 +1923,10 @@ uc_ubus_request_reply(uc_vm_t *vm, size_t nargs)
 			more = true;
 	}
 
-	uc_ubus_request_send_reply(callctx, reply);
+	if (!uc_ubus_request_send_reply(callctx, reply)) {
+		uc_ubus_request_finish(callctx, UBUS_STATUS_NO_MEMORY);
+		err_return(UBUS_STATUS_NO_MEMORY, "Unable to encode reply data");
+	}
 
 	if (!more)
 		uc_ubus_request_finish(callctx, code);
@@ -2298,8 +2317,10 @@ uc_ubus_object_notify(uc_vm_t *vm, size_t nargs)
 
 	blob_buf_init(&buf, 0);
 
-	if (message)
-		ucv_object_to_blob(message, &buf);
+	if (message && !ucv_object_to_blob(message, &buf)) {
+		ucv_put(res);
+		err_return(UBUS_STATUS_NO_MEMORY, "Unable to encode notification data");
+	}
 
 	rv = ubus_notify_async(uuobj->ctx, &uuobj->obj,
 	                       ucv_string_get(typename), buf.head,
@@ -2596,11 +2617,12 @@ uc_ubus_handle_reply_common(struct ubus_context *ctx,
 		/* Otherwise, when the function returned an object, treat it as
 		* reply data and conclude deferred request immediately */
 		else if (ucv_type(res) == UC_OBJECT) {
-			blob_buf_init(&buf, 0);
-			ucv_object_to_blob(res, &buf);
-			ubus_send_reply(ctx, &callctx->req, buf.head);
+			rv = UBUS_STATUS_OK;
 
-			uc_ubus_request_finish_common(callctx, UBUS_STATUS_OK);
+			if (!uc_ubus_request_send_reply(callctx, res))
+				rv = UBUS_STATUS_NO_MEMORY;
+
+			uc_ubus_request_finish_common(callctx, rv);
 		}
 
 		/* If neither a deferred ubus request, nor a plain object were
@@ -3139,8 +3161,8 @@ uc_ubus_event(uc_vm_t *vm, size_t nargs)
 
 	blob_buf_init(&buf, 0);
 
-	if (eventdata)
-		ucv_object_to_blob(eventdata, &buf);
+	if (eventdata && !ucv_object_to_blob(eventdata, &buf))
+		err_return(UBUS_STATUS_NO_MEMORY, "Unable to encode event data");
 
 	rv = ubus_send_event(&c->ctx, ucv_string_get(eventtype), buf.head);
 
